@@ -2420,3 +2420,40 @@ the tester's private evidence folder. Assumption AG-662.
 - In the seek run, the old load's segment prefetches reached the reanchor's new
   FFmpeg run and got four 404s before the old `Video` node stopped. Playback was
   not affected.
+
+## 2026-12-02 copy remux on a complete MPEG-TS playlist (Ultra, OS 16.0.4)
+
+2026-12-02, physical Ultra 4850X on Roku OS 16.0.4 build 853, an
+`npm run sideload:dev` build of this app with the complete-playlist change,
+signed in to an isolated lab stack through a request-logging relay. The stack
+runs silo-server#5776 (merged locally with #5763) with keyframe-planned MPEG-TS
+copies on (`playback.copy_keyframe_playlist_mpegts`), so a copy remux
+(`server_remux_hls`, 2 s segments) is served as one VOD playlist with
+`ENDLIST`; one run had the setting off. The profile's subtitles are
+always/English, so every start runs Auto; caption mode was Off on the device.
+Facts come from the console, ECP `query/media-player`, the relay's request log,
+the server's route events, and the plan the server stored. Screenshots and the
+console stay in the tester's private evidence folder. Assumption AG-663.
+
+| Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Complete copy remux start from 0 (AG-663) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 MKV HEVC Main 10 2160p DV P8.1 (HDR10 base), E-AC-3 JOC 5.1, 38 SRT | Detail Play, Auto subtitle; three starts | PASS | The plan seeks anywhere, with no window. Roku read a VOD playlist of 1696 segments with `ENDLIST` and asked for segment 0 first, 39–134 ms later. One load each, no lead-in, hold, reanchor or seek back; first position 0.033 s. First frame 2181, 1744 and 1288 ms; 68–72 s played, no stall. The WebVTT rendition loaded each time. |
+| Complete copy remux seek back under 10 s (AG-663) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | voice transport "rewind" after about 40 s; three runs, one from pause | PASS | Every seek was local, with no replan. Roku landed on the target each time: 4.533, 5.033 and 3.033 s. On the growing playlist the same seek is a `seek_reanchor` that lands at about 10 s (previous section). |
+| Complete copy remux far seek and back (AG-663) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | voice transport "forward 1200 s" from 39 s, then "rewind 1250 s" | PASS | Both seeks were local, with no replan, and landed on target at 1239.033 and 29.032 s after 2.2 and 1.3 s of buffering. The server restarted its copy at each, which the player did not see. 76 s played after the second seek, no stall. |
+| Complete copy remux across a restarted copy | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | resume, seek past the copy's head, then seek back before it | PASS | Both seeks were local and landed on target. Roku then played from the first copy run's last segment into the next run's first segment at 2048 s: no buffering, underrun, stall or console warning, and the segment loaded in 409 ms. |
+| Complete copy remux resume (AG-663) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | Detail Resume, 605 s saved (start 598 s after the 7 s rewind) | PASS | The plan's window ran from the keyframe at 596 s to the end; `source_position`. Roku asked for the segment at 598 s first and joined at 598.033 s, with no lead-in, hold or reanchor. First frame 2019 ms. |
+| Complete copy remux seek in and below the resume window (AG-663) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | voice transport "forward 60 s" from 643 s, then "rewind 162 s" to 561.5 s | PASS | The seek inside the window was local and landed on its target at 703.033 s. The seek below the window made one `seek_reanchor`, with no lead-in or hold, to a stream from 560 s. Roku joined at 560.033 s, 1.5 s before the target at the segment start, and played on; 36 s, no stall. That load buffered 12.7 s while segments crossed the lab relay slowly; the server answered in 139 ms. |
+| Copy remux start from 0, complete playlist off (AG-663) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | Detail Play; server setting off (growing EVENT playlist) | PASS | Unchanged from the growing-playlist session: Roku read 24 listed segments and joined at 10.033 s, and the player logged the late start and played on. One load, no replan or loop; 67 s played, no stall. |
+
+- Not covered: picture, colour and audio, including audio across the copy runs'
+  join; cues on screen (caption mode Off; the rendition loaded). The cause of
+  the 12.7 s of buffering after the reanchor was not isolated or repeated: 4 MB
+  segments took 2.6–4.6 s each to cross the relay.
+- The resume window starts at the copy's origin, the keyframe at or before the
+  start (596 s for a start at 598 s), not at the start itself.
+- Seeks were Roku voice transport events sent through ECP `input`, with an
+  `id`. One early event without one made `EventResponse` print a BrightScript
+  error, as in the growing-playlist session.
+- The first start of the session was planned as a 540p transcode, because the
+  lab server held a stale 2 Mbps playback sample for the device. The sample was
+  cleared for these runs.
