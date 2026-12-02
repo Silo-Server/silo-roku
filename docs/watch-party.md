@@ -623,8 +623,11 @@ after Roku's resume while it measures, and then:
 - landed shorter, on a plan that seeks in place, with time left: plays on
   muted to the target, pauses there (0.1 s early, for the pause's own
   delay), then acknowledges;
-- a copy-remux plan (every seek a `seek_reanchor`), the end of the file,
-  or too little time left: acknowledges as it lands.
+- a copy-remux plan that does not seek in place (every seek outside its
+  window a `seek_reanchor`: a growing playlist, or a complete one from a
+  resume point), the end of the file, or too little time left:
+  acknowledges as it lands. A copy remux on a complete playlist from 0
+  seeks in place and settles as a transcode does.
 
 The settle ends within 7 s of the seek, so the acknowledgement beats the
 server's 10 s wait; a paused node that reports nothing plays muted once
@@ -737,10 +740,12 @@ seeks past the room and waits, paused, for the room to reach it:
   the room to its frozen frame nor be paused by a mismatch.
 
 **A copy remux's reload, aimed ahead, then held** (owner's decision,
-2026-11-01). This is for a copy remux on a growing playlist. One the
-server serves a complete playlist for, which its timeline says (spec
-section 5.7), seeks in place and corrects as a transcode does. On a
-growing copy remux every correction is a reload, a
+2026-11-01). This is for a copy remux whose timeline does not seek
+anywhere: a growing playlist, or a complete one from a resume point,
+whose corrections below its window would be reanchors. One the server
+serves a complete playlist from 0 for (`can_seek_anywhere`, spec section
+5.7) seeks in place and corrects as a transcode does. On a growing copy
+remux every correction is a reload, a
 `seek_reanchor` that rebuilds the stream. With the lead-in reanchor (spec
 section 9.6) the Ultra on production, a 69 Mbps 4K Dolby Vision remux
 served through a proxy whose playlist the server grows slowly, opened
@@ -1130,10 +1135,11 @@ The player's part:
   room seek on a member at the end is a reload there, since the
   finished content takes no seek; a play without a seek leaves it at the
   end.
-- `planInPlace` is false for a `server_remux_*` delivery on a growing
-  playlist and true for `original_http`, `server_transcode_hls`, and a
-  copy remux whose timeline says its playlist is complete (section 7.5;
-  spec section 5.7, `playback.seek.isGrowingRemux`).
+- `planInPlace` is true for `original_http`, `server_transcode_hls`, and
+  a `server_remux_*` delivery whose timeline seeks anywhere (a complete
+  playlist from 0), and false for any other copy remux: a growing
+  playlist, or a complete one from a resume point, whose window a
+  correction may fall below (section 7.5; spec section 5.7).
 - The player executes `playerCommand` at once, the play state first and
   then the seek, through the session reducer (`seekTo`, or `partyReload`
   for a correction reload: a local reload of the plan where the timeline

@@ -2368,10 +2368,14 @@ Subtitles tab (criterion 4.8).
   encoded VOD's timeline from the start (`can_seek_anywhere`, no seek
   window, `seek_restoration: player_position`), or, from a resume point,
   with a seek window that ends where the playlist does. Such a copy remux
-  plays as any HLS load does: its seeks are local, a late start is sought
-  back (Roku seeks below where it opened a VOD playlist, A5), and a
-  `seek_reanchor` outside its window asks for the target itself, with no
-  lead-in and no hold. An older server, or one with its
+  plays as any HLS load does: its seeks within the timeline are local, a
+  late start is sought back, and a `seek_reanchor` outside its window
+  asks for the target itself, with no lead-in and no hold. Spike A5
+  measured only starts on a complete TS playlist (segment 0 every time);
+  that Roku lands a seek back or a local seek on one, as on the encoded
+  VOD playlists it plays, is unmeasured. A Watch Party corrects in place
+  only on one from 0; one from a resume point keeps the held reload
+  (watch-party.md section 7.5). An older server, or one with its
   `playback.copy_keyframe_playlist_mpegts` setting off, publishes every
   copy remux as growing (`can_seek_anywhere: false`, no window end), and
   the rest of this item applies. The lead-in is decided from the playing
@@ -3750,9 +3754,10 @@ credential:
 A renewal refreshes the token through the single-flight coordinator and
 reloads the current plan at the current position, or sends a
 `seek_reanchor` there when the timeline does not allow a local reload (a
-copy remux) or the credential is a proxy's path token. It excludes no route,
+copy remux on a growing playlist, or outside a complete one's window) or
+the credential is a proxy's path token. It excludes no route,
 is not the plan's one transport reopen, and its rebuffering is not a stall
-for Auto quality (section 9.7). On a copy remux the reanchor is the
+for Auto quality (section 9.7). On a growing copy remux the reanchor is the
 lead-in one (section 5.7): its stream starts 10 s before the position and
 the load at the position's segment. A local reload of the playing
 remux's own playlist is not used instead: Roku's start on a playlist that
