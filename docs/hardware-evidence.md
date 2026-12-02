@@ -2186,7 +2186,7 @@ formatting for changed BrightScript, package size, and whitespace checks.
 sideloaded, signed in to the lab server. The package from `main` was played
 first for comparison.
 
-- `main`: Dark Matter S2E2 (58 min, a credits range about 60 s before the
+- `main`: a library series' S2E2 (58 min, a credits range about 60 s before the
   end) opened Up Next at the credits counting down the runtime left (43 at
   the capture, from about 60), with no On Deck row and no runtime line
   under the episode title.
@@ -2199,9 +2199,9 @@ first for comparison.
   countdown. Down three times reached the first On Deck card (lifted,
   captioned); Right four times scrolled the strip past the fourth card; Up
   went to the toggle; Back closed the panel and playback went on.
-- OK on The Commuter (Continue Watching, 37 min in) played it from 37:19,
+- OK on a library film (Continue Watching, 37 min in) played it from 37:19,
   with the Up Next button showing for a movie. 30 s before its end Up Next
-  offered the first On Deck item (Dark Matter S2E3, at the top of Continue
+  offered the first On Deck item (that series' S2E3, at the top of Continue
   Watching) with the row's other items, counting from 30; it advanced to
   S2E3, which resumed at its saved position.
 - On S2E3, Keep Watching 30 s before the end closed the panel; the end
@@ -2377,10 +2377,10 @@ folder. Assumption AG-654.
 
 | Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 Roku's numbering of renditions (AG-654) | 2026-11-01 | 55R625 / 15.3.4 | TV | Bewitched (2005), copy remux and transcode, 32 SRT renditions | Spanish SRT selected (no rendition `DEFAULT`), then Chinese (Simplified), the 4th rendition, selected and the quality changed | PASS | Each listed track's `Description` was its `NAME`. With no rendition `DEFAULT`, Roku's `webvtt/<n>` was the n-th rendition. With Chinese `DEFAULT=YES` on a new transport, Roku named Chinese `webvtt/1`, English `webvtt/2`, English (SDH) `webvtt/3`, Arabic `webvtt/4`, and the 5th onwards by their place. |
+| P1 Roku's numbering of renditions (AG-654) | 2026-11-01 | 55R625 / 15.3.4 | TV | a 2005 film, copy remux and transcode, 32 SRT renditions | Spanish SRT selected (no rendition `DEFAULT`), then Chinese (Simplified), the 4th rendition, selected and the quality changed | PASS | Each listed track's `Description` was its `NAME`. With no rendition `DEFAULT`, Roku's `webvtt/<n>` was the n-th rendition. With Chinese `DEFAULT=YES` on a new transport, Roku named Chinese `webvtt/1`, English `webvtt/2`, English (SDH) `webvtt/3`, Arabic `webvtt/4`, and the 5th onwards by their place. |
 | P2 `webvtt/<index>` preselect | 2026-11-01 | 55R625 / 15.3.4 | TV | as P1 | Chinese selected, Quality to 1080p High | FAIL (build not shipped) | The content named `webvtt/4`; Roku played it, Arabic, from its listing to the settle check, which selected `webvtt/1`. |
 | P3 `webvtt/1` preselect | 2026-11-01 | 55R625 / 15.3.4 | TV | as P1 | Chinese selected, Quality to 1080p High, then 1080p Medium | PASS | Roku played `webvtt/1`, Chinese, at its listing, the first frame and the settle check, with no `subtitleTrack` write; Chinese cues on screen (as boxes: the TV has no CJK font) right after the first frame; no English. Before the playlist loaded, Roku listed the preselected `TrackName` alone (`Language` `eng`, no `Description`). |
-| P4 a sidecar beside the renditions | 2026-11-01 | 55R625 / 15.3.4 | TV | Bewitched with its Spanish SRT; Unthinkable (2020), 720p transcode, French (Canadian) rendition to the external Arabic SRT | the sidecar selected; the first build also named its path in `SubtitleConfig` | PASS with the hold | Roku played `webvtt/1`, English, at its listing and first frame in both builds, while `subtitleTrack` was the sidecar; the hold showed nothing until the settle check selected the sidecar, then its cues (Arabic first seen 8 s after the first frame, between cues before that). No English on screen. |
+| P4 a sidecar beside the renditions | 2026-11-01 | 55R625 / 15.3.4 | TV | P1's film with its Spanish SRT; a 2020 film, 720p transcode, French (Canadian) rendition to the external Arabic SRT | the sidecar selected; the first build also named its path in `SubtitleConfig` | PASS with the hold | Roku played `webvtt/1`, English, at its listing and first frame in both builds, while `subtitleTrack` was the sidecar; the hold showed nothing until the settle check selected the sidecar, then its cues (Arabic first seen 8 s after the first frame, between cues before that). No English on screen. |
 
 - Not covered: a reload on a reused transport whose playlist keeps another
   plan's `DEFAULT` with a rendition selected, where the listing should name
