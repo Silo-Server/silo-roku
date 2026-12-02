@@ -543,6 +543,12 @@ def self_test(sample):
         "a proposed plan whose rendition names another row": rendition({"name": "B", "index": 2}, 2),
     }
     failed += [name for name, plan in rendition_cases.items() if not proposed_problems(plan)]
+    # The schema has no uniqueItems, so only the repeat rule refuses a
+    # repeated base-layer ID; the DV8 golden carries the claim and [1].
+    dv8 = json.loads((FIXTURES / "golden" / "start" / "dev-tv-tcl-55r625-dv8-base-layer.json").read_text())
+    dv8["client_playback_context"]["deliveries"]["original_http"]["dv8_base_layer_compatibility_ids"] = [1, 1]
+    if not any("repeats an ID" in e for e in problems(dv8, "start")):
+        failed.append("a repeated base-layer ID")
     replan_errors = []
     walk({"$ref": "#/components/schemas/PlaybackReplanBody"}, {"operation": "rewind"}, "replan", replan_errors)
     if not any("not one of" in e for e in replan_errors):

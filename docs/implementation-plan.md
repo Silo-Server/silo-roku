@@ -1247,7 +1247,7 @@ records the answers and the assumptions made since.
 | --- | --- |
 | Media authentication | **Decided (D-1):** support proxy nodes through signed-URL mode (section 6.4) |
 | Resolution bound | **Decided (D-2):** decoder limit where possible, so 4K SDR originals play on 1080p outputs |
-| Dolby Vision | **Decided (D-3):** HLS copy remux under G5 with device-side DV evidence; P8.4 and P8.2 transcode to SDR until H3 passes their compatibility IDs; the base-layer claim only on outputs without DV |
+| Dolby Vision | **Decided (D-3):** HLS copy remux under G5 with device-side DV evidence; P8.4 and P8.2 transcode to SDR until H3 passes their compatibility IDs; the base-layer claim for ID 1 on every HDR10 output, with or without DV (P8 itself is never claimed), and only when the server advertises `dv8_base_layer_compatibility_ids_v1` |
 | Deep link when the last profile is a child | **Decided (D-4):** use the most recent non-child profile and play, as Roku's text reads; skip PIN-locked profiles until Roku rules on PIN prompts. The trade-off: a household whose adult profile has no PIN can reach adult titles through Roku search |
 | Trickplay when a server has none | **Decided (D-5):** the server provides trickplay; files without sheets show time only with an explanation; Roku is asked, but release does not wait |
 | App-rendered captions if native subtitle paths fail H14 | Open: do not adopt silently; decide with the H14 results, since it gives up Roku's caption styles |
