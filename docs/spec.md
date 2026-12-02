@@ -1038,7 +1038,10 @@ their existing HD/FHD assets.
     server's cursor and held as Browse holds its pages. The cards are the
     row's, in its order: `GET /api/v2/catalog?source=section&section_id=
     {id}&scope=home`, or `scope=library&library_id={id}` for a library's
-    row. OK opens a card's detail page as the row does; Options (*) opens
+    row. OK opens a card's detail page as the row does; a library's row
+    page opens it with the library's `library_id`, so a server that scopes
+    version lists to a library lists only that library's versions, and
+    Home's row page sends none. Options (*) opens
     its menu (section 5.6); once the server takes a change from that menu,
     the page reads the row again, which may have lost the card (a Watchlist
     row, or Continue Watching after Mark as Watched). Shown again after the
