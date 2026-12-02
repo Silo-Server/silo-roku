@@ -2364,18 +2364,24 @@ Subtitles tab (criterion 4.8).
 
   The client tells a complete playlist from a growing one by the plan's
   timeline, not its delivery (`playback.seek.isGrowingRemux`). The server
-  publishes a copy remux it serves a complete playlist for with an
-  encoded VOD's timeline from the start (`can_seek_anywhere`, no seek
-  window, `seek_restoration: player_position`), or, from a resume point,
-  with a seek window that ends where the playlist does. Such a copy remux
+  publishes a copy remux it serves a complete playlist for
+  (silo-server#5776) with an encoded VOD's timeline from the start
+  (`can_seek_anywhere`, no seek window, `seek_restoration:
+  player_position`). From a resume point, the stream starts at the
+  keyframe before the target, and the seek window runs from there to the
+  source's end (`can_seek_anywhere: false`, `seek_restoration:
+  source_position`). From the start with a playlist that ends more than a
+  segment before the source (another track runs past the video), the
+  window is 0 to the playlist's end, in that resume shape. Such a copy remux
   plays as any HLS load does: its seeks within the timeline are local, a
   late start is sought back, and a `seek_reanchor` outside its window
   asks for the target itself, with no lead-in and no hold. Spike A5
   measured only starts on a complete TS playlist (segment 0 every time);
   that Roku lands a seek back or a local seek on one, as on the encoded
   VOD playlists it plays, is unmeasured. A Watch Party corrects in place
-  only on one from 0; one from a resume point keeps the held reload
-  (watch-party.md section 7.5). An older server, or one with its
+  only on one that seeks anywhere; one whose window leaves part of the
+  source out (a resume, or a playlist that ends early) keeps the held
+  reload (watch-party.md section 7.5). An older server, or one with its
   `playback.copy_keyframe_playlist_mpegts` setting off, publishes every
   copy remux as growing (`can_seek_anywhere: false`, no window end), and
   the rest of this item applies. The lead-in is decided from the playing
