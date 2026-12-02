@@ -1202,7 +1202,7 @@ behaviour behind each was traced on `origin/main` on 2026-10-21.
 | S-8 | Variant-aware DTS matching (core, HD MA, DTS:X) with a channel ceiling | Prerequisite for G9 | Medium |
 | S-5 | Pin the HEVC transcode output level so level-bounded clients can receive HEVC | HEVC rather than H.264 transcodes | Medium |
 | S-2 | Server-side Dolby Vision P7 → P8.1 conversion | P7 titles in DV instead of HDR10 | Medium |
-| S-19 | Scope `client_dv8_base_layer_fallback_v1` to the compatibility IDs the client names | P8.4 as its HLG base layer on a DV output without giving up the P8.1 DV remux | Medium if H3 fails for ID 4 |
+| S-19 | Scope `client_dv8_base_layer_fallback_v1` to the compatibility IDs the client names | P8.4 as its HLG base layer on a DV output without giving up the P8.1 DV remux | In review (Silo-Server/silo-server#5760); the client sends ID 1 only (AG-171) |
 | S-16 | A narrower trickplay sheet variant (fewer columns or 160–200 px tiles) | Needed if H20 fails on low-end devices | Medium if H20 fails |
 | S-17 | Trickplay on by default for new libraries, or clear setup guidance | Criterion 4.7 on real installs | Low (decision D-5) |
 | S-14 | HLS-remux and transcode playback-plan fixtures in `contracts/api/v2/fixtures/` | Client contract tests | Low |

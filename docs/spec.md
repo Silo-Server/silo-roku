@@ -3609,8 +3609,9 @@ no per-build or per-cohort switches (decision D-7 of
   `client_dv8_base_layer_fallback_v1` with `dv8_base_layer_compatibility_ids:
   [1]`, so a P8.1 original plays as its HDR10 base layer, and only when the
   capabilities document's `features` lists
-  `dv8_base_layer_compatibility_ids_v1`: a server without it ignores the list
-  and would also admit ID 2 (SDR) and ID 4 (HLG) sources, neither tested.
+  `dv8_base_layer_compatibility_ids_v1`: a server without it rejects the list
+  as an unknown member, and the claim alone would also admit ID 2 (SDR) and
+  ID 4 (HLG) sources, neither tested.
 
 Hardware run 30 played one example of each claim the Ultra makes, not every
 format and bound: Dolby Vision P8.1 as a TS copy remux decoded, but its colour
