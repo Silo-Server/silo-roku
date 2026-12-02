@@ -2365,7 +2365,11 @@ Subtitles tab (criterion 4.8).
   its start, the player reanchors there with the lead-in, once, when the
   start is 10 s or more in. On a growing copy remux whose start is under
   10 s, a lead-in load's included, it logs the late start and plays on,
-  with no reanchor and no seek back, since neither can land. Another HLS
+  with no reanchor and no seek back, since neither can land. The one
+  exception is a load whose stream starts past 0 and that plays more than
+  3 s past 10 s, such as a resume 8 s in on a stream from its 8 s keyframe
+  that Roku joined 8 s in, at 16 s: it reanchors once, and the stream from
+  0 lands about 10 s in. Another HLS
   load is sought back there once, and a lead-in load Roku opened more
   than 3 seconds short of its start is sought forward to it once. Each
   seek logs whether it landed within 3 seconds of the start, from the
@@ -3894,11 +3898,13 @@ ignored `PlayStart`. The seek forward to the start then landed 4.4 and
 6.9 s in ("the seek to the start did not land"). Once, after a rebuffer,
 the node also jumped back about 9 s by itself. A Watch Party's correction
 reload no longer uses the lead-in (watch-party.md section 7.5). Ordinary
-seeks on a copy remux, a party's late join and barrier, and a resume keep
-it, unchanged, until device runs on that remux show what to do there: a
-longer hold before assignment, a forward seek retried, or the server's
-complete playlist (Roku ignores `#EXT-X-START` on a growing playlist,
-spike A1; section 5.7).
+seeks on a copy remux to 10 s or more, a party's late join and barrier
+there, and a resume's recovery keep it, until device runs on that remux
+show what to do there. Under 10 s, section 5.7 drops the hold and plays a
+late start on, since Roku joins a stream from 0 up to about 10 s in
+(spike A1). The options are a longer hold before assignment, a forward
+seek retried, or the server's complete playlist (Roku ignores
+`#EXT-X-START` on a growing playlist, spike A1; section 5.7).
 
 A media failure that arrives while a replan is in flight waits for that
 replan's answer, which may retire the failed transport. A new plan replaces
@@ -4068,12 +4074,15 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   to cost (section 5.7). The index is the server's combined ordinal:
   external files first, then embedded tracks, each in the projection's
   order (silo-server `classifySubtitleIndexV3`); downloaded subtitles come
-  after both and are not in the projection. The start leaves out a track
-  only a burn-in shows, which the first plan decides so that captions Off
-  can set it aside, and one the server refused for that file this session.
-  If the server answers the start with a terminal whose reason starts with
-  `subtitle_`, the client notes that track as refused and starts again
-  once without it. Detail's pick still names its own ordinal, and Detail's
+  after both and are not in the projection. The start names only a text
+  track, in a codec the server shows as text (silo-server
+  `isTextSubtitleV3`): any other, teletext included, the server can only
+  burn in or refuse, and the first plan decides it, so that captions Off
+  can set it aside. It never names a track the server refused for that
+  file this session. If the server answers the start with a terminal
+  whose reason starts with `subtitle_`, the client starts again once
+  without it, and notes the track as refused unless the terminal is
+  retryable. Detail's pick still names its own ordinal, and Detail's
   Off names none. The first plan's inventory still decides: the client
   applies the preferences to it, against the audio that plan plays, and
   sends a `track_change` only when the result differs from the plan's (a
