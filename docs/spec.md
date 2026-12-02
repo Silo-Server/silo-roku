@@ -3346,7 +3346,13 @@ The first release consumes:
 - `GET /api/v2/catalog` with `q` for search, using `type=video_with_episodes`
   when `GET /api/v2/catalog/search/capabilities` advertises it, and `video`
   otherwise;
-- `GET /api/v2/catalog/items/{id}` for detail;
+- `GET /api/v2/catalog/items/{id}` for detail, with `library_id` when the
+  title was opened from a library page's rows or grid (that library) or
+  from a Home row whose section carries `library_id` (a row filtered to one
+  library, silo-server #5758), so the server's
+  `catalog.scope_versions_to_library` setting applies; its season and
+  episode reads send the same `library_id`. Titles opened from a row's
+  Explore all page or a collection page send none;
 - `GET /api/v2/catalog/box-sets?q=`, `GET /api/v2/catalog/box-sets/{id}?library_id=`,
   and `GET /api/v2/catalog/items/{id}/box-set` for movie box sets in
   Search, the box set page, and a movie page's row, when the search
