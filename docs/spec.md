@@ -1570,7 +1570,8 @@ their existing HD/FHD assets.
     audio probe a start sends (`playback.options.startAudio`; a TrueHD 7.1
     default reads "Auto · English · EAC3 · 5.1" beside an E-AC-3 5.1 track).
     A subtitle the server refused for the file this session (a `subtitle_*`
-    terminal, such as a bitmap track it cannot burn into an HDR video) reads
+    terminal that is not retryable, such as a bitmap track it cannot burn
+    into an HDR video) reads
     "Auto · None", and the player's Auto does not ask for it again
     (`playback.refusedSubtitles`); nothing in the watch projection says so
     before the first plan.
