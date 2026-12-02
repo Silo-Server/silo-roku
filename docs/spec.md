@@ -2325,29 +2325,56 @@ Subtitles tab (criterion 4.8).
   by the rule the detail page's Resume shows (section 5.6), played or not,
   and sends it as `start_position`; Play on a saved position of 30 seconds or
   less starts there too, as both existing apps do. With no saved position, or
-  one within 5 seconds of the end, the start omits `start_position`. Roku
-  treats a copy remux's playlist that is still growing (`EVENT`, no
-  `ENDLIST`) as live: given a `PlayStart` near the playlist's start (0.2 to
-  1.6 s, every `seek_reanchor`'s), it opens the load 4 to 8 s in, near the
-  end of the playlist as it first reads it, and no seek in the first
-  seconds goes below that (hardware runs 8 to 10; W0-2 on the Streaming
-  Stick, 27 of 28 reanchors 4 to 8 s late). It honours a `PlayStart` of 10
-  s or more at its segment once the playlist reaches past it. So a
-  `seek_reanchor` on a copy remux asks for its stream 10 s before the
-  target, starts the load at the target, and assigns the content 1.5 s
-  after the plan's answer with the node stopped (W0-2 again: 14 of 14
-  within 1.06 s of the target, the segment's start at or before it). When
-  Roku starts a copy remux's start or reload more than 3 seconds past its
-  start, the player reanchors there that way, once; another HLS load is
-  sought back there once, and a lead-in load Roku opened more than 3
-  seconds short of its start is sought forward to it once. Each seek logs
-  whether it landed within 3 seconds of the start, from the first position
-  once the node plays again after the seek's rebuffering, or 3 seconds
-  after the seek (Roku reports position 0 while it rebuffers, run 10).
-  These seeks are not the viewer's: playback does not count as seeking
-  meanwhile, and a seek the viewer makes replaces them. A complete
-  playlist at start, or `#EXT-X-START` that Roku honours, would make this
-  unnecessary: the server's fix. A Watch Party's correction reload on a
+  one within 5 seconds of the end, the start omits `start_position`.
+- **Starts on a growing copy remux.** Roku treats a copy remux's playlist
+  that is still growing (`EVENT`, no `ENDLIST`) as live and ignores its
+  `#EXT-X-START`. It joins at the start of the segment holding the smaller
+  of two points: the listed duration less a hold-back (18 s, or three
+  target durations when that is longer), and about 10 to 12 s. It never
+  seeks below where it joined for the load's life. The server's FFmpeg
+  copies far faster than real time, so when Roku first reads the playlist
+  it already lists a minute or more, and Roku joins 8 to 10 s in. (Spike
+  A1 on a Roku Ultra, 2 s segments; spike A5, 6 s segments under target
+  durations of 6 and 10 s; hardware runs 8 to 10; W0-2 on the Streaming
+  Stick, 27 of 28 reanchors 4 to 8 s late. The hold-back and the cap are
+  fitted to those points; Roku does not document them.) So a start at 0 on
+  a growing copy remux plays from up to about 10 s in, and the viewer
+  misses those seconds. Neither a seek back nor a reanchor recovers them:
+  a reanchor restarts the stream at 0, and the new FFmpeg races ahead the
+  same way. This is interim, until the server serves copy remuxes a
+  complete playlist (`VOD`, `ENDLIST`, every segment listed), which Roku
+  starts at segment 0 (spike A5).
+
+  Roku does honour a `PlayStart` of 10 s or more at its segment once the
+  playlist reaches past it. So a `seek_reanchor` on a copy remux to a
+  target of 10 s or more asks for its stream 10 s before the target,
+  starts the load at the target, and assigns the content 1.5 s after the
+  plan's answer with the node stopped (W0-2 again: 14 of 14 within 1.06 s
+  of the target, the segment's start at or before it). The join cap holds
+  for any segment length (A5), so a lead-in load Roku joins without
+  honouring its `PlayStart` lands at most about 2 s past the target. A
+  `seek_reanchor` to a target under 10 s asks for its stream from 0 and
+  starts the load at the target, without the hold. Roku ignores that
+  `PlayStart` and joins up to about 10 s in, past the target, and holding
+  would only lengthen the playlist at its first read. The stream from 0
+  is still the lowest join available: a stream started at the target
+  would be joined up to 10 s past it. A `seek_reanchor` to 0 starts the
+  load at 0.
+
+  When Roku starts a copy remux's start or reload more than 3 seconds past
+  its start, the player reanchors there with the lead-in, once, when the
+  start is 10 s or more in. On a growing copy remux whose start is under
+  10 s, a lead-in load's included, it logs the late start and plays on,
+  with no reanchor and no seek back, since neither can land. Another HLS
+  load is sought back there once, and a lead-in load Roku opened more
+  than 3 seconds short of its start is sought forward to it once. Each
+  seek logs whether it landed within 3 seconds of the start, from the
+  first position once the node plays again after the seek's rebuffering,
+  or 3 seconds after the seek (Roku reports position 0 while it
+  rebuffers, run 10). These seeks are not the viewer's: playback does not
+  count as seeking meanwhile, and a seek the viewer makes replaces them.
+  Roku does not honour `#EXT-X-START` on a growing playlist (A1), so the
+  complete playlist is the server's fix. A Watch Party's correction reload on a
   copy remux asks for no lead-in and checks no start: it aims ahead of the
   room and holds wherever Roku opens it (watch-party.md section 7.5),
   since on production the lead-in opened at the stream's origin (section
@@ -3870,7 +3897,8 @@ reload no longer uses the lead-in (watch-party.md section 7.5). Ordinary
 seeks on a copy remux, a party's late join and barrier, and a resume keep
 it, unchanged, until device runs on that remux show what to do there: a
 longer hold before assignment, a forward seek retried, or the server's
-`#EXT-X-START` or complete playlist.
+complete playlist (Roku ignores `#EXT-X-START` on a growing playlist,
+spike A1; section 5.7).
 
 A media failure that arrives while a replan is in flight waits for that
 replan's answer, which may retire the failed transport. A new plan replaces
@@ -3977,8 +4005,8 @@ original 0.6 s before its first frame, to `decoder_no_output`.
 - Audio and subtitle selection send `selected_tracks.audio` or
   `selected_tracks.subtitle` as `{id, index}` in a `track_change` replan. `id`
   is the inventory's track identity and is required; `index` is sent only when
-  the inventory provides one. The client never derives combined subtitle
-  ordinals.
+  the inventory provides one. A `track_change` never derives a combined
+  subtitle ordinal; only a start does, from the watch projection (below).
 - Neither the watch projection nor the plan gives audio tracks an `id`, so an
   audio change names the track by the server's address for it,
   `file:{effective_media_file_id}:audio:{index}` (playback protocol section
@@ -4024,15 +4052,43 @@ original 0.6 s before its first frame, to `decoder_no_output`.
 - The first release does not claim client-side audio selection within an
   original file; the server may choose a remux that makes selection
   deterministic.
-- The watch projection gives subtitles no combined ordinal, so a start names
-  a subtitle only when Detail picked one, or started on the one the profile
-  chose on the item (section 5.6). Otherwise, Detail's Auto included, the
-  client applies the subtitle preferences (section 8.5) to the first plan's
-  inventory against the audio that plan plays, as Android TV's player does,
-  and sends a `track_change` when the result differs from the plan's.
-  Detail's Off starts with no subtitle. Detail's readout predicts that
-  choice with the same rules over the version's tracks, which can differ
-  from the plan's inventory when the server adds or leaves out a track.
+- A start names Auto's subtitle, as the web app, Apple's players (iOS,
+  tvOS, macOS), and Android TV's launches from the detail screen do (web
+  `watchRouteHelpers.ts`, Apple `PlaybackSessionBridge`
+  `initialProtocolV3SubtitleIntent`, Android TV
+  `TvPlaybackFormatting.subtitleLaunchSelection`). This reverses the
+  earlier decision to name none and let the first plan choose (assumptions
+  AG-69 and AG-105, revised by AG-662). Under Detail's Auto, or a start
+  without picks (a deep link or a phone's launch), the client
+  applies the subtitle preferences (section 8.5) to the watch projection's
+  `subtitle_tracks`, against the audio the start expects to play, and
+  sends the result as `subtitle_track_index` on `POST
+  /api/v2/playback/start`, so the first plan already carries it. On a copy
+  remux that saves the reload a `track_change` after the first plan used
+  to cost (section 5.7). The index is the server's combined ordinal:
+  external files first, then embedded tracks, each in the projection's
+  order (silo-server `classifySubtitleIndexV3`); downloaded subtitles come
+  after both and are not in the projection. The start leaves out a track
+  only a burn-in shows, which the first plan decides so that captions Off
+  can set it aside, and one the server refused for that file this session.
+  If the server answers the start with a terminal whose reason starts with
+  `subtitle_`, the client notes that track as refused and starts again
+  once without it. Detail's pick still names its own ordinal, and Detail's
+  Off names none. The first plan's inventory still decides: the client
+  applies the preferences to it, against the audio that plan plays, and
+  sends a `track_change` only when the result differs from the plan's (a
+  burn-in, a downloaded subtitle, another version, or preferences that
+  changed meanwhile). Detail's readout predicts that choice with the same
+  rules over the version's tracks, which can differ from the plan's
+  inventory when the server adds or leaves out a track.
+  The ordinal reads each row's `external` flag. silo-server builds the
+  projection's rows from the file record (`buildVersionSubtitleTracks`):
+  the embedded tracks, each copying the flag stored on it, then the
+  external files with `external: true`. Its scanner never sets that flag
+  on an embedded track, so every embedded row reads `false`. If one ever
+  read `true`, the start would name another track, and the first plan's
+  check would move it to Auto's choice with one `track_change`, as every
+  start did before.
 - Options' Captions rows write Roku's `Video.globalCaptionMode`: Off, On, On
   replay (`"Instant replay"`), and, on Roku TVs (`GetModelType()` is `"TV"`),
   On mute (`"When mute"`). Choosing a subtitle track turns captions On when
@@ -4135,8 +4191,12 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   first in the content's `SubtitleTracks`, so Roku's own pick by the
   caption language, before it lists the tracks, matches it. Content waits
   for its selected sidecar (the viewer's pick or Auto's) while it
-  downloads or converts, up to 10 seconds, and 1 second for the others;
-  meanwhile the `Video` node plays nothing and the busy capsule says
+  downloads or converts, up to 10 seconds, and 1 second for the others,
+  except on a growing copy remux, which waits for none of the others: the
+  playlist grows while the content waits, and the longer it is at Roku's
+  first read, the further in Roku joins it, up to about 10 s (section
+  5.7). While content waits, the `Video` node plays nothing and the busy
+  capsule says
   "Loading subtitles…". Played on, the content before it would play again
   from where the new plan starts, and stopped seconds later it may be
   stopping while Roku opens it: on hardware run 24 the late reload below
@@ -4145,7 +4205,11 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   ASS sidecar was ready 7.8–8.3 seconds after the plan. Past the 10
   seconds, as for a first extraction of embedded text (21.8 to about 65
   seconds), the content plays without the sidecar while it downloads
-  (assumption AG-219). The selected sidecar downloads in a lane of its
+  (assumption AG-219). Options lists the plan's inventory, not the
+  content's sidecars, so another sidecar that is ready only after the
+  content was built still appears there, with no reload; choosing it
+  reloads at the position, as for any sidecar the content does not carry
+  (above). The selected sidecar downloads in a lane of its
   own, and the others take turns in a second one, so a selected track the
   server is still extracting holds none of them up, and at most two of
   ApiTask's transfers go to sidecars. Each download has 120 seconds. The

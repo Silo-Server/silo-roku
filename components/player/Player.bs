@@ -66,9 +66,12 @@ import "pkg:/source/watchparty/app.bs"
 ' playback.options.initialTracks); Detail's Auto, and a start without picks,
 ' name the version's effective audio track, else the audio the worker
 ' chooses for the profile's language and the device
-' (playback.options.initialAudio), and no subtitle; the session's
-' first plan then gets the subtitle the preferences choose from its
-' inventory (playback.options.afterStart), with at most one track_change. Nothing at load changes Roku's caption mode (assumption
+' (playback.options.initialAudio), and the subtitle the preferences choose
+' from the version's tracks by its combined ordinal (intent.autoSubtitle,
+' playback.options.startSubtitle); the session's first plan then gets the
+' subtitle the preferences choose from its inventory
+' (playback.options.afterStart), with at most one track_change when the
+' two differ. Nothing at load changes Roku's caption mode (assumption
 ' AG-75): a subtitle the preferences choose shows while captions are on.
 ' A track the viewer picks in Options, from a phone, or in Roku's *
 ' overlay is remembered in the server's track preferences for the series
@@ -832,6 +835,16 @@ sub begin(intent as Object)
     m.picks = nav.player.tracksFor(m.wanted, intent.fileId)
     initial = playback.options.initialTracks(m.watch, m.preferences, m.picks)
     playIntent = { contentId: m.itemId, fileId: intent.fileId, pinsVersion: intent.pinned, audioTracks: intent.audioTracks, effectiveAudioIndex: intent.effectiveAudioIndex, versions: intent.versions, audioIndex: initial.audioIndex, subtitleIndex: initial.subtitleIndex, audioLanguage: util.text(m.preferences.audioLanguage) }
+    if initial.subtitleRule = playback.options.RULE_AUTO
+        entries = playback.options.versionSubtitleEntries(m.version)
+        if entries.Count() > 0
+            playIntent.autoSubtitle = {
+                entries: entries,
+                prefs: initial.subtitlePrefs,
+                refused: playback.refusedSubtitles.forFile(refusedSubtitles(), util.text(m.identity.server), intent.fileId)
+            }
+        end if
+    end if
     ' The profile's quality and bitrate cap, as read before the start or the
     ' defaults (Auto, no cap); an Options choice replaces the quality for
     ' this title's session.
@@ -924,6 +937,8 @@ sub execute(command as Object)
         if command.operation = "track_change"
             dropRefusedPicks(command.tracks)
             noteRefusedSubtitle(command)
+        else if command.operation = "start"
+            noteRefusedSubtitle(command)
         end if
         refused(command.operation, util.text(command.reason))
     else if t = "bufferingPill"
@@ -964,7 +979,13 @@ sub onCommandAnswer(event as Object)
     body = invalid
     if result <> invalid and result.ok = true then body = result.body
     if command.type = "start" and util.isObject(body) and util.text(body.reason) <> "" then log.warn(LOG_TAG, "start refused", { reason: body.reason })
-    if command.type = "start" then partyStartRefused(watchparty.player.refusalReason(body))
+    if command.type = "start"
+        ' A refused Auto subtitle starts again without it (playback.session),
+        ' so the start is not the party's refusal.
+        reason = watchparty.player.refusalReason(body)
+        refusedAuto = Left(reason, 9) = "subtitle_" and util.isObject(body) and util.isObject(body.context) and util.isNumber(body.context.autoSubtitleIndex)
+        if not refusedAuto then partyStartRefused(reason)
+    end if
     reducerEvent = playback.player.answerEvent(command, body)
     if reducerEvent <> invalid then dispatch(reducerEvent)
 end sub
@@ -990,7 +1011,7 @@ sub scheduleWake()
     wake = playback.session.nextWake(m.state, now, m.env.epoch())
     wake = sooner(wake, playback.slot.wakeAt(m.slot))
     item = m.current
-    if item <> invalid and not item.assigned then wake = sooner(wake, playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt))
+    if item <> invalid and not item.assigned then wake = sooner(wake, sidecarWaitEnds(item))
     if item <> invalid and not m.leaving then wake = sooner(wake, playback.sidecars.nextRetryAt(item.sidecars))
     m.wakeTimer.control = "stop"
     if wake = invalid then return
@@ -1103,7 +1124,7 @@ end sub
 ' (2026-10-29 native embedded spike; assumption AG-652).
 sub tryAssign(item as Object)
     if item.assigned or not item.headersReady then return
-    waitEnds = playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt)
+    waitEnds = sidecarWaitEnds(item)
     if waitEnds <> invalid and m.env.now() < waitEnds
         if playback.sidecars.selectedPending(item.sidecars) then stopForSubtitle()
         return
@@ -1145,6 +1166,13 @@ sub tryAssign(item as Object)
     runSlot(playback.slot.assign(m.slot, m.video.state, item, m.env.now()))
     if playback.slot.wakeAt(m.slot) <> invalid then scheduleWake()
 end sub
+
+' Until when item's content waits for its sidecars (playback.sidecars.waitUntil):
+' on a growing copy remux, for its selected one alone, since the playlist
+' grows meanwhile and Roku joins it further in (docs/spec.md section 9.7).
+function sidecarWaitEnds(item as Object) as Dynamic
+    return playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt, not playback.session.isGrowingCopyRemux(item.plan))
+end function
 
 ' While new content waits for its selected sidecar, the Video node plays
 ' nothing: the content before it, played on, would be played again from
@@ -2872,12 +2900,18 @@ function refusedSubtitles() as Dynamic
     return invalid
 end function
 
-' A refused track_change: when the server refused its subtitle (a
+' A refused track_change or start: when the server refused its subtitle (a
 ' subtitle_* reason), that track of the playing file is noted, so neither
 ' this player's next start nor the detail page's readout counts on it.
 sub noteRefusedSubtitle(command as Object)
-    if Left(util.text(command.reason), 9) <> "subtitle_" or not util.isObject(command.tracks) or not util.isObject(command.tracks.subtitle) or m.state = invalid or m.state.plan = invalid then return
-    fileId = playback.intent.playingFile(m.state.plan.data, m.intent.fileId)
+    if Left(util.text(command.reason), 9) <> "subtitle_" or not util.isObject(command.tracks) or not util.isObject(command.tracks.subtitle) or m.state = invalid then return
+    fileId = util.text(command.fileId)
+    if m.state.plan <> invalid
+        fileId = playback.intent.playingFile(m.state.plan.data, m.intent.fileId)
+    else if fileId = "" and m.intent <> invalid
+        fileId = util.text(m.intent.fileId)
+    end if
+    if fileId = "" then return
     store = playback.refusedSubtitles.note(refusedSubtitles(), util.text(m.identity.server), fileId, command.tracks.subtitle.index)
     if not m.global.hasField("refusedSubtitles") then m.global.addFields({ refusedSubtitles: store })
     m.global.refusedSubtitles = store

@@ -225,6 +225,31 @@ namespace tests
             m.assertEqual(cmds[1], { type: "error", reason: "transcoding_disabled", message: "Cannot play", retryable: false, serverUnreachable: false })
         end sub
 
+        @it("restarts without autoSubtitle and emits refused when the server refuses the auto subtitle at start")
+        sub _()
+            env = tests.fakeEnv()
+            state = m.newSession()
+            intent = { fileId: "3488950", autoSubtitle: { entries: [{ combined_index: 2, language: "eng", codec: "subrip", source: "embedded" }], prefs: { language: "en", mode: "always", showForced: true }, refused: [] } }
+            m.send(state, env, { type: "play", intent: intent, quality: "auto", autoplay: false, catalogRuntime: 2000 })
+            cmds = m.send(state, env, {
+                type: "startResult",
+                playback_attempt_id: state.mutation.command.playback_attempt_id,
+                kind: "ok",
+                decision: tests.terminalDecision("subtitle_conversion_unsupported", false),
+                context: { installationId: "inst-1", features: ["sequenced_progress_v1"], multichannelAac: false, outputContextId: "out-1", autoSubtitleIndex: 2 }
+            })
+            m.assertEqual(m.types(cmds), ["log", "refused", "start"])
+            m.assertEqual([cmds[0].level, cmds[0].message], ["warn", "the auto subtitle was refused at start; starting without it"])
+            m.assertEqual(cmds[1], { type: "refused", operation: "start", reason: "subtitle_conversion_unsupported", fileId: "3488950", tracks: { subtitle: { index: 2 } } })
+            m.assertFalse(cmds[2].intent.DoesExist("autoSubtitle"), "the retry drops autoSubtitle without mutating the original intent")
+            m.assertTrue(intent.DoesExist("autoSubtitle"))
+            ' A start without autoSubtitleIndex still terminates normally.
+            state = m.newSession()
+            m.play(state, env, false)
+            cmds = m.startResult(state, env, "ok", tests.terminalDecision("subtitle_conversion_unsupported", false))
+            m.assertEqual(m.types(cmds), ["routeEvent", "error"])
+        end sub
+
         @it("mints a new attempt for a retryable session_expired")
         sub _()
             env = tests.fakeEnv()
@@ -770,13 +795,36 @@ namespace tests
             m.assertEqual(ParseJson(m.send(state, env, { type: "tick" })[0].bodyText).position, 1805, "progress reports source positions")
         end sub
 
-        @it("reanchors at 0 for a target in the first 10 s, and only a copy remux early")
+        @it("reanchors at 0 for a target in the first 10 s without the hold, and only a copy remux early")
         sub _()
             env = tests.fakeEnv()
             state = m.playing(env, tests.remuxPlan("plan-1", "v3:k1", 1195, 1200))
             m.assertEqual(m.cmd(m.send(state, env, { type: "seekTo", position: 4 }), "replan").members.position_seconds, tests.dbl(0))
             cmds = m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
-            m.assertEqual(m.cmd(cmds, "load").playerStart, tests.dbl(4))
+            load = m.cmd(cmds, "load")
+            m.assertEqual(load.playerStart, tests.dbl(4))
+            m.assertTrue(state.plan.leadIn)
+            ' Roku joins up to about 10 s in and ignores a PlayStart below
+            ' that: holding only makes the playlist longer at its first read.
+            m.assertFalse(load.DoesExist("holdMs"), "no hold under 10 s")
+            m.player(state, env, "playing")
+            cmds = m.position(state, env, tests.dbl(10.033))
+            m.assertEqual(m.types(cmds), ["log"], "no seek back below where Roku joined")
+            m.assertEqual(cmds[0].message, "the load started past its start; no lead-in before it")
+
+            ' A target of exactly 10 s holds.
+            state = m.playing(env, tests.remuxPlan("plan-1", "v3:k1", 1195, 1200))
+            m.assertEqual(m.cmd(m.send(state, env, { type: "seekTo", position: 10 }), "replan").members.position_seconds, tests.dbl(0))
+            m.assertEqual(m.cmd(m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0))), "load").holdMs, 1500)
+
+            ' Seeking to 0 has no lead-in before it and opens without holding 1.5 s.
+            state = m.playing(env, tests.remuxPlan("plan-1", "v3:k1", 1195, 1200))
+            m.assertEqual(m.cmd(m.send(state, env, { type: "seekTo", position: 0 }), "replan").members.position_seconds, tests.dbl(0))
+            cmds = m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
+            zeroLoad = m.cmd(cmds, "load")
+            m.assertEqual(zeroLoad.playerStart, tests.dbl(0))
+            m.assertFalse(zeroLoad.DoesExist("holdMs"))
+            m.assertFalse(state.plan.leadIn)
 
             ' A plan with a seek window that ends reanchors outside it at the
             ' target, as it always has.
@@ -2023,6 +2071,39 @@ namespace tests
             cmds = m.position(state, env, tests.dbl(25))
             m.assertEqual(m.types(cmds), ["log", "seek"])
             m.assertEqual(cmds[0].message, "the load started past its start; seeking back")
+        end sub
+
+        @it("does not reanchor or seek back a growing copy remux that starts late with less than 10 s before its start")
+        sub _()
+            env = tests.fakeEnv()
+            for each startAt in [0, 4]
+                state = m.newSession()
+                m.play(state, env, false)
+                m.startResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, startAt)))
+                m.player(state, env, "playing")
+                cmds = m.position(state, env, tests.dbl(startAt + 6.4))
+                m.assertEqual(m.types(cmds), ["log"])
+                m.assertEqual([cmds[0].level, cmds[0].message], ["warn", "the load started past its start; no lead-in before it"])
+            end for
+
+            ' A complete VOD copy remux (can_seek_anywhere) still seeks back to 0.
+            vod = tests.remuxPlan("plan-1", "v3:k1", 0, 0)
+            vod.timeline.can_seek_anywhere = true
+            state = m.newSession()
+            m.play(state, env, false)
+            m.startResult(state, env, "ok", tests.playable("s-1", vod))
+            m.player(state, env, "playing")
+            cmds = m.position(state, env, tests.dbl(6.4))
+            m.assertEqual(m.types(cmds), ["log", "seek"])
+            m.assertEqual(cmds[0].message, "the load started past its start; seeking back")
+            m.assertEqual(tests.viaJson(cmds[1].playerPosition), 0)
+
+            ' isGrowingCopyRemux distinguishes growing copy remuxes from VOD, transcode, and direct plans.
+            m.assertTrue(playback.session.isGrowingCopyRemux(tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
+            m.assertFalse(playback.session.isGrowingCopyRemux(vod))
+            m.assertFalse(playback.session.isGrowingCopyRemux(tests.directPlan("plan-1", "v3:k1")))
+            m.assertFalse(playback.session.isGrowingCopyRemux(tests.transcodePlan("plan-1", "v3:k1", 8000)))
+            m.assertFalse(playback.session.isGrowingCopyRemux(invalid))
         end sub
 
         @it("seeks a lead-in load Roku opened short of its start forward to it once, and judges the landing")

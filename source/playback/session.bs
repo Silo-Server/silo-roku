@@ -83,8 +83,9 @@ namespace playback.session
     const START_CHECK_SECONDS = 3
     ' A seek_reanchor on a copy remux asks for its stream this many seconds
     ' before the target and starts the load at the target (leadIn): Roku
-    ' opens a growing remux playlist up to 8 s past its origin and cannot
-    ' seek below that for the load's life (W0-2 on the Streaming Stick).
+    ' opens a growing remux playlist up to about 10 s past its origin and
+    ' cannot seek below that for the load's life (W0-2 on the Streaming
+    ' Stick; spikes A1 and A5 on the Ultra, for 2 to 10 s segments).
     ' On a playlist the server grows slowly (prod, a 69 Mbps 4K remux) the
     ' load opened at the origin instead, 10 s short, and the seek forward
     ' fell 4 to 6 s short (an open item, docs/spec.md section 9.6). A
@@ -540,11 +541,22 @@ namespace playback.session
             adopt(state, decision.playback_plan, "start", mutation.command, env, out)
         else if kind = "ok"
             terminal = decisionTerminal(decision)
-            out.Push(routeEvent(state, env, "terminal", {}))
-            if terminal.reason = "session_expired" and util.isTrue(terminal.retryable)
-                restart(state, env, out, {})
+            ' The subtitle the start named for Auto (playback.worker), if any.
+            autoIndex = invalid
+            if util.isObject(event.context) then autoIndex = event.context.autoSubtitleIndex
+            if Left(terminal.reason, 9) = "subtitle_" and util.isNumber(autoIndex)
+                out.Push({ type: "log", level: "warn", message: "the auto subtitle was refused at start; starting without it", fields: { reason: terminal.reason, index: autoIndex } })
+                fileId = ""
+                if util.isObject(mutation.command.intent) then fileId = util.text(mutation.command.intent.fileId)
+                out.Push({ type: "refused", operation: "start", reason: terminal.reason, fileId: fileId, tracks: { subtitle: { index: autoIndex } } })
+                restart(state, env, out, { dropAutoSubtitle: true })
             else
-                showError(state, env, out, terminal)
+                out.Push(routeEvent(state, env, "terminal", {}))
+                if terminal.reason = "session_expired" and util.isTrue(terminal.retryable)
+                    restart(state, env, out, {})
+                else
+                    showError(state, env, out, terminal)
+                end if
             end if
         else if kind = "idempotencyConflict"
             restart(state, env, out, {})
@@ -1003,13 +1015,26 @@ namespace playback.session
         end if
         if playerSeconds - plan.loadStart - elapsed <= START_SLIP_SECONDS then return
         plan.startCheck = invalid
-        if isCopyRemux(plan.data) and not plan.leadIn
-            ' Roku never seeks a growing remux playlist below where it opened
-            ' it (runs 9 and 10, W0-2 on the Stick): reanchor to the start with
-            ' a lead-in instead, once, as recovery.
-            out.Push({ type: "log", level: "warn", message: "the load started past its start; reanchoring there", fields: fields })
-            submit(state, { rank: RANK_RECOVERY, op: "seek_reanchor", position: playback.seek.sourcePosition(plan.timeline, plan.loadStart), planAttemptId: plan.attemptId }, env, out)
-            return
+        if isCopyRemux(plan.data)
+            sourceStart = playback.seek.sourcePosition(plan.timeline, plan.loadStart)
+            if sourceStart < REANCHOR_LEAD_SECONDS and not playback.seek.canSeekLocally(plan.timeline, sourceStart)
+                ' Roku joins a growing remux playlist up to about 10 s past its
+                ' origin and never seeks below where it joined (spike A1): a
+                ' start under REANCHOR_LEAD_SECONDS has no lead-in for a
+                ' reanchor, which would restart the stream at 0 and land as
+                ' late again, and a seek back cannot land. It plays on from
+                ' there, a lead-in load's included.
+                out.Push({ type: "log", level: "warn", message: "the load started past its start; no lead-in before it", fields: fields })
+                return
+            end if
+            if not plan.leadIn and sourceStart >= REANCHOR_LEAD_SECONDS
+                ' Roku never seeks a growing remux playlist below where it opened
+                ' it (runs 9 and 10, W0-2 on the Stick): reanchor to the start with
+                ' a lead-in instead, once, as recovery.
+                out.Push({ type: "log", level: "warn", message: "the load started past its start; reanchoring there", fields: fields })
+                submit(state, { rank: RANK_RECOVERY, op: "seek_reanchor", position: sourceStart, planAttemptId: plan.attemptId }, env, out)
+                return
+            end if
         end if
         out.Push({ type: "log", level: "warn", message: "the load started past its start; seeking back", fields: fields })
         sendStartSeek(state, playerSeconds, false, now, out)
@@ -1534,9 +1559,12 @@ namespace playback.session
         fields.playback_attempt_id = a.id
         fields.replan_request_id = id
         fields.position_seconds = playback.values.roundMs(position)
-        if op = "seek_reanchor" and isCopyRemux(plan.data) and not util.isTrue(request.aim)
+        if op = "seek_reanchor" and isCopyRemux(plan.data) and not util.isTrue(request.aim) and position > 0
             ' The stream starts before the target, and the load at it (leadIn);
-            ' a party's held reload asks for its aim itself (onPartyReload).
+            ' a party's held reload asks for its aim itself (onPartyReload), and
+            ' position 0 has no lead-in before it. A target under
+            ' REANCHOR_LEAD_SECONDS gets the stream from 0, where Roku joins
+            ' lowest, without the hold (adopt).
             request.leadTarget = playback.values.toDouble(position)
             lead = position - REANCHOR_LEAD_SECONDS
             if lead < 0 then lead = 0
@@ -1759,8 +1787,11 @@ namespace playback.session
         end if
         loadCommand = { type: "load", load: state.loads, plan: plan, playerStart: playerStart, autoplay: autoplay, refresh: renew }
         ' Roku honours PlayStart on a growing remux playlist only once the
-        ' playlist reaches past it at Roku's first read (W0-2 on the Stick).
-        if state.plan.leadIn then loadCommand.holdMs = REANCHOR_HOLD_MS
+        ' playlist reaches past it at Roku's first read (W0-2 on the Stick),
+        ' and never below where it joins, up to about 10 s past the stream's
+        ' origin (spike A1): a target under REANCHOR_LEAD_SECONDS gains
+        ' nothing from the hold but a later join.
+        if state.plan.leadIn and request.leadTarget >= REANCHOR_LEAD_SECONDS then loadCommand.holdMs = REANCHOR_HOLD_MS
         out.Push(loadCommand)
         if how = "reanchor" then out.Push(playback.seek.subtitleShift(timeline))
         adoptBuffering(state, plan, request, env, out)
@@ -1846,6 +1877,15 @@ namespace playback.session
     ' reopens are seek_reanchors onto a playlist that grows as it plays.
     function isCopyRemux(plan as Object) as Boolean
         return Left(util.text(plan.delivery), 13) = "server_remux_"
+    end function
+
+    ' A server copy remux whose timeline cannot seek locally at its own start
+    ' (a growing EVENT playlist, not a complete VOD playlist).
+    function isGrowingCopyRemux(plan as Dynamic) as Boolean
+        if not util.isObject(plan) or not isCopyRemux(plan) then return false
+        timeline = plan.timeline
+        if not util.isObject(timeline) then return true
+        return not playback.seek.canSeekLocally(timeline, playback.seek.sourcePosition(timeline, 0))
     end function
 
     function streamUrl(plan as Object) as String
@@ -1943,6 +1983,11 @@ namespace playback.session
         end if
         request = resumeRequest(state)
         request.restarts = restarts
+        if util.isTrue(options.dropAutoSubtitle) and util.isObject(request.intent)
+            intent = playback.values.copy(request.intent)
+            intent.Delete("autoSubtitle")
+            request.intent = intent
+        end if
         ' A card the new attempt drops hides with it.
         apply(state, playback.buffering.feed(state.buffering, { type: "new_attempt" }, env.now()), env, out)
         request.stereoAacRestart = a.stereoAacRestart or util.isTrue(options.stereoAacRestart)
