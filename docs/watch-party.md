@@ -737,7 +737,10 @@ seeks past the room and waits, paused, for the room to reach it:
   the room to its frozen frame nor be paused by a mismatch.
 
 **A copy remux's reload, aimed ahead, then held** (owner's decision,
-2026-11-01). On a copy remux every correction is a reload, a
+2026-11-01). This is for a copy remux on a growing playlist. One the
+server serves a complete playlist for, which its timeline says (spec
+section 5.7), seeks in place and corrects as a transcode does. On a
+growing copy remux every correction is a reload, a
 `seek_reanchor` that rebuilds the stream. With the lead-in reanchor (spec
 section 9.6) the Ultra on production, a 69 Mbps 4K Dolby Vision remux
 served through a proxy whose playlist the server grows slowly, opened
@@ -1127,8 +1130,10 @@ The player's part:
   room seek on a member at the end is a reload there, since the
   finished content takes no seek; a play without a seek leaves it at the
   end.
-- `planInPlace` is false for a `server_remux_*` delivery and true for
-  `original_http` and `server_transcode_hls` (section 7.5).
+- `planInPlace` is false for a `server_remux_*` delivery on a growing
+  playlist and true for `original_http`, `server_transcode_hls`, and a
+  copy remux whose timeline says its playlist is complete (section 7.5;
+  spec section 5.7, `playback.seek.isGrowingRemux`).
 - The player executes `playerCommand` at once, the play state first and
   then the seek, through the session reducer (`seekTo`, or `partyReload`
   for a correction reload: a local reload of the plan where the timeline
