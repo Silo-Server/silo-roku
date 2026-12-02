@@ -2386,3 +2386,37 @@ folder. Assumption AG-654.
   plan's `DEFAULT` with a rendition selected, where the listing should name
   the plan's rendition otherwise and hold; the unit tests cover it. The Ultra
   has not run the preselect.
+
+## 2026-12-02 copy remux starts and seeks on a growing playlist (Ultra, OS 16.0.4)
+
+2026-12-02, physical Ultra 4850X on Roku OS 16.0.4 build 853, an
+`npm run sideload:dev` build of this app with the AG-662 start fix, signed in
+to an isolated lab stack on silo-server main through a request-logging relay.
+The stack serves a copy remux as the growing MPEG-TS playlist
+(`server_remux_hls`, `hls_packaging_required`, 2 s segments). The profile's
+subtitles are always/English, so every start runs Auto; caption mode was Off on
+the device. Facts come from the console, ECP `query/media-player`, the relay's
+request log, and the server's route events. Screenshots and the console stay in
+the tester's private evidence folder. Assumption AG-662.
+
+| Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Copy remux start from 0 (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 MKV HEVC Main 10 2160p DV P8.1 (HDR10 base), E-AC-3 JOC 5.1, 38 SRT | Detail Play, Auto subtitle; three starts | PASS | One start request each, naming the Auto subtitle; no `track_change`, reanchor or seek back. Roku read 10, 15 and 14 listed segments and joined at about 2, 10.033 and 10.033 s; the two starts more than 3 s late logged it and played on. First frame 1617, 1597 and 1426 ms; 71–73 s played, no stall. The WebVTT rendition loaded each time. Before the change (spike A1, same stack and file), each start made three loads and ended at 9.9 s. |
+| Copy remux resume (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | Detail Resume, 300 s saved (start 293 s after the 7 s rewind) | PASS | The first load joined 3.03 s past its start; one lead-in reanchor (a stream from 11 s before the target, 1.5 s hold) joined at 292.03 s, 0.97 s before the target. No second reanchor; 63 s played, no stall. |
+| Copy remux early resume (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | deep link, 13 s saved (start 6 s); Detail offers Resume only past 30 s | PASS | The stream started at 4 s and Roku joined at 14.03 s, more than 13 s in; one reanchor to a stream from 0, which Roku joined at 10.03 s, and the player played on. 65 s played, no stall. |
+| Copy remux seek under 10 s (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | Left from about 14.5 s (target 4.53 s) | PASS | One `seek_reanchor` to a stream from 0, without the hold; Roku joined at 10.03 s, 5.5 s past the target, and played on. No further reload. |
+| Copy remux far seek | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | voice transport "forward 1200 s" from 40.03 s | PASS | One `seek_reanchor` with a lead-in stream from 1228 s; Roku landed at 1240.03 s, on the target, and played 39 s with no stall. |
+
+- Not covered: cues on screen (caption mode Off; the rendition loaded) and
+  audio. The console logs only that the start carries `subtitle_track_index`,
+  not its value; `afterStart` sent no `track_change`, so it matched the first
+  plan. Detail cannot offer the early resume, so the 13 s position was saved
+  through the sync API and started with a deep link, which applies the same
+  Resume rule.
+- The far seek was a Roku voice transport event sent through ECP `input`;
+  ECP Right presses arrive 0.3 s apart, past the 200 ms merge. The injected
+  event carries no `id`, so `EventResponse` printed a BrightScript error; real
+  voice events carry one.
+- In the seek run, the old load's segment prefetches reached the reanchor's new
+  FFmpeg run and got four 404s before the old `Video` node stopped. Playback was
+  not affected.
