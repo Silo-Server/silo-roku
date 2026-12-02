@@ -3351,8 +3351,15 @@ The first release consumes:
   from a Home row whose section carries `library_id` (a row filtered to one
   library, silo-server #5758), so the server's
   `catalog.scope_versions_to_library` setting applies; its season and
-  episode reads send the same `library_id`. Titles opened from a row's
-  Explore all page or a collection page send none;
+  episode reads send the same `library_id`. `getWatchState` is never
+  narrowed, so the page's Edition and Version menus, and Auto, offer only
+  the watch state's files that the item read (a movie) or the episode list
+  (an episode) listed, and every file when none of those can start
+  (`catalog.selection.scoped`), as the web offers its scoped item read's
+  versions. The player reads the watch state again for itself, so its own
+  Options menu, Up Next, and a Play pressed before the page's read arrives
+  (`playback.intent.chooseVersion`) still choose from every file. Titles
+  opened from a row's Explore all page or a collection page send none;
 - `GET /api/v2/catalog/box-sets?q=`, `GET /api/v2/catalog/box-sets/{id}?library_id=`,
   and `GET /api/v2/catalog/items/{id}/box-set` for movie box sets in
   Search, the box set page, and a movie page's row, when the search
