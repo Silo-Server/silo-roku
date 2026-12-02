@@ -123,7 +123,7 @@ npm run ci             # the pull request checks: lint, format, build, size,
                        # hygiene, Static Analysis, contract, and tests
 ```
 
-Static Analysis needs Java 21 and unzip. Headless results are not device
+Static Analysis needs Java 25 and unzip. Headless results are not device
 evidence; `scripts/device-check.sh` runs the cold-launch, performance, and
 deep-link checks on a real Roku.
 

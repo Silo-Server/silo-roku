@@ -117,7 +117,7 @@ Source: [Static Analysis](https://developer.roku.com/dev/docs/static-analysis-to
 and the [`sca-cmd` changelog](https://devtools.web.roku.com/static-channel-analysis/CHANGELOG.md).
 Errors block publishing; warnings do not, today.
 
-- [x] Local `sca-cmd` 15.0.3 in CI, sha256-pinned (`scripts/sca.sh`,
+- [x] Local `sca-cmd` 16.1.0 in CI, sha256-pinned (`scripts/sca.sh`,
   assumption AG-7); CI fails on errors and on Monitoring warnings. The weekly
   job flags a new upstream build (`.github/workflows/sca-weekly.yml`).
 - [ ] Dashboard Static Analysis on a signed package. Never run: there is no
