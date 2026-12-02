@@ -72,7 +72,9 @@ package=${1:-out/silo-roku.zip}
 [ -e "$package" ] || { echo "missing $package; run npm run build" >&2; exit 1; }
 package=$(cd "$(dirname "$package")" && pwd)/$(basename "$package")
 command -v java > /dev/null || { echo "sca-cmd $SCA_CMD_VERSION needs Java $SCA_CMD_JAVA or later on PATH" >&2; exit 1; }
-java_major=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^[[:space:]]*java\.specification\.version = \([0-9]*\).*/\1/p')
+# A launcher without a runtime (macOS's /usr/bin/java stub) exits non-zero;
+# that reads as an unknown version rather than stopping the script silently.
+java_major=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^[[:space:]]*java\.specification\.version = \([0-9]*\).*/\1/p' || true)
 [ "${java_major:-0}" -ge "$SCA_CMD_JAVA" ] ||
     { echo "sca-cmd $SCA_CMD_VERSION needs Java $SCA_CMD_JAVA or later; java on PATH is ${java_major:-unknown}" >&2; exit 1; }
 

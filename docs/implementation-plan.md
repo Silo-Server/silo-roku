@@ -991,8 +991,8 @@ number.
 **`sca-cmd` supply:** the pinned zip comes from a mirror the maintainers choose
 before M0-3 merges (it is Apache-2.0), cached in CI. On a cache miss with a changed
 upstream hash the job fails with a "bump the pin" instruction; it never falls back
-to the live tool silently. A weekly job runs the live `sca-cmd` and flags a hash
-change.
+to the live tool silently. A weekly job downloads the live `sca-cmd` and flags a
+hash change; it does not run the tool.
 
 **Headless limits:** under brs-node async `roUrlTransfer` is synchronous, memory
 events and `roRenderThreadQueue` are absent or unverified, and `@SGNode` suites can
