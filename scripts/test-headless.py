@@ -60,6 +60,9 @@ SHARDS = [
     ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
     ("detail-tracks", ["views/detailTracks.spec.bs", "auth", "control"]),
     ("views", ["views"]),
+    # The multi-episode row specs build detail pages; the views shard sat at
+    # its heap limit without them.
+    ("detail-ranges", ["views/detailEpisodeRange.spec.bs"]),
     ("player", ["player"]),
     # The player shard sat at its heap limit (it ran out at 1,900 MB before
     # the shared catalog arrived), and the catalog's larger tables tipped it

@@ -1632,6 +1632,40 @@ their existing HD/FHD assets.
     or a search result), in that episode's season, then the last episode
     focused; switching season makes its first episode active, as both
     existing apps do.
+- **Multi-episode rows** (silo-server #5477). A file that holds several
+  consecutive episodes (named like `S12E15-E16`) is one row of the season's
+  episodes, its first episode's, carrying `episode_number_end` and the later
+  episodes in `spanned_episodes`, which are not rows of their own
+  (`source/catalog/episodeRange.bs`, matching silo-server's
+  `web/src/lib/episodeRange.ts`).
+  - Its card's caption reads "S01E04–E05 · Title" (`catalog.episodeRangeTag`,
+    padded as `catalog.episodeTag`) over "2 episodes"
+    (`detail.episodeRangeCount`) after a 20 px stack mark, then the air
+    date and runtime. The title is the first episode's own title, as
+    stored ("Aliens of London (1)"), never a title combined from the
+    episodes'. The audio guide reads the range as "Season 1, Episodes 4 to
+    5" (`detail.episodeRangeSpoken`).
+  - Described by the hero, its metadata line ends "Season 1 · 2 episodes",
+    its synopsis is the first episode's "Title · overview", and
+    Play reads "Play S1:E4–E5" or "Resume S1:E4–E5"
+    (`detail.playEpisodeRange`, `detail.resumeEpisodeRange`).
+  - When its episodes' descriptions differ (trimmed) and the profile shows
+    them, tabs "E4", "E5" (`detail.episodePartCode`, spoken
+    `detail.episodePartSpoken`) sit 8 px under the synopsis, which gives up
+    a line for them, so nothing below moves: compact season pills, 36 px
+    tall with 20 px labels, as tvOS's `TVHeroEpisodePartTabs`. Up from the
+    action row reaches them; moving focus onto a tab selects it, and the
+    synopsis shows that episode's "Title · overview". The first is
+    selected whenever the hero describes the row anew, after the series
+    info or playback too. Play still plays the video.
+  - An episode folded into another row's video, opened directly (a search
+    result or a Continue Watching card), keeps its own identity, as on
+    Android TV: Play plays it, the hero describes it by its own number,
+    title, and description, and the rail rests on the row that plays it. A
+    pill in the credit line's place, above the readout, reads "2 episodes ·
+    Part of S12E15–E16 · Title" (`detail.episodePartOf`) after the stack
+    mark; Up from the action row reaches it, and OK makes the row active
+    and focuses it on the rail. Focus landing on that card does the same.
 - **Cast and recommendations.**
   - After the hero on movies, or the episode rail on series, show Cast &
     Crew, then Trailers & More, then a movie's box set, then Related Movies
@@ -2669,6 +2703,10 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The spoiler settings the server last confirmed are cached per server and profile across launches, so a cold start hides at once | Kept only for the session: a cold start hides nothing until the shell's read answers (two small requests, usually before Home's rows); returning to a profile read earlier in the session applies its answer at once | Roku's 32 KB registry is already split between the session, saved servers, and Browse's preferences (AG-465) |
 | The spoiler settings refresh on return to the foreground | They refresh when a page with the top bar starts, and when Settings reads or saves them | A Roku channel is not resumed from the background (AG-466) |
 | The series hero hides an episode's description only when both its rail row and its playback detail say it is unwatched | The rail card's watch state decides | The page reads an episode's watch detail only once focus rests on it (section 5.6); the rail card is the state on screen |
+| A multi-episode video's hero reads "S1·E4–E5 · 2 episodes" on its metadata line (`detail.episodeRangeCode`) | "Season 1 · 2 episodes" | Roku's hero names the season in words, and the catalog ships no "Episodes 4–5" wording for Roku; Play names the range |
+| A multi-episode video's episode tabs are 38 px pills (`TVHeroEpisodePartTabs`) | 36 px | Roku's nearest capsule 9-patch is 36 px (`images/firstrun/capsule_36_fill`) |
+| An episode folded into another's video, opened directly, opens that video's card (tvOS's `selectFoldedEpisodeAnchor`) | It stays itself, with a "Part of …" link above the action row (Android TV) | The approved design for the TV apps keeps the episode the viewer asked for |
+| The player's episode tag and Watch Party's episode lines name a multi-episode video by its range (`EpisodeLabel` with `end`) | They name one episode, as "S1 · E4" | Those lines' strings have no range form for Roku yet, and the card and Play already name the range; adding them is follow-up work |
 | The Details table has no Genres row | Genres is a row (Android TV) | The metadata line shows only the first two genres |
 | A detail page visited lately paints at once from a cache of 20 pages and refreshes quietly | Every visit reads the page again, painting the card's seed meanwhile | Implementation plan section 4.8 bounds the metadata kept on 512 MB devices |
 | Rewind and fast-forward skip (Android TV) | Rewind and fast-forward drive the rate ladder | Roku remote convention |
