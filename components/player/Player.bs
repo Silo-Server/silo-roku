@@ -235,6 +235,9 @@ const ERROR_BUTTON_HEIGHT = 62
 ' How long the start waits for the profile's preferences once the watch
 ' projection has answered; both are read at once.
 const PREFERENCES_WAIT_MS = 2000
+' How long cached profile preferences satisfy a fresh player open without
+' stalling start behind /settings/effective.
+const PREFERENCES_CACHE_TTL_MS = 300000
 ' How long after an in-place subtitle switch, or the player's selection
 ' once content settles, Roku may still report the track before it as the
 ' one it plays (checkSubtitle, confirmSubtitle).
@@ -465,6 +468,10 @@ sub init()
     ' The seek previews' latest manifest read, and the file they are for.
     m.previewFetch = invalid
     m.previewFileId = ""
+    ' Deferred startup reads flushed on first frame so they do not contend with
+    ' initial media fetches.
+    m.pendingPreviewFileId = ""
+    m.pendingResolveNext = false
     ' Replay forced captions on over "Instant replay" (replayCaptions).
     m.replayForced = false
     ' The mode before Silo's last caption-mode write and until when Roku's
@@ -642,13 +649,44 @@ sub loadWatch()
 end sub
 
 ' The profile's playback preferences, once per session and in parallel with
-' the watch projection: the start never waits for them, and the defaults
-' apply until they answer or when the read fails.
+' the watch projection: a recent cache entry satisfies start immediately while
+' a background refresh still runs.
 sub loadPreferences()
     if m.preferencesRequested then return
     m.preferencesRequested = true
+    cacheKey = preferencesCacheKey()
+    if cacheKey <> "" and m.global <> invalid and m.global.hasField("playbackPreferencesCache")
+        entry = m.global.playbackPreferencesCache
+        if util.isObject(entry) and entry.key = cacheKey and util.isNumber(entry.cachedAt) and m.env.now() - entry.cachedAt < PREFERENCES_CACHE_TTL_MS and util.isObject(entry.preferences)
+            m.preferences = entry.preferences
+            m.preferencesRead = true
+            if not m.autoplayChosen then setAutoplay(m.preferences.autoPlayNext)
+            if util.isString(entry.bufferingMode) and entry.bufferingMode <> "" and not inParty() then m.bufferingMode = entry.bufferingMode
+        end if
+    end if
     m.requests[api.send(playback.preferences.request(), handleFor("onPreferences"))] = "preferences"
     m.requests[api.send(playback.preferences.bufferingRequest(), handleFor("onBufferingMode"))] = "bufferingMode"
+end sub
+
+function preferencesCacheKey() as String
+    if util.isObject(m.top.entry) and nav.player.identityOf(m.top.entry.params) <> invalid then return ""
+    view = api.session.current()
+    if view = invalid or not util.isObject(view.profile) then return ""
+    origin = util.text(view.origin)
+    profileId = util.text(view.profile.id)
+    if origin = "" or profileId = "" then return ""
+    return origin + "|" + profileId
+end function
+
+sub savePreferencesCache()
+    cacheKey = preferencesCacheKey()
+    if cacheKey = "" or m.global = invalid then return
+    entry = { key: cacheKey, preferences: m.preferences, bufferingMode: m.bufferingMode, cachedAt: m.env.now() }
+    if not m.global.hasField("playbackPreferencesCache")
+        m.global.addFields({ playbackPreferencesCache: entry })
+    else
+        m.global.playbackPreferencesCache = entry
+    end if
 end sub
 
 ' The profile's playback.buffering_quality_mode, which may answer after the
@@ -682,6 +720,7 @@ sub onPreferences(event as Object)
     end if
     m.preferences = playback.preferences.parse(body)
     m.preferencesRead = true
+    if result <> invalid and result.ok = true then savePreferencesCache()
     if not m.autoplayChosen then setAutoplay(m.preferences.autoPlayNext)
     runUpNext({ type: "prompt", seconds: m.preferences.nextUpPromptSeconds })
     ' An answer after begin keeps a party skipping nothing by itself, as
@@ -1040,12 +1079,20 @@ end function
 sub planLoaded(plan as Object)
     fileId = playback.intent.playingFile(plan, m.intent.fileId)
     m.version = playback.intent.versionOf(m.watch, fileId)
-    followPreviews(fileId)
+    if m.titlePlayed
+        followPreviews(fileId)
+    else
+        m.pendingPreviewFileId = fileId
+    end if
     followMarkers(fileId)
     change = invalid
     if m.firstPlan
         m.firstPlan = false
-        resolveNext()
+        if m.titlePlayed
+            resolveNext()
+        else
+            m.pendingResolveNext = true
+        end if
         change = playback.options.afterStart(plan, m.version, playback.options.initialTracks(m.watch, m.preferences, m.picks), refusedSubtitles(), util.text(m.identity.server))
         if change <> invalid and m.captionMode = playback.options.CAPTION_OFF and playback.options.burnsIn(plan, change.tracks)
             m.burnWanted = change.tracks.subtitle
@@ -1364,6 +1411,15 @@ sub onVideoState()
         ' Playback accepts remote keys: a deep-link launch fires AppLaunchComplete.
         m.top.ready = true
         shuffleFirstFrame()
+        if m.pendingPreviewFileId <> ""
+            pendingFile = m.pendingPreviewFileId
+            m.pendingPreviewFileId = ""
+            followPreviews(pendingFile)
+        end if
+        if m.pendingResolveNext
+            m.pendingResolveNext = false
+            resolveNext()
+        end if
     end if
     if videoState = "playing" and m.pauseLoad <> invalid and m.pauseLoad = load
         ' A plan adopted while the viewer had paused opens paused.
