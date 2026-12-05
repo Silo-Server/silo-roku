@@ -2420,3 +2420,31 @@ the tester's private evidence folder. Assumption AG-662.
 - In the seek run, the old load's segment prefetches reached the reanchor's new
   FFmpeg run and got four 404s before the old `Video` node stopped. Playback was
   not affected.
+
+## 2026-12-05 an original's audio track (TCL, OS 16.0.4)
+
+2026-12-05, physical TCL 55R625 Roku TV on Roku OS 16.0.4, device language
+English, `npm run sideload:dev` builds of main (before) and of the
+silo-roku#127 fix (after), signed in to an isolated lab stack on
+silo-server main through a relay. Fixtures are generated MKV files, H.264
+1080p with two 5.1 audio tracks: "Korean default" (Korean E-AC-3, the
+default, then English AC-3), the same with both tracks E-AC-3, and "English
+default" (English AC-3, the default, then Korean E-AC-3). The tracks' codecs
+differ so that the console's `audioformat` and ECP `query/media-player`
+show which one Roku plays. Assumption AG-663.
+
+| Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Korean default under Auto, before | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | main build; Detail Audio "Auto · Korean · EAC3 · 5.1", Play | FAIL | Start without `audio_track_index`; plan `original_http` (`validated_original_playback`), `audio_codec` eac3. First frame `audioformat` ac3, ECP `audio="ac3"`: Roku plays English. Options Stats: Recipe "h264/eac3 6 ch", Audio format "ac3". |
+| Korean picked on Detail, before | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | main build; Detail Audio Korean, Play | FAIL | The start carries `audio_track_index`; same plan; Roku plays ac3. |
+| Options English, then Korean, before | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | main build; Options Audio English, then Korean | FAIL | English: `track_change` to `server_remux_hls` (`hls_packaging_required`), ac3, as planned. Korean: `track_change` back to `original_http` eac3; Roku plays ac3 again, with Korean checked in Options. |
+| Roku's list at the first frame (probe) | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default; both E-AC-3 | main with a log-only probe | — | `Video.audioTrack` read ""; `availableAudioTracks` listed `[{Track:"2", Language:"kor", Format:"Dolby Digital Plus"}, {Track:"3", Language:"eng", Format:"Dolby Digital"}]`, and "Dolby Digital Plus" for both tracks of the second file. |
+| The three paths, after | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | fix build; Detail Auto, Detail Korean, Options English then Korean | PASS | Each `original_http` first frame logs "the plan's audio track is selected" `{track: "2", reported: "2"}`; Roku rebuffers about 0.4 s and reports `audioformat` eac3, ECP `audio="eac3"`. Options Stats: Recipe "h264/eac3 6 ch", Audio format "eac3". The English remux is unchanged (one track, nothing written). |
+| Seeks and pause after the write | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | write probe; Right, Right, Left, Play ×2 | PASS | eac3 after each skip and after pause and resume; no overlay choice or `track_change`. |
+| Track already playing | 2026-12-05 | 55R625 / 16.0.4 | TV | English default | fix build; deep link | PASS | Track "2" written; no rebuffer or state change; ac3 throughout. |
+| Both tracks E-AC-3 | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default, both E-AC-3 | fix build; deep link | PASS | Track "2" written, then the same 0.4 s rebuffer as a switch; the codec cannot show which track plays. |
+
+- Not covered: audio heard (the TV's output was not captured), other Roku
+  models, MP4 originals, a plan adopted while paused, and Watch Party.
+- The TV's `*` key opens its own settings during full-screen playback, so
+  Roku's audio overlay was not exercised.

@@ -4056,6 +4056,16 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   subtitle means subtitles off, or, while another `track_change` is in
   flight or waiting, the member that one asks for: an audio and a subtitle
   chosen before either's plan arrives are both requested.
+- On an original (`original_http`, an MKV or MP4 the server sends as it
+  is), Roku plays the audio track in the device's preferred audio
+  language, not the container's default track, while the server plans an
+  original only when the plan's track is that default (the client does not
+  claim `client_selected_audio_track_v1`). At the content's first frame the
+  player selects the plan's track in `Video.availableAudioTracks`. Roku's
+  `Track` is the container's track number, which the watch projection does
+  not give, so the track is found by language, and only when no other track
+  on either list has that language; otherwise Roku's pick stands
+  (assumption AG-663).
 - A track or quality change the viewer asked for that the server refuses
   leaves the plan playing as it was, and a notice says so ("Can't switch to
   that track.", "Can't switch to that quality."). A `track_change` the

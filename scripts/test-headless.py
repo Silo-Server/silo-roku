@@ -72,7 +72,9 @@ SHARDS = [
     # The party player's specs outgrew the player shard's heap once main's
     # rendition and native-subtitle specs joined it.
     ("player-party", ["player/party.spec.bs"]),
-    ("player-remote", ["player/shuffle.spec.bs", "player/remote.spec.bs", "player/voice.spec.bs"]),
+    # The audio track spec builds a player too, so it joins this shard rather
+    # than the player shard at its heap limit.
+    ("player-remote", ["player/shuffle.spec.bs", "player/remote.spec.bs", "player/voice.spec.bs", "player/audioTrack.spec.bs"]),
     ("screens", ["library", "people", "personal", "search", "settings", "calendar"]),
     # Home's screens and the row page outgrew the screens shard's heap on CI.
     ("home", ["home"]),
