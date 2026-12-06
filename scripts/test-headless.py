@@ -49,6 +49,10 @@ KILL_AFTER = 10
 # a shard's specs create, so the specs that build players and detail pages
 # are spread out; the longest shards come first.
 SHARDS = [
+    # The grid pagination specs take most of tests/catalog/'s wall time and
+    # pushed the combined catalog shard past the 300 s CI timeout once the
+    # episode-range specs joined it.
+    ("catalog-grid", ["catalog/grid.spec.bs"]),
     ("catalog", ["catalog", "views/detailPersonalBack.spec.bs", "views/detailExtras.spec.bs", "views/detailBoxSet.spec.bs"]),
     ("playback", ["playback"]),
     ("player-captions", ["player/captions.spec.bs"]),
@@ -60,6 +64,9 @@ SHARDS = [
     ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
     ("detail-tracks", ["views/detailTracks.spec.bs", "auth", "control"]),
     ("views", ["views"]),
+    # The multi-episode row specs build detail pages; the views shard sat at
+    # its heap limit without them.
+    ("detail-ranges", ["views/detailEpisodeRange.spec.bs"]),
     ("player", ["player"]),
     # The player shard sat at its heap limit (it ran out at 1,900 MB before
     # the shared catalog arrived), and the catalog's larger tables tipped it
