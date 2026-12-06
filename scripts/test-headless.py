@@ -75,7 +75,8 @@ SHARDS = [
     # The catalog's error.* and home.section.* keys tipped the player shard
     # over again: the skip-credits specs run on their own too, and the
     # skip-recap specs beside them.
-    ("player-credits", ["player/skipCredits.spec.bs", "player/skipRecap.spec.bs"]),
+    # The preferences cache specs build players too, so they join this small shard.
+    ("player-credits", ["player/skipCredits.spec.bs", "player/skipRecap.spec.bs", "player/preferencesCache.spec.bs"]),
     # The party player's specs outgrew the player shard's heap once main's
     # rendition and native-subtitle specs joined it.
     ("player-party", ["player/party.spec.bs"]),

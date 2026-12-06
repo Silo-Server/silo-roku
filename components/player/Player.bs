@@ -19,6 +19,7 @@ import "pkg:/source/playback/options.bs"
 import "pkg:/source/playback/chapters.bs"
 import "pkg:/source/playback/player.bs"
 import "pkg:/source/playback/preferences.bs"
+import "pkg:/source/playback/preferencesCache.bs"
 import "pkg:/source/playback/refusedSubtitles.bs"
 import "pkg:/source/playback/session.bs"
 import "pkg:/source/playback/sidecarCache.bs"
@@ -235,6 +236,10 @@ const ERROR_BUTTON_HEIGHT = 62
 ' How long the start waits for the profile's preferences once the watch
 ' projection has answered; both are read at once.
 const PREFERENCES_WAIT_MS = 2000
+' How long cached profile preferences satisfy a fresh player open without
+' stalling start behind /settings/effective: seconds of the wall clock,
+' which every player reads alike (m.env.now restarts with each player).
+const PREFERENCES_CACHE_TTL_SECONDS = 300
 ' How long after an in-place subtitle switch, or the player's selection
 ' once content settles, Roku may still report the track before it as the
 ' one it plays (checkSubtitle, confirmSubtitle).
@@ -457,6 +462,7 @@ sub init()
     ' in Options or on the panel, which writes it for this device.
     m.autoplayNext = m.preferences.autoPlayNext
     m.autoplayChosen = false
+    m.autoplayWritten = false
     ' The Options panel while it is open, its copy, and the model it was
     ' last given, as JSON.
     m.optionsPanel = invalid
@@ -470,6 +476,10 @@ sub init()
     ' The seek previews' latest manifest read, and the file they are for.
     m.previewFetch = invalid
     m.previewFileId = ""
+    ' Deferred startup reads flushed on first frame so they do not contend with
+    ' initial media fetches.
+    m.pendingPreviewFileId = ""
+    m.pendingResolveNext = false
     ' Replay forced captions on over "Instant replay" (replayCaptions).
     m.replayForced = false
     ' The mode before Silo's last caption-mode write and until when Roku's
@@ -647,13 +657,70 @@ sub loadWatch()
 end sub
 
 ' The profile's playback preferences, once per session and in parallel with
-' the watch projection: the start never waits for them, and the defaults
-' apply until they answer or when the read fails.
+' the watch projection: a recent cache entry satisfies start immediately while
+' a background refresh still runs.
 sub loadPreferences()
     if m.preferencesRequested then return
     m.preferencesRequested = true
+    entry = preferencesCacheEntry()
+    if entry <> invalid
+        if preferencesCacheFresh(entry.preferencesAt) and util.isObject(entry.preferences)
+            m.preferences = entry.preferences
+            m.preferencesRead = true
+            if not m.autoplayChosen then setAutoplay(m.preferences.autoPlayNext)
+            applySkipSeconds()
+        end if
+        if preferencesCacheFresh(entry.bufferingAt) and util.isString(entry.bufferingMode) and entry.bufferingMode <> "" and not inParty() then m.bufferingMode = entry.bufferingMode
+    end if
     m.requests[api.send(playback.preferences.request(), handleFor("onPreferences"))] = "preferences"
     m.requests[api.send(playback.preferences.bufferingRequest(), handleFor("onBufferingMode"))] = "bufferingMode"
+end sub
+
+' The cache entry's key: the server, account, and profile the player reads
+' as, or "" for a phone's borrowed identity, which is never cached.
+function preferencesCacheKey() as String
+    if util.isObject(m.top.entry) and nav.player.identityOf(m.top.entry.params) <> invalid then return ""
+    view = api.session.current()
+    if view = invalid or not util.isObject(view.profile) then return ""
+    origin = util.text(view.origin)
+    accountId = util.text(view.accountId)
+    profileId = util.text(view.profile.id)
+    if origin = "" or accountId = "" or profileId = "" then return ""
+    return origin + "|" + accountId + "|" + profileId
+end function
+
+' This profile's entry, { key, preferences, preferencesAt, bufferingMode,
+' bufferingAt }, each part with the wall-clock second its own answer came;
+' invalid when there is none. Settings' writes and a sign-out clear it.
+function preferencesCacheEntry() as Dynamic
+    cacheKey = preferencesCacheKey()
+    if cacheKey = "" or m.global = invalid or not m.global.hasField("playbackPreferencesCache") then return invalid
+    entry = m.global.playbackPreferencesCache
+    if not util.isObject(entry) or util.text(entry.key) <> cacheKey then return invalid
+    return entry
+end function
+
+' Whether a part stamped at (wall-clock seconds) is recent enough; one from
+' a clock that has since gone back is not.
+function preferencesCacheFresh(at as Dynamic) as Boolean
+    if not util.isNumber(at) then return false
+    age = m.env.epoch() - at
+    return age >= 0 and age < PREFERENCES_CACHE_TTL_SECONDS
+end function
+
+' Keeps part, the preferences or the buffering mode as its own answer gave
+' it, in this profile's entry beside the other part.
+sub savePreferencesCache(part as Object)
+    cacheKey = preferencesCacheKey()
+    if cacheKey = "" or m.global = invalid then return
+    entry = preferencesCacheEntry()
+    if entry = invalid then entry = { key: cacheKey }
+    entry.Append(part)
+    if not m.global.hasField("playbackPreferencesCache")
+        m.global.addFields({ playbackPreferencesCache: entry })
+    else
+        m.global.playbackPreferencesCache = entry
+    end if
 end sub
 
 ' The profile's playback.buffering_quality_mode, which may answer after the
@@ -666,6 +733,9 @@ sub onBufferingMode(event as Object)
     if result = invalid or result.ok <> true then return
     mode = playback.preferences.bufferingMode(result.body)
     if mode = invalid then return
+    ' The profile's mode, which a party's player caches too: a party
+    ' ignores the cached mode as it ignores this answer.
+    savePreferencesCache({ bufferingMode: mode, bufferingAt: m.env.epoch() })
     ' A party never shows the buffering card or steps quality down
     ' (docs/watch-party.md section 4.10): it keeps "never".
     if inParty() then return
@@ -683,10 +753,21 @@ sub onPreferences(event as Object)
     else
         status = 0
         if result <> invalid then status = result.status
+        ' Preferences already read come from the cache (loadPreferences),
+        ' and the session keeps them over a failed refresh.
+        if m.preferencesRead
+            log.warn(LOG_TAG, "the playback preferences could not be refreshed; keeping the cached ones", { status: status })
+            return
+        end if
         log.warn(LOG_TAG, "the playback preferences could not be read; using the defaults", { status: status })
     end if
     m.preferences = playback.preferences.parse(body)
+    ' An autoplay toggle made before this answer arrived is newer than it:
+    ' keep it, and leave the cache empty, as the write left it, so the next
+    ' player reads the server again.
+    if m.autoplayWritten then m.preferences.autoPlayNext = m.autoplayNext
     m.preferencesRead = true
+    if body <> invalid and not m.autoplayWritten then savePreferencesCache({ preferences: m.preferences, preferencesAt: m.env.epoch() })
     if not m.autoplayChosen then setAutoplay(m.preferences.autoPlayNext)
     runUpNext({ type: "prompt", seconds: m.preferences.nextUpPromptSeconds })
     ' An answer after begin keeps a party skipping nothing by itself, as
@@ -702,10 +783,15 @@ sub onPreferences(event as Object)
     if m.skip <> invalid and playback.skipIntro.modeOf(introMode) <> m.skip.mode then runSkip({ type: "mode", mode: introMode })
     runRecap({ type: "autoSkip", value: autoSkipRecap })
     runCredits({ type: "autoSkip", value: autoSkipCredits })
+    applySkipSeconds()
+    if m.waiting <> invalid then beginWaiting()
+end sub
+
+' The profile's skip intervals, for the controls' back and forward steps.
+sub applySkipSeconds()
     m.overlay.skipBackSeconds = m.preferences.skipBackSeconds
     m.overlay.skipForwardSeconds = m.preferences.skipForwardSeconds
     dispatchControls({ type: "preferences", skipBackSeconds: m.preferences.skipBackSeconds, skipForwardSeconds: m.preferences.skipForwardSeconds })
-    if m.waiting <> invalid then beginWaiting()
 end sub
 
 ' The preferences are late: the start goes ahead with the defaults.
@@ -1045,12 +1131,20 @@ end function
 sub planLoaded(plan as Object)
     fileId = playback.intent.playingFile(plan, m.intent.fileId)
     m.version = playback.intent.versionOf(m.watch, fileId)
-    followPreviews(fileId)
+    if m.titlePlayed
+        followPreviews(fileId)
+    else
+        m.pendingPreviewFileId = fileId
+    end if
     followMarkers(fileId)
     change = invalid
     if m.firstPlan
         m.firstPlan = false
-        resolveNext()
+        if m.titlePlayed
+            resolveNext()
+        else
+            m.pendingResolveNext = true
+        end if
         change = playback.options.afterStart(plan, m.version, playback.options.initialTracks(m.watch, m.preferences, m.picks), refusedSubtitles(), util.text(m.identity.server))
         if change <> invalid and m.captionMode = playback.options.CAPTION_OFF and playback.options.burnsIn(plan, change.tracks)
             m.burnWanted = change.tracks.subtitle
@@ -1371,6 +1465,15 @@ sub onVideoState()
         ' Playback accepts remote keys: a deep-link launch fires AppLaunchComplete.
         m.top.ready = true
         shuffleFirstFrame()
+        if m.pendingPreviewFileId <> ""
+            pendingFile = m.pendingPreviewFileId
+            m.pendingPreviewFileId = ""
+            followPreviews(pendingFile)
+        end if
+        if m.pendingResolveNext
+            m.pendingResolveNext = false
+            resolveNext()
+        end if
     end if
     if videoState = "playing" and m.pauseLoad <> invalid and m.pauseLoad = load
         ' A plan adopted while the viewer had paused opens paused.
@@ -3693,6 +3796,8 @@ end sub
 ' leaves the profile as it was, and the toggle holds for this player.
 sub writeAutoplay(value as Boolean)
     m.preferences.autoPlayNext = value
+    m.autoplayWritten = true
+    playback.preferencesCache.forget(m.global)
     request = playback.preferences.autoPlayWrite(value)
     m.requests[api.send(request, handleFor("onAutoplayWritten"))] = "autoplayWrite"
 end sub
