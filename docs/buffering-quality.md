@@ -329,16 +329,16 @@ stops being the playing plan: replaced, stopped, failed or a new attempt.
     and positive, and `headroom_kbps >= ceil(probe.kbps * 1.25)`
     (`Int((probe.kbps * 5 + 3) / 4)`). Lower-bound probes and probes taken
     within the clean playback window are preserved.
-  - Retiring a probe records `m.conn.recoveredProbeCutoff` (the highest
-    retired probe's epoch seconds). While set,
-    `playback.connection.adoptReading()` strips settled (`lower_bound` false)
-    probes with `measured_at <= recoveredProbeCutoff` from incoming
-    `GET /api/v2/playback/connection` responses so a racing GET cannot
-    restore the stale probe before the server processes `plan_summary`.
-    Lower-bound probes at or before the cutoff are kept; a strictly newer
-    probe (`measured_at > recoveredProbeCutoff`) is adopted and clears the
-    cutoff, and any connection reset (sign-out, account/profile/server
-    switch, or network change) clears it too.
+  - Retiring a cached server probe records `m.conn.recoveredProbeCutoff` (the
+    highest retired server probe's epoch seconds; retiring only `m.conn.unsent`
+    does not advance it). While set, `playback.connection.adoptReading()` strips
+    settled (`lower_bound` false) probes with `measured_at <= recoveredProbeCutoff`
+    from incoming `GET /api/v2/playback/connection` responses so a racing or
+    out-of-order GET cannot restore the stale probe. Lower-bound probes at or
+    before the cutoff are kept, strictly newer probes
+    (`measured_at > recoveredProbeCutoff`) are adopted while keeping the cutoff
+    against late older responses, and any connection reset (sign-out,
+    account/profile/server switch, or network change) clears it.
 - **Delivery.** The event goes through `session.routeEvent` with one
   `event_id` per adoption. It is retried once in-session on a transport
   failure.

@@ -29,6 +29,9 @@ const CONNECTION_OWNER = "connection"
 const CONNECTION_QUIET_MS = 5000
 ' No automatic test runs this soon after a playback starts.
 const CONNECTION_AFTER_PLAYBACK_MS = 60000
+' Bounded retry wait when a due recovery check fails transiently.
+const CONNECTION_RETRY_SECONDS = 60
+const CONNECTION_MAX_RETRIES = 3
 const CONNECTION_PATH = "/api/v2/playback/connection"
 const CONNECTION_CAPABILITIES_PATH = "/api/v2/playback/capabilities"
 const CONNECTION_LOCATION_PATH = "/api/v2/playback/bandwidth-probe/location"
@@ -66,6 +69,7 @@ sub connectionInit()
         ' Active playback saw a plan carrying bandwidth_limit; kept apart from
         ' server GETs until playback exit consumes it.
         planConstrained: false,
+        retestRetries: 0,
         media: false,
         mediaStartedAt: invalid,
         message: invalid
@@ -123,6 +127,7 @@ sub connectionReset()
     m.conn.tested = false
     m.conn.constrained = false
     m.conn.planConstrained = false
+    m.conn.retestRetries = 0
     m.conn.caps = invalid
     m.conn.connection = invalid
     m.conn.unsent = invalid
@@ -152,7 +157,7 @@ sub onConnectionCapabilities(event as Object)
     body = result.body
     if result.ok <> true or not util.isObject(body)
         log.info("connection", "capabilities unread", { status: result.status })
-        connectionScheduleRetestWakeup()
+        connectionScheduleRetestWakeup(true)
         return
     end if
     features = body.features
@@ -185,7 +190,7 @@ sub onConnectionRead(event as Object)
     if result.ok = true and util.isObject(result.body)
         connectionAdoptServerReading(result.body)
     else
-        connectionScheduleRetestWakeup()
+        connectionScheduleRetestWakeup(true)
     end if
     connectionPublish()
     if result.ok <> true
@@ -204,17 +209,22 @@ sub connectionAdoptServerReading(body as Object)
     adopted = playback.connection.adoptReading(body, m.conn.recoveredProbeCutoff)
     m.conn.connection = adopted.connection
     m.conn.recoveredProbeCutoff = adopted.cutoff
+    m.conn.retestRetries = 0
     m.conn.constrained = playback.connection.isConstrained(adopted.connection)
     connectionScheduleRetestWakeup()
 end sub
 
-sub connectionScheduleRetestWakeup()
+sub connectionScheduleRetestWakeup(retryDue = false as Boolean)
     m.connWakeTimer.control = "stop"
     caps = m.conn.caps
     if caps = invalid or not caps.speed or not caps.location or not caps.automatic or m.conn.media or m.conn.test <> invalid or not connectionUp() then return
     delaySeconds = playback.connection.retestWakeupSeconds(m.conn.connection, connectionEpoch(), m.conn.mediaStartedAt, m.connClock.TotalMilliseconds(), CONNECTION_AFTER_PLAYBACK_MS)
     if delaySeconds > 0
         m.connWakeTimer.duration = delaySeconds
+        m.connWakeTimer.control = "start"
+    else if retryDue and m.conn.retestRetries < CONNECTION_MAX_RETRIES and util.isObject(m.conn.connection) and playback.connection.seconds(m.conn.connection.retest_after) > 0
+        m.conn.retestRetries = m.conn.retestRetries + 1
+        m.connWakeTimer.duration = CONNECTION_RETRY_SECONDS
         m.connWakeTimer.control = "start"
     end if
 end sub
@@ -413,10 +423,8 @@ sub connectionRecovery(headroomKbps as Dynamic, cleanPlayedMs as Dynamic)
         end if
     end if
     if playback.connection.isOutgrownProbe(m.conn.unsent, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
-        unsentAt = playback.connection.probeSeconds(m.conn.unsent)
         m.conn.unsent = invalid
         changed = true
-        if unsentAt > 0 and (cutoff = invalid or unsentAt > cutoff) then cutoff = unsentAt
     end if
     if changed
         m.conn.recoveredProbeCutoff = cutoff

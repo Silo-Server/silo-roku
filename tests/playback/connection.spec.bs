@@ -305,11 +305,15 @@ namespace tests
             m.assertEqual(kept.connection.probe.kbps, 115000)
             m.assertEqual(kept.cutoff, measured)
 
-            ' Strictly newer probes are adopted and clear the cutoff.
+            ' Strictly newer probes are adopted while retaining the cutoff against
+            ' late out-of-order responses carrying the retired probe.
             newer = { probe: { kbps: 52000, lower_bound: false, measured_at: "2026-10-17T19:02:12Z", transport: "wifi" } }
             fresh = playback.connection.adoptReading(newer, measured)
             m.assertEqual(fresh.connection.probe.kbps, 52000)
-            m.assertInvalid(fresh.cutoff)
+            m.assertEqual(fresh.cutoff, measured)
+            lateStale = playback.connection.adoptReading(stale, fresh.cutoff)
+            m.assertInvalid(lateStale.connection.probe, "out-of-order older response stays stripped")
+            m.assertEqual(lateStale.cutoff, measured)
         end sub
 
         '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -474,7 +478,8 @@ namespace tests
             m.assertInvalid(state.estimate)
             m.assertEqual(state.recoveredProbeCutoff, measured)
 
-            ' Once a strictly newer probe arrives, it is adopted and clears the cutoff.
+            ' Once a strictly newer probe arrives, it is adopted while retaining
+            ' the cutoff against late out-of-order GET responses carrying the retired probe.
             probe.callFunc("probeRefresh")
             newerBody = {
                 probe: { kbps: 30000, lower_bound: false, measured_at: "2026-10-17T19:12:16Z", transport: "wifi" }
@@ -483,9 +488,18 @@ namespace tests
             state = probe.callFunc("probeState")
             m.assertEqual(state.connection.probe.kbps, 30000)
             m.assertEqual(state.estimate, 30000)
-            m.assertInvalid(state.recoveredProbeCutoff)
+            m.assertEqual(state.recoveredProbeCutoff, measured)
 
-            ' A network change also clears any active recoveredProbeCutoff.
+            ' An overlapping older GET answering after the newer probe still cannot restore the retired probe.
+            probe.callFunc("probeRefresh")
+            probe.callFunc("probeAnswer", 5, m.okAnswer(staleBody))
+            state = probe.callFunc("probeState")
+            m.assertInvalid(state.connection.probe, "out-of-order stale response stays stripped")
+            m.assertEqual(state.recoveredProbeCutoff, measured)
+
+            ' Restore the newer probe and verify a subsequent recovery + network change clears the cutoff.
+            probe.callFunc("probeRefresh")
+            probe.callFunc("probeAnswer", 6, m.okAnswer(newerBody))
             probe.callFunc("probeAdvance", 300)
             probe.callFunc("probeRecovery", 80000, 180000)
             m.assertEqual(probe.callFunc("probeState").recoveredProbeCutoff, measured + 605)
@@ -544,6 +558,68 @@ namespace tests
             state3 = probe3.callFunc("probeState")
             m.assertNotInvalid(state3.unsent)
             m.assertEqual(state3.estimate, 10000)
+
+            ' 4. Retiring only unsent must not advance recoveredProbeCutoff or suppress
+            ' an unrelated server probe that was not outgrown by headroom.
+            probe4 = m.signedInProbe(100000, m.MEASURED + 10)
+            probe4.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps(50000)))
+            probe4.callFunc("probeAnswer", 1, m.okAnswer({}))
+            probe4.callFunc("probeTestSpeed")
+            probe4.callFunc("probeMeasure", { ok: true, kbps: 10000, lower_bound: false, bytes: 2000000, duration_ms: 1600 })
+            probe4.callFunc("probeAnswer", 3, { ok: false, status: 0, headers: {}, body: invalid })
+            server45k = {
+                probe: { kbps: 45000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" }
+            }
+            probe4.callFunc("probeAnswer", 4, m.okAnswer(server45k))
+            probe4.callFunc("probeAdvance", 200)
+            probe4.callFunc("probeRecovery", 40000, 125000)
+            state4 = probe4.callFunc("probeState")
+            m.assertInvalid(state4.unsent, "outgrown unsent fallback is retired")
+            m.assertEqual(state4.connection.probe.kbps, 45000, "non-outgrown server probe is preserved")
+            m.assertInvalid(state4.recoveredProbeCutoff, "retiring unsent alone does not advance cutoff")
+            probe4.callFunc("probeRefresh")
+            probe4.callFunc("probeAnswer", 5, m.okAnswer(server45k))
+            m.assertEqual(probe4.callFunc("probeEstimate"), 45000)
+        end sub
+
+        @it("schedules a bounded retry when a due recovery check fails transiently on capabilities or connection read")
+        sub _()
+            probe = m.signedInProbe(100000, m.MEASURED)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            constrainedBody = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 1800
+            }
+            probe.callFunc("probeAnswer", 1, m.okAnswer(constrainedBody))
+            m.assertTrue(probe.callFunc("probeState").wakeRunning)
+
+            ' Deadline elapses and retest timer fires, but capabilities fails once -> schedules 60s retry.
+            probe.callFunc("probeAdvance", 1800)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 2, { ok: false, status: 503, headers: {}, body: invalid })
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.wakeRunning, "failed due capabilities check arms retry timer")
+            m.assertEqual(state.wakeDuration, 60)
+
+            ' Retry fires, capabilities succeeds, connection read fails once -> arms another 60s retry.
+            probe.callFunc("probeAdvance", 60)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 3, m.okAnswer(m.autoCaps()))
+            probe.callFunc("probeAnswer", 4, { ok: false, status: 503, headers: {}, body: invalid })
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.wakeRunning, "failed due connection read arms retry timer")
+            m.assertEqual(state.wakeDuration, 60)
+
+            ' Third failure hits cap -> next failure does not spin forever.
+            probe.callFunc("probeAdvance", 60)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 5, { ok: false, status: 503, headers: {}, body: invalid })
+            m.assertTrue(probe.callFunc("probeState").wakeRunning)
+            probe.callFunc("probeAdvance", 60)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 6, { ok: false, status: 503, headers: {}, body: invalid })
+            m.assertFalse(probe.callFunc("probeState").wakeRunning, "retry cap stops unbounded polling")
         end sub
 
         @it("preserves plan-derived constraint when an in-flight connection GET completes unconstrained during playback")
