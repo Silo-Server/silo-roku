@@ -36,7 +36,6 @@ const CONNECTION_RESULTS_PATH = "/api/v2/playback/bandwidth-probe/results"
 const CONNECTION_BUFFERING_FEATURE = "buffering_quality_v1"
 const CONNECTION_SPEED_FEATURE = "connection_speed_v1"
 const CONNECTION_LOCATION_FEATURE = "bandwidth_probe_location_v1"
-const CONNECTION_RECOVERY_FEATURE = "connection_recovery_v1"
 
 sub connectionInit()
     m.conn = {
@@ -48,6 +47,10 @@ sub connectionInit()
         connection: invalid,
         ' A result the server never answered for: kept for starts only.
         unsent: invalid,
+        ' Epoch seconds of the latest settled probe dropped by clean playback
+        ' recovery: blocks a racing GET from restoring it until a strictly newer
+        ' probe arrives or the connection resets.
+        recoveredProbeCutoff: invalid,
         ' Each check's number: an answer to an older one is dropped.
         generation: 0,
         ' Server origin to the uptime (ms) automatic tests wait for (429).
@@ -60,6 +63,9 @@ sub connectionInit()
         ' could not be saved waits for the next check, never a re-read.
         tested: false,
         constrained: false,
+        ' Active playback saw a plan carrying bandwidth_limit; kept apart from
+        ' server GETs until playback exit consumes it.
+        planConstrained: false,
         media: false,
         mediaStartedAt: invalid,
         message: invalid
@@ -96,6 +102,8 @@ sub connectionNetwork(event as Object)
     m.conn.network = event
     if not util.isTrue(event.up)
         connectionCancelTest()
+        m.connTimer.control = "stop"
+        m.connWakeTimer.control = "stop"
         connectionPublish()
         return
     end if
@@ -114,9 +122,11 @@ sub connectionReset()
     m.conn.generation = m.conn.generation + 1
     m.conn.tested = false
     m.conn.constrained = false
+    m.conn.planConstrained = false
     m.conn.caps = invalid
     m.conn.connection = invalid
     m.conn.unsent = invalid
+    m.conn.recoveredProbeCutoff = invalid
     m.conn.message = invalid
     m.conn.testAfterRead = false
     connectionPublish()
@@ -142,6 +152,7 @@ sub onConnectionCapabilities(event as Object)
     body = result.body
     if result.ok <> true or not util.isObject(body)
         log.info("connection", "capabilities unread", { status: result.status })
+        connectionScheduleRetestWakeup()
         return
     end if
     features = body.features
@@ -172,8 +183,8 @@ sub onConnectionRead(event as Object)
     if result = invalid then return
     ' A read that fails changes nothing held and runs no test.
     if result.ok = true and util.isObject(result.body)
-        m.conn.connection = result.body
-        m.conn.constrained = playback.connection.isConstrained(result.body)
+        connectionAdoptServerReading(result.body)
+    else
         connectionScheduleRetestWakeup()
     end if
     connectionPublish()
@@ -189,20 +200,32 @@ sub onConnectionRead(event as Object)
     end if
 end sub
 
+sub connectionAdoptServerReading(body as Object)
+    adopted = playback.connection.adoptReading(body, m.conn.recoveredProbeCutoff)
+    m.conn.connection = adopted.connection
+    m.conn.recoveredProbeCutoff = adopted.cutoff
+    m.conn.constrained = playback.connection.isConstrained(adopted.connection)
+    connectionScheduleRetestWakeup()
+end sub
+
 sub connectionScheduleRetestWakeup()
     m.connWakeTimer.control = "stop"
     caps = m.conn.caps
-    if caps = invalid or not caps.automatic or m.conn.media then return
-    retestAt = playback.connection.retestAfterSeconds(m.conn.connection)
-    waitSeconds = retestAt - connectionEpoch()
-    if retestAt > 0 and waitSeconds > 0
-        m.connWakeTimer.duration = waitSeconds
+    if caps = invalid or not caps.speed or not caps.location or not caps.automatic or m.conn.media or m.conn.test <> invalid or not connectionUp() then return
+    delaySeconds = playback.connection.retestWakeupSeconds(m.conn.connection, connectionEpoch(), m.conn.mediaStartedAt, m.connClock.TotalMilliseconds(), CONNECTION_AFTER_PLAYBACK_MS)
+    if delaySeconds > 0
+        m.connWakeTimer.duration = delaySeconds
         m.connWakeTimer.control = "start"
     end if
 end sub
 
 sub onConnectionRetestDue()
-    if not m.conn.media then connectionCheck()
+    if m.conn.media or m.conn.test <> invalid then return
+    if not connectionQuietFromMedia()
+        connectionScheduleRetestWakeup()
+        return
+    end if
+    connectionCheck()
 end sub
 
 ' The quiet time after a check: read again just before the test.
@@ -234,6 +257,9 @@ end function
 
 ' mode is playback.speedTest's; manual is Test speed.
 sub connectionRunTest(mode as String, manual as Boolean)
+    m.connTimer.control = "stop"
+    m.connWakeTimer.control = "stop"
+    m.conn.testAfterRead = false
     m.conn.tests = m.conn.tests + 1
     m.conn.test = { id: m.conn.tests, mode: mode, manual: manual, task: invalid, reported: invalid }
     if not manual then m.conn.tested = true
@@ -294,6 +320,7 @@ sub connectionTestEnded(result as Object)
         m.conn.message = { kind: "measureFailed" }
     end if
     m.conn.test = invalid
+    connectionScheduleRetestWakeup()
     connectionPublish()
 end sub
 
@@ -306,7 +333,7 @@ sub onConnectionReported(event as Object)
         m.conn.unsent = invalid
     else if result.status = 0
         ' Never answered: the result may serve starts, never a refused one.
-        m.conn.unsent = { kbps: test.reported.kbps, at: connectionEpoch() }
+        m.conn.unsent = { kbps: test.reported.kbps, at: connectionEpoch(), lower_bound: util.isTrue(test.reported.lower_bound) }
         if test.manual then m.conn.message = { kind: "notSaved" }
     else if test.manual
         m.conn.message = { kind: "notSaved" }
@@ -352,25 +379,47 @@ sub connectionMedia(active as Boolean)
     m.conn.media = active
     if active
         m.conn.mediaStartedAt = m.connClock.TotalMilliseconds()
+        m.conn.testAfterRead = false
         connectionCancelTest()
         m.connTimer.control = "stop"
         m.connWakeTimer.control = "stop"
-    else if wasActive and m.conn.constrained
-        connectionCheck()
+    else if wasActive
+        checkNeeded = m.conn.constrained or m.conn.planConstrained
+        m.conn.planConstrained = false
+        if checkNeeded then connectionCheck()
     end if
 end sub
 
 ' callFunc("connectionConstrained"): active plan carries a learned bandwidth_limit.
 sub connectionConstrained()
-    m.conn.constrained = true
+    m.conn.planConstrained = true
 end sub
 
 ' callFunc("connectionRecovery", headroomKbps, cleanPlayedMs): drop a stale local
-' settled probe outgrown by clean post-stall playback headroom.
+' settled probe (and any matching local unsent fallback) outgrown by clean
+' post-stall playback headroom, and keep a cutoff so a racing GET cannot restore
+' the stale probe before the async plan_summary POST reaches the server.
 sub connectionRecovery(headroomKbps as Dynamic, cleanPlayedMs as Dynamic)
     targetKbps = invalid
     if m.conn.caps <> invalid then targetKbps = m.conn.caps.targetKbps
-    if playback.connection.dropOutgrownProbe(m.conn.connection, targetKbps, headroomKbps, cleanPlayedMs, connectionEpoch())
+    nowSeconds = connectionEpoch()
+    changed = false
+    cutoff = m.conn.recoveredProbeCutoff
+    if util.isObject(m.conn.connection) and util.isObject(m.conn.connection.probe)
+        probeAt = playback.connection.probeSeconds(m.conn.connection.probe)
+        if playback.connection.dropOutgrownProbe(m.conn.connection, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
+            changed = true
+            if probeAt > 0 and (cutoff = invalid or probeAt > cutoff) then cutoff = probeAt
+        end if
+    end if
+    if playback.connection.isOutgrownProbe(m.conn.unsent, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
+        unsentAt = playback.connection.probeSeconds(m.conn.unsent)
+        m.conn.unsent = invalid
+        changed = true
+        if unsentAt > 0 and (cutoff = invalid or unsentAt > cutoff) then cutoff = unsentAt
+    end if
+    if changed
+        m.conn.recoveredProbeCutoff = cutoff
         connectionPublish()
     end if
 end sub
@@ -445,6 +494,7 @@ function connectionTestOf(event as Object) as Dynamic
 end function
 
 function connectionEpoch() as Integer
+    if m.connDateClock <> invalid then return m.connDateClock.AsSeconds()
     return CreateObject("roDateTime").AsSeconds()
 end function
 

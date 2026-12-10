@@ -53,6 +53,29 @@ namespace playback.connection
         return seconds(connection.retest_after)
     end function
 
+    ' Seconds to wait before waking for a retest_after recovery check, or 0 when
+    ' no wake timer should be armed. Respects both the server's retest_after
+    ' deadline and the post-playback-start media cooldown: when retest_after is
+    ' already due during the cooldown, waits for the remaining cooldown (at least
+    ' 1 second); when retest_after is earlier than the cooldown end, waits for
+    ' the later of the two.
+    function retestWakeupSeconds(connection as Dynamic, nowSeconds as Dynamic, mediaStartedAt as Dynamic, clockMs as Dynamic, afterPlaybackMs as Integer) as Integer
+        retestAt = retestAfterSeconds(connection)
+        if retestAt <= 0 then return 0
+        waitSeconds = Int(retestAt - nowSeconds)
+        cooldownSeconds = 0
+        if util.isNumber(mediaStartedAt) and util.isNumber(clockMs) and afterPlaybackMs > 0
+            elapsedMs = clockMs - mediaStartedAt
+            if elapsedMs < 0 then elapsedMs = 0
+            remainingMs = afterPlaybackMs - elapsedMs
+            if remainingMs > 0 then cooldownSeconds = Int((remainingMs + 999) / 1000)
+        end if
+        delaySeconds = waitSeconds
+        if cooldownSeconds > delaySeconds then delaySeconds = cooldownSeconds
+        if delaySeconds <= 0 then return 0
+        return delaySeconds
+    end function
+
     ' Whether the connection currently holds a learned limit or pending retest_after deadline.
     function isConstrained(connection as Dynamic) as Boolean
         if not util.isObject(connection) then return false
@@ -60,22 +83,58 @@ namespace playback.connection
         return retestAfterSeconds(connection) > 0
     end function
 
-    ' Drops a cached settled probe outgrown by clean post-stall playback headroom
-    ' so an immediate next-item start does not resend the stale slow probe.
-    function dropOutgrownProbe(connection as Dynamic, targetKbps as Dynamic, headroomKbps as Dynamic, cleanPlayedMs as Dynamic, nowSeconds as Dynamic) as Boolean
-        if not util.isObject(connection) or not util.isObject(connection.probe) then return false
+    ' Epoch seconds of a server probe (measured_at) or local unsent fallback (at), or 0.
+    function probeSeconds(probe as Dynamic) as Dynamic
+        if not util.isObject(probe) then return 0
+        at = seconds(probe.measured_at)
+        if at > 0 then return at
+        return seconds(probe.at)
+    end function
+
+    ' Whether a settled probe (server probe or local unsent fallback) predates
+    ' the clean playback interval and is outgrown by post-stall headroom.
+    function isOutgrownProbe(probe as Dynamic, targetKbps as Dynamic, headroomKbps as Dynamic, cleanPlayedMs as Dynamic, nowSeconds as Dynamic) as Boolean
+        if not util.isObject(probe) then return false
         if not util.isNumber(headroomKbps) or not util.isNumber(cleanPlayedMs) then return false
         if cleanPlayedMs < 120000 or headroomKbps < playback.speedTest.MIN_KBPS or headroomKbps > playback.speedTest.MAX_KBPS then return false
-        probe = connection.probe
         if util.isTrue(probe.lower_bound) or not util.isNumber(probe.kbps) then return false
-        probeAt = seconds(probe.measured_at)
+        probeAt = probeSeconds(probe)
         if probeAt <= 0 or probeAt > nowSeconds - Int(cleanPlayedMs / 1000) then return false
         hasTarget = util.isNumber(targetKbps) and targetKbps > 0
         if hasTarget and probe.kbps >= targetKbps then return false
         threshold = Int((probe.kbps * 5 + 3) / 4)
-        if headroomKbps < threshold then return false
+        return headroomKbps >= threshold
+    end function
+
+    ' Drops a cached settled probe outgrown by clean post-stall playback headroom
+    ' so an immediate next-item start does not resend the stale slow probe.
+    function dropOutgrownProbe(connection as Dynamic, targetKbps as Dynamic, headroomKbps as Dynamic, cleanPlayedMs as Dynamic, nowSeconds as Dynamic) as Boolean
+        if not util.isObject(connection) then return false
+        if not isOutgrownProbe(connection.probe, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds) then return false
         connection.probe = invalid
         return true
+    end function
+
+    ' Adopts a server connection reading against a local recovery cutoff: ignores
+    ' a stale settled probe with measured_at <= recoveredCutoff so a racing GET
+    ' cannot restore an invalidated probe before the async plan_summary POST
+    ' reaches the server, and clears the cutoff once a strictly newer probe
+    ' arrives. Returns { connection, cutoff }.
+    function adoptReading(body as Dynamic, recoveredCutoff as Dynamic) as Object
+        if not util.isObject(body) then return { connection: body, cutoff: recoveredCutoff }
+        cutoff = recoveredCutoff
+        adopted = body
+        if util.isNumber(cutoff) and cutoff > 0 and util.isObject(body.probe)
+            probeAt = seconds(body.probe.measured_at)
+            if probeAt > cutoff
+                cutoff = invalid
+            else if probeAt > 0 and not util.isTrue(body.probe.lower_bound)
+                adopted = {}
+                adopted.Append(body)
+                adopted.probe = invalid
+            end if
+        end if
+        return { connection: adopted, cutoff: cutoff }
     end function
 
     ' The reading a playback start sends as bandwidth_estimate_kbps: the
