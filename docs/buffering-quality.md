@@ -73,7 +73,9 @@ These never count:
   limit for this Roku on this network for 24 hours. Later titles start on
   Auto under it, so they don't buffer first and then drop.
 - **What clears it:** **Restore quality**, **Reset** in Settings, a
-  **Test speed** result faster than the limit, or expiry.
+  manual **Test speed** or automatic recovery speed test faster than the
+  limit, sustained clean playback reported to a server with
+  `connection_recovery_v1`, or expiry.
 - **Other networks.** A different home network or public address starts
   without a limit.
 - **Starting playback.** Auto plans with the server's latest speed reading for
@@ -106,9 +108,13 @@ These never count:
 
 ### Automatic speed test
 
-- **When it runs:** about 5 seconds after launch, sign-in, a profile switch or
-  a network change, and only when the server holds no current reading for
-  this Roku on this network. A reading lasts 7 days by default.
+- **When it runs:** about 5 seconds after launch, sign-in, a profile switch,
+  a network change, exit from a constrained playback, or the server's
+  `retest_after` recovery deadline (deferred past the 60 s post-playback
+  cooldown when needed). Normally it runs only when the server holds no
+  current reading for this Roku on this network (a reading lasts 7 days by
+  default); when `retest_after` is set, it waits until `retest_after` and
+  then retests even if a settled probe is still current.
 - **When it doesn't:** during playback or within a minute of a playback start.
 - **Size:** up to 3 seconds and 100 MB. Usually it stops sooner, once the link
   proves fast enough for the fastest file the viewer could play.
@@ -281,7 +287,58 @@ stops being the playing plan: replaced, stopped, failed or a new attempt.
 
 - **Fields.** `played_ms`, `stall_count`, `stall_total_ms`,
   `stall_longest_ms`, `delivered_kbps`, `buffering_mode`, `buffering_action`,
-  `bandwidth_estimate_kbps`, and `throughput_kbps` (phase 2, section 5.3).
+  `bandwidth_estimate_kbps`, `throughput_kbps` (phase 2, section 5.3), and
+  when `connection_recovery_v1` is advertised, `clean_played_ms` and
+  `headroom_kbps` (all stringified values in `diagnostics`).
+- **Recovery diagnostics (`connection_recovery_v1`).** Included whenever
+  `/api/v2/playback/capabilities` `features` or the playback decision's
+  `server_features` advertises `connection_recovery_v1` (alongside
+  `playback_plan_summary_v1` for sending `plan_summary`):
+  - `clean_played_ms` (always included): continuous playing time in
+    milliseconds since plan adoption or the last counted stall
+    (`>= 1000 ms`), or `0` if a `>= 1000 ms` stall is in progress when the
+    plan ends.
+  - `headroom_kbps` (included when `clean_played_ms >= 120000` and post-stall
+    HLS segment measurements are available): every counted stall resets the
+    plan's post-stall segment tallies (`cleanBytes`, `cleanReceivingMs`,
+    `cleanSegBytes`, `cleanSegMs`, `cleanSegCount`) so pre-stall media cannot
+    inflate recovery headroom. From completed post-stall `downloadedSegment`
+    reports, Roku computes the higher of two candidates (each clamped to
+    `100..1,000,000` kbps and omitted below `100` kbps):
+    1. the sustained rate `Int(cleanBytes * 8 / cleanReceivingMs)` over
+       post-stall segments taking at least `1000 ms` (`MIN_RECEIVING_MS`),
+       when total `cleanReceivingMs >= 1000`; and
+    2. a `0.4×` burst-discounted floor
+       `Int(Int(cleanSegBytes * 8 / max(cleanSegMs, 10)) * 4 / 10)` when at
+       least `8` post-stall segments (`MIN_HEADROOM_SEGMENTS`) of at least
+       `256 KiB` (`262,144` bytes, `MIN_HEADROOM_SEGMENT_BYTES`) complete.
+    Progressive plans report no `downloadedSegment` events on Roku, so they
+    still send `clean_played_ms` but omit `headroom_kbps`.
+- **Local probe invalidation on recovery.** Whenever `Player.bs` dispatches
+  a `plan_summary` carrying both `headroom_kbps` and `clean_played_ms` (on
+  player close, this runs before `connectionMedia(false)`), it calls
+  `AppScene`'s `connectionRecovery(headroomKbps, cleanPlayedMs)` so an
+  immediate next-item Auto start does not resend an outgrown slow probe
+  before the async `plan_summary` POST reaches the server:
+  - A cached settled server probe (`lower_bound` false) or matching local
+    unsent fallback (`m.conn.unsent`, which retains `lower_bound` on
+    transport failure) is retired locally when `clean_played_ms >= 120000`,
+    `headroom_kbps` is in `100..1,000,000`, the probe predates the clean
+    playback window (`probeAt <= nowSeconds - Int(cleanPlayedMs / 1000)`),
+    `probe.kbps < targetKbps` when `bandwidth_probe_target_kbps` is known
+    and positive, and `headroom_kbps >= ceil(probe.kbps * 1.25)`
+    (`Int((probe.kbps * 5 + 3) / 4)`). Lower-bound probes and probes taken
+    within the clean playback window are preserved.
+  - Retiring a probe records `m.conn.recoveredProbeCutoff` (the highest
+    retired probe's epoch seconds). While set,
+    `playback.connection.adoptReading()` strips settled (`lower_bound` false)
+    probes with `measured_at <= recoveredProbeCutoff` from incoming
+    `GET /api/v2/playback/connection` responses so a racing GET cannot
+    restore the stale probe before the server processes `plan_summary`.
+    Lower-bound probes at or before the cutoff are kept; a strictly newer
+    probe (`measured_at > recoveredProbeCutoff`) is adopted and clears the
+    cutoff, and any connection reset (sign-out, account/profile/server
+    switch, or network change) clears it too.
 - **Delivery.** The event goes through `session.routeEvent` with one
   `event_id` per adoption. It is retried once in-session on a transport
   failure.
@@ -423,16 +480,31 @@ media request's bytes and its transfer time from first byte.
 
 **Fallback.** If `roSystemLog` isn't available where the session runs, HLS
 plans use `downloadedSegment` (`SegSize` and `DownloadDuration`) under the
-same 1000 ms rule, and progressive plans omit the sample.
+same 1000 ms rule (and also feed post-stall `headroom_kbps` under
+`connection_recovery_v1`, section 4.5), while progressive plans omit
+`throughput_kbps` and `headroom_kbps` (still sending `clean_played_ms`).
 
 ### 5.4 Schedule
 
-- **When a check runs:**
+- **When a check runs** (each explicit `connectionCheck()` cycle resets
+  `m.conn.tested = false` so it may run one automatic quick test):
   - at launch once signed in;
   - after sign-in, profile switch or server change (a re-login counts, and a
     result from before a sign-out is discarded);
   - on `roDeviceInfoEvent` link-status or internet-status changes, and on a
-    change of `GetConnectionInfo()` gateway or SSID.
+    change of `GetConnectionInfo()` gateway or SSID;
+  - when playback exits (`connectionMedia(false)`, called after the player's
+    closing `plan_summary` and `connectionRecovery`) if the session was
+    constrained: either the adopted `GET /api/v2/playback/connection`
+    carries `learned_limit` or `retest_after` (`m.conn.constrained`), or any
+    loaded plan carried `playback_plan.bandwidth_limit`
+    (`m.conn.planConstrained`, kept separate from server reads so an
+    in-flight unconstrained `GET` cannot overwrite it, and cleared when
+    playback exit consumes it);
+  - when the `retest_after` recovery wakeup timer (`m.connWakeTimer`) fires
+    (`onConnectionRetestDue()`), if no playback or speed test is active and
+    the 60 s post-playback-start cooldown has elapsed (if still inside the
+    cooldown, it reschedules instead of dropping the check).
 - **Foreground.** Roku channels don't run in the background (no Instant
   Resume), so there is no foreground trigger.
 - **Order of a check.**
@@ -440,15 +512,47 @@ same 1000 ms rule, and progressive plans omit the sample.
      during playback, so a start a few seconds after launch already carries
      the reading.
   2. After a 5 s quiet delay, read again, then run a quick test, if all of
-     these hold: automatic tests are on, no current reading proves the link,
-     no 429 hold applies, and the media gate is open.
-- **Proving the link.** The shared spec's rules, with Apple's and Android's
-  clock handling: nothing is current until `bandwidth_probe_max_age_seconds`
-  is known, and a server time ahead of the device counts as age 0.
+     these hold: automatic tests are on, `bandwidth_probe_location_v1` is
+     advertised, no current reading proves the link, no 429 hold applies,
+     and the media gate is open.
+- **Proving the link and `retest_after`.** When
+  `GET /api/v2/playback/connection` includes `retest_after` (an RFC 3339
+  instant), `playback.connection.provesLink()` honors it in both directions:
+  it returns `true` while `now < retest_after` (suppressing early automatic
+  tests) and `false` once `now >= retest_after` (making an automatic quick
+  test due even while a settled probe is still younger than
+  `bandwidth_probe_max_age_seconds`). Without `retest_after`, the shared
+  spec's rules apply, with Apple's and Android's clock handling: nothing is
+  current until `bandwidth_probe_max_age_seconds` is known, and a server time
+  ahead of the device counts as age 0.
+- **Retest wakeup (`m.connWakeTimer`).** After adopting a connection reading,
+  when a capabilities or connection read fails, or after a speed test ends,
+  `connectionScheduleRetestWakeup()` arms a one-shot timer when
+  `connection_speed_v1` (with `bandwidth_probe_url`),
+  `bandwidth_probe_location_v1`, and `bandwidth_probe_automatic` are all
+  enabled, no playback or test is running, the network is up, and
+  `retest_after` is present:
+  - `playback.connection.retestWakeupSeconds()` waits for the later of
+    `Int(retest_after - now)` and the remaining 60 s post-playback-start
+    cooldown (`CONNECTION_AFTER_PLAYBACK_MS`, rounded up to whole seconds,
+    minimum 1 s when remaining > 0). When `retest_after` is already due
+    outside the cooldown (`delaySeconds <= 0`), no wake timer is armed
+    because the active check cycle handles it through the 5 s quiet timer.
+  - If constrained playback ends within 60 s of starting while `retest_after`
+    is already due or falls inside the remaining cooldown, the timer defers
+    the recovery check until the cooldown expires rather than dropping it.
+  - After a speed test finishes and re-reads the connection, if the link
+    remains constrained with a pending `retest_after`, `m.connWakeTimer`
+    re-arms for the updated deadline even though `m.conn.tested` is true for
+    the completed cycle; when it fires, `connectionCheck()` resets
+    `m.conn.tested` and starts a new cycle.
+  - Starting playback, starting a speed test, losing the network, or
+    resetting the connection stops `m.connWakeTimer`.
 - **Media gate.**
   - No automatic test while a `Player` exists and is loading or playing, or
-    within 60 s of a playback start.
-  - Starting playback cancels a running test.
+    within 60 s of a playback start (`CONNECTION_AFTER_PLAYBACK_MS`).
+  - Starting playback cancels a running test and stops both the 5 s quiet
+    timer and `m.connWakeTimer`.
   - **Test speed** waits only for no media.
 - **Metered.** Roku reports no metered links, so every link is unmetered and
   automatic tests are allowed. The shared spec's rule for platforms that can't
