@@ -70,6 +70,7 @@ sub connectionInit()
         ' server GETs until playback exit consumes it.
         planConstrained: false,
         retestRetries: 0,
+        retryAfterRead: false,
         media: false,
         mediaStartedAt: invalid,
         message: invalid
@@ -128,6 +129,7 @@ sub connectionReset()
     m.conn.constrained = false
     m.conn.planConstrained = false
     m.conn.retestRetries = 0
+    m.conn.retryAfterRead = false
     m.conn.caps = invalid
     m.conn.connection = invalid
     m.conn.unsent = invalid
@@ -144,6 +146,7 @@ sub connectionCheck()
     ' Each explicit check cycle (sign-in, network change, constrained playback
     ' exit, or retest_after wakeup) may run one automatic test.
     m.conn.tested = false
+    m.conn.retryAfterRead = false
     connectionSend({ path: CONNECTION_CAPABILITIES_PATH, auth: "profile" }, "onConnectionCapabilities")
 end sub
 
@@ -186,9 +189,11 @@ end sub
 sub onConnectionRead(event as Object)
     result = connectionAnswer(event)
     if result = invalid then return
+    retryAfterRead = m.conn.retryAfterRead
+    m.conn.retryAfterRead = false
     ' A read that fails changes nothing held and runs no test.
     if result.ok = true and util.isObject(result.body)
-        connectionAdoptServerReading(result.body)
+        connectionAdoptServerReading(result.body, retryAfterRead)
     else
         connectionScheduleRetestWakeup(true)
     end if
@@ -205,12 +210,12 @@ sub onConnectionRead(event as Object)
     end if
 end sub
 
-sub connectionAdoptServerReading(body as Object)
+sub connectionAdoptServerReading(body as Object, retryDue = false as Boolean)
     adopted = playback.connection.adoptReading(body, m.conn.recoveredProbeCutoff)
     m.conn.connection = adopted.connection
     m.conn.recoveredProbeCutoff = adopted.cutoff
     m.conn.constrained = playback.connection.isConstrained(adopted.connection)
-    connectionScheduleRetestWakeup()
+    connectionScheduleRetestWakeup(retryDue)
 end sub
 
 sub connectionScheduleRetestWakeup(retryDue = false as Boolean)
@@ -219,28 +224,26 @@ sub connectionScheduleRetestWakeup(retryDue = false as Boolean)
     if caps = invalid or not caps.speed or not caps.location or not caps.automatic or m.conn.media or m.conn.test <> invalid or not connectionUp() then return
     retestAt = 0
     if util.isObject(m.conn.connection) then retestAt = playback.connection.seconds(m.conn.connection.retest_after)
-    delaySeconds = playback.connection.retestWakeupSeconds(m.conn.connection, connectionEpoch(), m.conn.mediaStartedAt, m.connClock.TotalMilliseconds(), CONNECTION_AFTER_PLAYBACK_MS)
-    if retestAt <= 0 or delaySeconds > 0
+    baseDelay = playback.connection.retestWakeupSeconds(m.conn.connection, connectionEpoch(), m.conn.mediaStartedAt, m.connClock.TotalMilliseconds(), CONNECTION_AFTER_PLAYBACK_MS)
+    if retestAt <= 0 or baseDelay > 0
         m.conn.retestRetries = 0
     end if
+    holdSeconds = connectionHoldSeconds()
+    delaySeconds = baseDelay
+    if retestAt > 0 and holdSeconds > delaySeconds then delaySeconds = holdSeconds
     if delaySeconds > 0
         m.connWakeTimer.duration = delaySeconds
         m.connWakeTimer.control = "start"
     else if retryDue and m.conn.retestRetries < CONNECTION_MAX_RETRIES and retestAt > 0
         m.conn.retestRetries = m.conn.retestRetries + 1
-        retryDelay = CONNECTION_RETRY_SECONDS
-        if connectionHeld()
-            holdSeconds = Int((m.conn.holdUntil[m.conn.server] - m.connClock.TotalMilliseconds() + 999) / 1000)
-            if holdSeconds > retryDelay then retryDelay = holdSeconds
-        end if
-        m.connWakeTimer.duration = retryDelay
+        m.connWakeTimer.duration = CONNECTION_RETRY_SECONDS
         m.connWakeTimer.control = "start"
     end if
 end sub
 
 sub onConnectionRetestDue()
     if m.conn.media or m.conn.test <> invalid then return
-    if not connectionQuietFromMedia()
+    if not connectionQuietFromMedia() or connectionHeld()
         connectionScheduleRetestWakeup()
         return
     end if
@@ -270,6 +273,13 @@ end function
 function connectionHeld() as Boolean
     until = m.conn.holdUntil[m.conn.server]
     return util.isNumber(until) and m.connClock.TotalMilliseconds() < until
+end function
+
+function connectionHoldSeconds() as Integer
+    if not connectionHeld() then return 0
+    remaining = Int((m.conn.holdUntil[m.conn.server] - m.connClock.TotalMilliseconds() + 999) / 1000)
+    if remaining > 0 then return remaining
+    return 1
 end function
 
 ' --- The test ------------------------------------------------------------------
@@ -350,12 +360,15 @@ sub onConnectionReported(event as Object)
     m.conn.test = invalid
     if result.ok = true
         m.conn.unsent = invalid
+        m.conn.retestRetries = 0
     else if result.status = 0
         ' Never answered: the result may serve starts, never a refused one.
         m.conn.unsent = { kbps: test.reported.kbps, at: connectionEpoch(), lower_bound: util.isTrue(test.reported.lower_bound) }
+        if not test.manual then m.conn.retryAfterRead = true
         if test.manual then m.conn.message = { kind: "notSaved" }
-    else if test.manual
-        m.conn.message = { kind: "notSaved" }
+    else
+        if not test.manual then m.conn.retryAfterRead = true
+        if test.manual then m.conn.message = { kind: "notSaved" }
     end if
     connectionRead()
 end sub
