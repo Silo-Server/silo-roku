@@ -31,6 +31,11 @@ namespace playback.buffering
     const MIN_KBPS = 100
     const MAX_KBPS = 1000000
     const SUMMARY_FEATURE = "playback_plan_summary_v1"
+    const RECOVERY_FEATURE = "connection_recovery_v1"
+    const MIN_HEADROOM_SEGMENT_BYTES = 262144
+    const MIN_HEADROOM_SEGMENTS = 8
+    const MIN_HEADROOM_DURATION_MS = 10
+    const MIN_HEADROOM_CLEAN_PLAYED_MS = 120000
 
     ' mode is "always", "ask" or "never": the profile's
     ' playback.buffering_quality_mode, or the last one this device saw.
@@ -76,8 +81,21 @@ namespace playback.buffering
     function feed(b as Object, event as Object, now as Dynamic) as Object
         out = catchUp(b, now)
         out.Append(playback.bufferingQuality.handle(b.controller, event, Int(now)))
+        syncStallRecovery(b)
         return out
     end function
+
+    sub syncStallRecovery(b as Object)
+        if b.current = invalid or b.controller.current = invalid then return
+        if b.controller.current.stallCount > b.current.seenStallCount
+            b.current.seenStallCount = b.controller.current.stallCount
+            b.current.cleanBytes = 0#
+            b.current.cleanReceivingMs = 0
+            b.current.cleanSegBytes = 0#
+            b.current.cleanSegMs = 0
+            b.current.cleanSegCount = 0
+        end if
+    end sub
 
     function advance(b as Object, now as Dynamic) as Object
         out = catchUp(b, now)
@@ -128,7 +146,7 @@ namespace playback.buffering
         b.adoptions = b.adoptions + 1
         delivered = deliveredKbps(plan)
         ' bytes is a Double: a film's segments pass the 32-bit Integer.
-        b.current = { label: "a" + b.adoptions.ToStr(), estimate: estimate, deliveredKbps: delivered, segmented: isSegmented(plan), bytes: 0#, receivingMs: 0 }
+        b.current = { label: "a" + b.adoptions.ToStr(), estimate: estimate, deliveredKbps: delivered, segmented: isSegmented(plan), bytes: 0#, receivingMs: 0, seenStallCount: 0, cleanBytes: 0#, cleanReceivingMs: 0, cleanSegBytes: 0#, cleanSegMs: 0, cleanSegCount: 0 }
         b.phase = "idle"
         b.cause = invalid
         b.lastMediaAt = now
@@ -232,10 +250,19 @@ namespace playback.buffering
         else
             arrived = true
         end if
-        if b.current <> invalid and util.isNumber(event.segmentBytes) and util.isNumber(event.segmentMs) and event.segmentMs >= MIN_RECEIVING_MS and event.segmentBytes > 0
-            b.current.bytes = b.current.bytes + event.segmentBytes
-            b.current.receivingMs = b.current.receivingMs + event.segmentMs
-            playback.bufferingQuality.setPlanThroughput(b.controller, throughputKbps(b))
+        if b.current <> invalid and util.isNumber(event.segmentBytes) and util.isNumber(event.segmentMs) and event.segmentBytes > 0 and event.segmentMs > 0
+            if event.segmentMs >= MIN_RECEIVING_MS
+                b.current.bytes = b.current.bytes + event.segmentBytes
+                b.current.receivingMs = b.current.receivingMs + event.segmentMs
+                b.current.cleanBytes = b.current.cleanBytes + event.segmentBytes
+                b.current.cleanReceivingMs = b.current.cleanReceivingMs + event.segmentMs
+                playback.bufferingQuality.setPlanThroughput(b.controller, throughputKbps(b))
+            end if
+            if event.segmentBytes >= MIN_HEADROOM_SEGMENT_BYTES
+                b.current.cleanSegBytes = b.current.cleanSegBytes + event.segmentBytes
+                b.current.cleanSegMs = b.current.cleanSegMs + event.segmentMs
+                b.current.cleanSegCount = b.current.cleanSegCount + 1
+            end if
         end if
         if not arrived then return []
         out = catchUp(b, now)
@@ -300,13 +327,41 @@ namespace playback.buffering
 
     ' --- plan_summary -------------------------------------------------------------
 
+    function headroomKbpsFor(c as Object, cleanMs as Integer) as Dynamic
+        if cleanMs < MIN_HEADROOM_CLEAN_PLAYED_MS then return invalid
+        sustained = invalid
+        if c.cleanReceivingMs >= MIN_RECEIVING_MS
+            kbps = Int(c.cleanBytes * 8# / c.cleanReceivingMs)
+            if kbps >= MIN_KBPS
+                if kbps > MAX_KBPS then kbps = MAX_KBPS
+                sustained = kbps
+            end if
+        end if
+        shortFloor = invalid
+        if c.cleanSegCount >= MIN_HEADROOM_SEGMENTS
+            ms = c.cleanSegMs
+            if ms < MIN_HEADROOM_DURATION_MS then ms = MIN_HEADROOM_DURATION_MS
+            raw = Int(c.cleanSegBytes * 8# / ms)
+            discounted = Int(raw * 4# / 10#)
+            if discounted >= MIN_KBPS
+                if discounted > MAX_KBPS then discounted = MAX_KBPS
+                shortFloor = discounted
+            end if
+        end if
+        if sustained = invalid then return shortFloor
+        if shortFloor = invalid then return sustained
+        if sustained > shortFloor then return sustained
+        return shortFloor
+    end function
+
     ' The playing plan's plan_summary diagnostics, all strings, or invalid
     ' when no plan has been adopted. Ends the adoption.
-    function finish(b as Object, now as Dynamic) as Dynamic
+    function finish(b as Object, now as Dynamic, includeRecovery = false as Boolean) as Dynamic
         c = b.current
         if c = invalid then return invalid
         b.current = invalid
         stats = playback.bufferingQuality.summary(b.controller, c.label, Int(now))
+        cleanMs = playback.bufferingQuality.cleanPlayedMs(b.controller, c.label, Int(now))
         out = {}
         for each key in stats
             value = stats[key]
@@ -323,6 +378,11 @@ namespace playback.buffering
                 if kbps > MAX_KBPS then kbps = MAX_KBPS
                 out.throughput_kbps = kbps.ToStr()
             end if
+        end if
+        if includeRecovery
+            out.clean_played_ms = Int(cleanMs).ToStr()
+            headroom = headroomKbpsFor(c, cleanMs)
+            if headroom <> invalid then out.headroom_kbps = Int(headroom).ToStr()
         end if
         return out
     end function

@@ -36,6 +36,7 @@ const CONNECTION_RESULTS_PATH = "/api/v2/playback/bandwidth-probe/results"
 const CONNECTION_BUFFERING_FEATURE = "buffering_quality_v1"
 const CONNECTION_SPEED_FEATURE = "connection_speed_v1"
 const CONNECTION_LOCATION_FEATURE = "bandwidth_probe_location_v1"
+const CONNECTION_RECOVERY_FEATURE = "connection_recovery_v1"
 
 sub connectionInit()
     m.conn = {
@@ -58,6 +59,7 @@ sub connectionInit()
         ' This check ran its automatic test: a test that measured nothing or
         ' could not be saved waits for the next check, never a re-read.
         tested: false,
+        constrained: false,
         media: false,
         mediaStartedAt: invalid,
         message: invalid
@@ -67,6 +69,9 @@ sub connectionInit()
     m.connTimer.repeat = false
     m.connTimer.duration = CONNECTION_QUIET_MS / 1000
     m.connTimer.observeField("fire", "onConnectionQuiet")
+    m.connWakeTimer = CreateObject("roSGNode", "Timer")
+    m.connWakeTimer.repeat = false
+    m.connWakeTimer.observeField("fire", "onConnectionRetestDue")
     connectionPublish()
 end sub
 
@@ -105,8 +110,10 @@ end sub
 sub connectionReset()
     connectionCancelTest()
     m.connTimer.control = "stop"
+    m.connWakeTimer.control = "stop"
     m.conn.generation = m.conn.generation + 1
     m.conn.tested = false
+    m.conn.constrained = false
     m.conn.caps = invalid
     m.conn.connection = invalid
     m.conn.unsent = invalid
@@ -119,6 +126,9 @@ end sub
 
 sub connectionCheck()
     if m.conn.identity = "" or not connectionUp() then return
+    ' Each explicit check cycle (sign-in, network change, constrained playback
+    ' exit, or retest_after wakeup) may run one automatic test.
+    m.conn.tested = false
     connectionSend({ path: CONNECTION_CAPABILITIES_PATH, auth: "profile" }, "onConnectionCapabilities")
 end sub
 
@@ -161,7 +171,11 @@ sub onConnectionRead(event as Object)
     result = connectionAnswer(event)
     if result = invalid then return
     ' A read that fails changes nothing held and runs no test.
-    if result.ok = true and util.isObject(result.body) then m.conn.connection = result.body
+    if result.ok = true and util.isObject(result.body)
+        m.conn.connection = result.body
+        m.conn.constrained = playback.connection.isConstrained(result.body)
+        connectionScheduleRetestWakeup()
+    end if
     connectionPublish()
     if result.ok <> true
         m.conn.testAfterRead = false
@@ -173,6 +187,22 @@ sub onConnectionRead(event as Object)
     else if connectionTestDue()
         m.connTimer.control = "start"
     end if
+end sub
+
+sub connectionScheduleRetestWakeup()
+    m.connWakeTimer.control = "stop"
+    caps = m.conn.caps
+    if caps = invalid or not caps.automatic or m.conn.media then return
+    retestAt = playback.connection.retestAfterSeconds(m.conn.connection)
+    waitSeconds = retestAt - connectionEpoch()
+    if retestAt > 0 and waitSeconds > 0
+        m.connWakeTimer.duration = waitSeconds
+        m.connWakeTimer.control = "start"
+    end if
+end sub
+
+sub onConnectionRetestDue()
+    if not m.conn.media then connectionCheck()
 end sub
 
 ' The quiet time after a check: read again just before the test.
@@ -318,11 +348,30 @@ end function
 ' callFunc("connectionMedia", active): playback started or ended. A test
 ' running as playback starts measured nothing.
 sub connectionMedia(active as Boolean)
+    wasActive = m.conn.media
     m.conn.media = active
     if active
         m.conn.mediaStartedAt = m.connClock.TotalMilliseconds()
         connectionCancelTest()
         m.connTimer.control = "stop"
+        m.connWakeTimer.control = "stop"
+    else if wasActive and m.conn.constrained
+        connectionCheck()
+    end if
+end sub
+
+' callFunc("connectionConstrained"): active plan carries a learned bandwidth_limit.
+sub connectionConstrained()
+    m.conn.constrained = true
+end sub
+
+' callFunc("connectionRecovery", headroomKbps, cleanPlayedMs): drop a stale local
+' settled probe outgrown by clean post-stall playback headroom.
+sub connectionRecovery(headroomKbps as Dynamic, cleanPlayedMs as Dynamic)
+    targetKbps = invalid
+    if m.conn.caps <> invalid then targetKbps = m.conn.caps.targetKbps
+    if playback.connection.dropOutgrownProbe(m.conn.connection, targetKbps, headroomKbps, cleanPlayedMs, connectionEpoch())
+        connectionPublish()
     end if
 end sub
 
