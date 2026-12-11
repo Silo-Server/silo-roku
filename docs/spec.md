@@ -2776,7 +2776,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Watchlist and Favorites always show (neither tvOS nor Android TV reads a capability) | They show only when `GET /api/v2/capabilities/personal-lists` answers `available` and `allowed`: the avatar rows, the Watchlist button, and More's Favorites row | The phase gates them on the server's capability (assumption AG-323); an older server without the document hides them |
 | A refused change shows the alert "Couldn't Update Item" / "Your change wasn't saved. Please try again."; an unanswered one is held until the viewer discards it | The change goes back and "Couldn't update item. Your change wasn't saved." shows top centre for four seconds; an unanswered write counts as refused and nothing is held | Roku's passive notice line needs no focus; no held-change list is kept (assumption AG-326) |
 | The connection speed test times one streamed download in 500 ms windows, following the probe's redirect without credentials | Back-to-back chunks, each timed whole and spread over the windows, which reads low by the gaps; only against a server with `bandwidth_probe_location_v1`, whose credential-free URL is fetched without the redirect | Roku shows no bytes inside a transfer, and forwards profile headers across a redirect (assumptions AG-391 and A-14) |
-| Buffering is told from a slow device by the buffered duration, and plan summaries survive the app's exit | No renderer waits; a progressive plan measures no throughput, so it lowers before its first frame only on its 20 s deadline's failure path and omits `headroom_kbps` in `plan_summary` (while still reporting `clean_played_ms`); a plan the Home button ends sends no summary; no foreground check | Roku reports only a fill percentage and segment downloads, and gives a channel no exit callback or background state (AG-390, AG-391; Android TV keeps no exit journal either) |
+| Buffering is told from a slow device by the buffered duration, and plan summaries survive the app's exit | No renderer waits; a progressive plan measures no throughput, so it lowers before its first frame only on its 20 s deadline's failure path and omits `headroom_kbps` in `plan_summary` (while still reporting `clean_played_ms`); an HLS plan's `headroom_kbps` sums segment download durations where the others take the union of receiving spans; a plan the Home button ends sends no summary; no foreground check | Roku reports only a fill percentage and segment downloads, and gives a channel no exit callback or background state (AG-390, AG-391; Android TV keeps no exit journal either) |
 | Search lists "Available to request" under the library's results: the first 12 titles of the first page, while the query is longer than one character | A fourth segment, Request, searches titles to request page by page into the same grid | Search's results are an endless grid, so nothing below them would ever show; a segment is one press from the query (assumption AG-406) |
 | The Requests hub has no See all for Discover rows (`.requestDiscoverRow` draws nothing on tvOS; Android TV has it on phones only) | A trimmed Discover row ends in See all, which opens the whole row page by page | The server pages any row since #3193, and a trimmed row otherwise hides titles the admin chose (assumption AG-402) |
 | tvOS and Android TV skip the studio, network, and genre rows | They show as rows of brand cards, and a brand opens its titles (a genre's movies) | The contract has a client draw a brand row from its brand list; the web does (assumption AG-403) |
@@ -4067,27 +4067,32 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   `playback_plan_summary_v1`. When the server also advertises
   `connection_recovery_v1` (in `/api/v2/playback/capabilities` `features` or
   a playback decision's `server_features`), `plan_summary.diagnostics` adds
-  `clean_played_ms` (continuous playing time since plan adoption or the last
-  counted `>= 1000 ms` stall, or `0` if such a stall is in progress when the
-  plan ends) and, once `clean_played_ms >= 120000`, `headroom_kbps` from
-  post-stall HLS `downloadedSegment` reports: the higher of the sustained
-  rate over `>= 1000 ms` segments (when at least `1000 ms` accumulated) and
-  a `0.4×` burst-discounted floor over at least 8 completed segments of
-  `>= 256 KiB` (`Int(Int(cleanSegBytes * 8 / max(cleanSegMs, 10)) * 4 / 10)`),
-  each clamped to `100..1,000,000` kbps and omitted below `100` kbps. Every
-  counted stall resets the post-stall segment tallies; progressive plans
-  have no segment reports and omit `headroom_kbps`
+  `clean_played_ms` and, once it reaches `120000`, `headroom_kbps`.
+  `clean_played_ms` is continuous playing time since the latest of plan
+  adoption, a counted `>= 1000 ms` stall, a pause (playing again opens a new
+  window), and an outage's start (`0` if a counted stall is in progress when
+  the plan ends). `headroom_kbps` comes from HLS `downloadedSegment` reports
+  in that window, whose tallies start again at the same points: the higher
+  of the sustained rate over `>= 1000 ms` segments (when at least `1000 ms`
+  accumulated) and `floor(0.4 * bytes * 8 / ms)` over the segments of
+  `>= 256 KiB` whose own `DownloadDuration` is `>= 10 ms`, once at least 8
+  of them took `>= 100 ms` in total (summed, where other clients take the
+  union of receiving spans; the total is required, never raised to it).
+  Each is clamped to `100..1,000,000` kbps and omitted below `100` kbps;
+  progressive plans have no segment reports and omit `headroom_kbps`
   (`docs/buffering-quality.md` section 4.5).
-- When the player sends a `plan_summary` carrying both `headroom_kbps` and
-  `clean_played_ms`, it calls `connectionRecovery()` immediately to retire
-  locally any cached settled probe or matching unsent fallback
-  (`m.conn.unsent`) that predates the clean playback interval, sits below
-  `bandwidth_probe_target_kbps` when known, and is outgrown by
-  `headroom_kbps >= ceil(probe.kbps * 1.25)` while preserving lower-bound
-  and newer readings. Retiring a probe sets `recoveredProbeCutoff` to the
-  highest retired probe's epoch seconds, suppressing settled probes with
-  `measured_at <= cutoff` in racing `GET /api/v2/playback/connection` reads
-  until a strictly newer probe arrives or the connection resets. Connection
+- The ending plan's `plan_summary` is sent before the next start. ApiTask
+  holds every `POST /api/v2/playback/start` and
+  `GET /api/v2/playback/connection` while a `plan_summary` sent before it is
+  in flight, at most `1000 ms`, then sends it whatever the summary's fate;
+  nothing else waits. When the player sends a `plan_summary` carrying
+  `headroom_kbps` for the Roku's own identity, `connectionRecovery()`
+  replaces a held settled probe or unsent result that predates the clean
+  window, sits below `bandwidth_probe_target_kbps` when known, and is
+  outgrown by `headroom_kbps >= ceil(probe.kbps * 1.25)` with the reading
+  the server records for it (a lower bound at `headroom_kbps` measured now),
+  so the next start never sends the slow one. Later
+  connection reads are adopted as the server answers them. Connection
   checks also run when playback exits after a constrained session (the
   adopted connection carries `learned_limit` or `retest_after`, or any
   loaded plan carried `playback_plan.bandwidth_limit`, tracked in

@@ -295,53 +295,73 @@ stops being the playing plan: replaced, stopped, failed or a new attempt.
   `server_features` advertises `connection_recovery_v1` (alongside
   `playback_plan_summary_v1` for sending `plan_summary`):
   - `clean_played_ms` (always included): continuous playing time in
-    milliseconds since plan adoption or the last counted stall
-    (`>= 1000 ms`), or `0` if a `>= 1000 ms` stall is in progress when the
-    plan ends.
-  - `headroom_kbps` (included when `clean_played_ms >= 120000` and post-stall
-    HLS segment measurements are available): every counted stall resets the
-    plan's post-stall segment tallies (`cleanBytes`, `cleanReceivingMs`,
-    `cleanSegBytes`, `cleanSegMs`, `cleanSegCount`) so pre-stall media cannot
-    inflate recovery headroom. From completed post-stall `downloadedSegment`
-    reports, Roku computes the higher of two candidates (each clamped to
-    `100..1,000,000` kbps and omitted below `100` kbps):
+    milliseconds in the plan's clean window, or `0` if a `>= 1000 ms` stall
+    is in progress when the plan ends. The window opens at plan adoption and
+    starts again after a counted stall (`>= 1000 ms`), at a pause (playing
+    again opens the next window), and at the start of an outage
+    (`transport_error_start`, section 5.2: a reconnect, the API unreachable,
+    the link down, or a network wait with no media for the silence limit).
+    Time before any of these never counts.
+  - `headroom_kbps` (included when `clean_played_ms >= 120000` and HLS
+    segment measurements from the window are available). The plan's headroom
+    tallies (`cleanBytes`, `cleanReceivingMs`, `cleanSegBytes`, `cleanSegMs`,
+    `cleanSegCount`) start again at exactly the points the clean window does,
+    so media from before a stall, pause or outage never counts. From
+    completed `downloadedSegment` reports in the window, Roku computes the
+    higher of two candidates (each clamped to `100..1,000,000` kbps and
+    omitted below `100` kbps):
     1. the sustained rate `Int(cleanBytes * 8 / cleanReceivingMs)` over
-       post-stall segments taking at least `1000 ms` (`MIN_RECEIVING_MS`),
-       when total `cleanReceivingMs >= 1000`; and
-    2. a `0.4×` burst-discounted floor
-       `Int(Int(cleanSegBytes * 8 / max(cleanSegMs, 10)) * 4 / 10)` when at
-       least `8` post-stall segments (`MIN_HEADROOM_SEGMENTS`) of at least
-       `256 KiB` (`262,144` bytes, `MIN_HEADROOM_SEGMENT_BYTES`) complete.
+       segments taking at least `1000 ms` (`MIN_RECEIVING_MS`), when total
+       `cleanReceivingMs >= 1000`; and
+    2. a `0.4×` burst-discounted rate
+       `floor(0.4 * cleanSegBytes * 8 / cleanSegMs)` over the segments of at
+       least `256 KiB` (`262,144` bytes, `MIN_HEADROOM_SEGMENT_BYTES`) whose
+       own `DownloadDuration` is at least `10 ms`
+       (`MIN_HEADROOM_SEGMENT_MS`), once at least `8` of them
+       (`MIN_HEADROOM_SEGMENTS`) took at least `100 ms` in total
+       (`MIN_HEADROOM_TOTAL_MS`). The total is required, never raised to
+       that minimum. Other clients take the union of each segment's
+       receiving span; Roku reports only each download's duration, so it
+       sums the durations under the same two minimums.
     Progressive plans report no `downloadedSegment` events on Roku, so they
     still send `clean_played_ms` but omit `headroom_kbps`.
-- **Local probe invalidation on recovery.** Whenever `Player.bs` dispatches
-  a `plan_summary` carrying both `headroom_kbps` and `clean_played_ms` (on
-  player close, this runs before `connectionMedia(false)`), it calls
-  `AppScene`'s `connectionRecovery(headroomKbps, cleanPlayedMs)` so an
-  immediate next-item Auto start does not resend an outgrown slow probe
-  before the async `plan_summary` POST reaches the server:
-  - A cached settled server probe (`lower_bound` false) or matching local
-    unsent fallback (`m.conn.unsent`, which retains `lower_bound` on
-    transport failure) is retired locally when `clean_played_ms >= 120000`,
-    `headroom_kbps` is in `100..1,000,000`, the probe predates the clean
-    playback window (`probeAt <= nowSeconds - Int(cleanPlayedMs / 1000)`),
-    `probe.kbps < targetKbps` when `bandwidth_probe_target_kbps` is known
-    and positive, and `headroom_kbps >= ceil(probe.kbps * 1.25)`
-    (`Int((probe.kbps * 5 + 3) / 4)`). Lower-bound probes and probes taken
-    within the clean playback window are preserved.
-  - Retiring a cached server probe records `m.conn.recoveredProbeCutoff` (the
-    highest retired server probe's epoch seconds; retiring only `m.conn.unsent`
-    does not advance it). While set, `playback.connection.adoptReading()` strips
-    settled (`lower_bound` false) probes with `measured_at <= recoveredProbeCutoff`
-    from incoming `GET /api/v2/playback/connection` responses so a racing or
-    out-of-order GET cannot restore the stale probe. Lower-bound probes at or
-    before the cutoff are kept, strictly newer probes
-    (`measured_at > recoveredProbeCutoff`) are adopted while keeping the cutoff
-    against late older responses, and any connection reset (sign-out,
-    account/profile/server switch, or network change) clears it.
+- **Local mirror of recovery.** Whenever `Player.bs` dispatches a
+  `plan_summary` carrying both `headroom_kbps` and `clean_played_ms` for the
+  Roku's own identity (never a phone's borrowed one; on player close, this
+  runs before `connectionMedia(false)`), it calls `AppScene`'s
+  `connectionRecovery(headroomKbps, cleanPlayedMs)`. The next start takes its
+  estimate from the held connection before any new read, so this keeps it
+  from sending an outgrown slow probe:
+  - A held settled server probe (`lower_bound` false) or unsent result
+    (`m.conn.unsent`, a test result the server never answered for) is
+    outgrown when it predates the clean window
+    (`measured_at <= now - Int(clean_played_ms / 1000)`), is below
+    `bandwidth_probe_target_kbps` when that is known and positive, and
+    `headroom_kbps >= ceil(probe.kbps * 1.25)`
+    (`Int((probe.kbps * 5 + 3) / 4)`), with `headroom_kbps` in
+    `100..1,000,000`. The `120000 ms` minimum is not checked again: the
+    summary carries `headroom_kbps` only past it.
+  - An outgrown reading is replaced, not dropped, by what the server records
+    for it: `{kbps: headroom_kbps, lower_bound: true, measured_at: now}` on
+    the old probe's transport. Lower-bound readings and readings taken inside
+    the clean window are kept.
+  - Nothing else is kept: the next `GET /api/v2/playback/connection` is
+    adopted as the server answers it.
+- **Order.** The ending plan's `plan_summary` is sent before the next start
+  in every path: a new attempt in the same player emits it before its start
+  command, and Up Next, autoplay and the next part send it when the old
+  session ends, before `GET /api/v2/watch/{id}` and the next start. ApiTask's
+  scheduler (`api.scheduler`, `summary` and `afterSummary`) then holds every
+  `POST /api/v2/playback/start` and every `GET /api/v2/playback/connection`
+  while a `plan_summary` submitted before it is still queued or running, for
+  at most `1000 ms` (`SUMMARY_WAIT_MS`) from the held request's submission.
+  On that timeout, or once the summary fails, the request goes anyway.
+  Nothing else waits, and a summary that already landed (as during an Up
+  Next countdown) adds no delay. The wait runs on ApiTask's thread; the
+  render thread never blocks.
 - **Delivery.** The event goes through `session.routeEvent` with one
-  `event_id` per adoption. It is retried once in-session on a transport
-  failure.
+  `event_id` per adoption, once: route events are not retried, and the
+  player does not wait for the answer.
 - **Exit.** Roku gives a channel no exit callback, so, like Android TV, a plan
   the Home button ends sends no summary (section 6).
 
@@ -480,7 +500,7 @@ media request's bytes and its transfer time from first byte.
 
 **Fallback.** If `roSystemLog` isn't available where the session runs, HLS
 plans use `downloadedSegment` (`SegSize` and `DownloadDuration`) under the
-same 1000 ms rule (and also feed post-stall `headroom_kbps` under
+same 1000 ms rule (and also feed `headroom_kbps` under
 `connection_recovery_v1`, section 4.5), while progressive plans omit
 `throughput_kbps` and `headroom_kbps` (still sending `clean_played_ms`).
 
@@ -510,7 +530,9 @@ same 1000 ms rule (and also feed post-stall `headroom_kbps` under
 - **Order of a check.**
   1. Read the capabilities and `GET /api/v2/playback/connection` at once, even
      during playback, so a start a few seconds after launch already carries
-     the reading.
+     the reading. Every connection read waits up to 1000 ms for a
+     `plan_summary` already in flight (section 4.5, Order) and is adopted as
+     the server answers it.
   2. After a 5 s quiet delay, read again, then run a quick test, if all of
      these hold: automatic tests are on, `bandwidth_probe_location_v1` is
      advertised, no current reading proves the link, no 429 hold applies,
