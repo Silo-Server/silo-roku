@@ -12,9 +12,18 @@ import "pkg:/source/util/values.bs"
 ' already sends the reading; then, after QUIET_MS and only when automatic
 ' tests are on, no current reading proves the link, nothing plays, and no
 ' 429 holds tests on this server, it reads the connection again and runs
-' the quick test. A check runs at sign-in (a profile or server change too)
-' and when the network changes; Roku channels never run in the background,
-' so there is no foreground trigger. There is no periodic test.
+' the quick test. A check runs at sign-in (a profile or server change too),
+' when the network changes, when a player closes after a constrained
+' playback (a learned limit or retest_after in the reading, or a plan that
+' carried bandwidth_limit), and when the server's retest_after comes due
+' (connWakeTimer, after the post-playback quiet and any 429 hold, retried
+' at most CONNECTION_MAX_RETRIES times when a step fails). Roku channels
+' never run in the background, so there is no foreground trigger, and
+' nothing else retests on a timer.
+'
+' Each read waits for the plan_summary route events sent before it, at most
+' a second (api.scheduler's afterSummary), so it returns what the server
+' made of the ended plan's headroom, and is adopted as it is.
 '
 ' The test needs the probe's location (bandwidth_probe_location_v1): Roku
 ' follows redirects with no app control and forwards the profile headers
@@ -50,10 +59,6 @@ sub connectionInit()
         connection: invalid,
         ' A result the server never answered for: kept for starts only.
         unsent: invalid,
-        ' Epoch seconds of the latest settled probe dropped by clean playback
-        ' recovery: blocks a racing GET from restoring it until a strictly newer
-        ' probe arrives or the connection resets.
-        recoveredProbeCutoff: invalid,
         ' Each check's number: an answer to an older one is dropped.
         generation: 0,
         ' Server origin to the uptime (ms) automatic tests wait for (429).
@@ -133,7 +138,6 @@ sub connectionReset()
     m.conn.caps = invalid
     m.conn.connection = invalid
     m.conn.unsent = invalid
-    m.conn.recoveredProbeCutoff = invalid
     m.conn.message = invalid
     m.conn.testAfterRead = false
     connectionPublish()
@@ -183,7 +187,7 @@ sub connectionRead()
         connectionPublish()
         return
     end if
-    connectionSend({ path: CONNECTION_PATH, auth: "profile" }, "onConnectionRead")
+    connectionSend({ path: CONNECTION_PATH, auth: "profile", afterSummary: true }, "onConnectionRead")
 end sub
 
 sub onConnectionRead(event as Object)
@@ -211,10 +215,8 @@ sub onConnectionRead(event as Object)
 end sub
 
 sub connectionAdoptServerReading(body as Object, retryDue = false as Boolean)
-    adopted = playback.connection.adoptReading(body, m.conn.recoveredProbeCutoff)
-    m.conn.connection = adopted.connection
-    m.conn.recoveredProbeCutoff = adopted.cutoff
-    m.conn.constrained = playback.connection.isConstrained(adopted.connection)
+    m.conn.connection = body
+    m.conn.constrained = playback.connection.isConstrained(body)
     connectionScheduleRetestWakeup(retryDue)
 end sub
 
@@ -363,7 +365,7 @@ sub onConnectionReported(event as Object)
         m.conn.retestRetries = 0
     else if result.status = 0
         ' Never answered: the result may serve starts, never a refused one.
-        m.conn.unsent = { kbps: test.reported.kbps, at: connectionEpoch(), lower_bound: util.isTrue(test.reported.lower_bound) }
+        m.conn.unsent = { kbps: test.reported.kbps, measured_at: connectionEpoch(), lower_bound: util.isTrue(test.reported.lower_bound) }
         if not test.manual then m.conn.retryAfterRead = true
         if test.manual then m.conn.message = { kind: "notSaved" }
     else
@@ -398,7 +400,7 @@ function connectionEstimate() as Dynamic
     if caps = invalid then return invalid
     estimate = playback.connection.freshEstimate(m.conn.connection, caps.maxAgeSeconds, connectionEpoch())
     unsent = m.conn.unsent
-    if unsent <> invalid and playback.connection.isCurrent(unsent.at, caps.maxAgeSeconds, connectionEpoch())
+    if unsent <> invalid and playback.connection.isCurrent(unsent.measured_at, caps.maxAgeSeconds, connectionEpoch())
         if estimate = invalid or unsent.kbps > estimate then estimate = unsent.kbps
     end if
     return estimate
@@ -427,31 +429,29 @@ sub connectionConstrained()
     m.conn.planConstrained = true
 end sub
 
-' callFunc("connectionRecovery", headroomKbps, cleanPlayedMs): drop a stale local
-' settled probe (and any matching local unsent fallback) outgrown by clean
-' post-stall playback headroom, and keep a cutoff so a racing GET cannot restore
-' the stale probe before the async plan_summary POST reaches the server.
+' callFunc("connectionRecovery", headroomKbps, cleanPlayedMs): the player
+' sent a plan_summary with clean playback's headroom. A settled reading held
+' here that it outgrew (the server's probe, or a result the server never
+' answered for) becomes the lower bound the server records for it, so the
+' next start, which may be built before any read, never sends the slow one.
 sub connectionRecovery(headroomKbps as Dynamic, cleanPlayedMs as Dynamic)
     targetKbps = invalid
     if m.conn.caps <> invalid then targetKbps = m.conn.caps.targetKbps
     nowSeconds = connectionEpoch()
     changed = false
-    cutoff = m.conn.recoveredProbeCutoff
-    if util.isObject(m.conn.connection) and util.isObject(m.conn.connection.probe)
-        probeAt = playback.connection.probeSeconds(m.conn.connection.probe)
-        if playback.connection.dropOutgrownProbe(m.conn.connection, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
+    if util.isObject(m.conn.connection)
+        reading = playback.connection.recoveredReading(m.conn.connection.probe, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
+        if reading <> invalid
+            m.conn.connection.probe = reading
             changed = true
-            if probeAt > 0 and (cutoff = invalid or probeAt > cutoff) then cutoff = probeAt
         end if
     end if
-    if playback.connection.isOutgrownProbe(m.conn.unsent, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
-        m.conn.unsent = invalid
+    reading = playback.connection.recoveredReading(m.conn.unsent, targetKbps, headroomKbps, cleanPlayedMs, nowSeconds)
+    if reading <> invalid
+        m.conn.unsent = reading
         changed = true
     end if
-    if changed
-        m.conn.recoveredProbeCutoff = cutoff
-        connectionPublish()
-    end if
+    if changed then connectionPublish()
 end sub
 
 ' callFunc("connectionRefresh"): Settings opened Playback, so read again.
