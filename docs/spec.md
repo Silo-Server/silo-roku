@@ -4070,7 +4070,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   `clean_played_ms` and, once it reaches `120000`, `headroom_kbps`.
   `clean_played_ms` is continuous playing time since the latest of plan
   adoption, a counted `>= 1000 ms` stall, a pause (playing again opens a new
-  window), and an outage's start (`0` if a counted stall is in progress when
+  window; finishing the content is not one), and an outage's start (`0` if a counted stall is in progress when
   the plan ends). `headroom_kbps` comes from HLS `downloadedSegment` reports
   in that window, whose tallies start again at the same points: the higher
   of the sustained rate over `>= 1000 ms` segments (when at least `1000 ms`

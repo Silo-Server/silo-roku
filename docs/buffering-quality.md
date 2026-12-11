@@ -298,7 +298,9 @@ stops being the playing plan: replaced, stopped, failed or a new attempt.
     milliseconds in the plan's clean window, or `0` if a `>= 1000 ms` stall
     is in progress when the plan ends. The window opens at plan adoption and
     starts again after a counted stall (`>= 1000 ms`), at a pause (playing
-    again opens the next window), and at the start of an outage
+    again opens the next window; the Video node's `finished` at the
+    content's end is not one, so that summary keeps its window), and at the
+    start of an outage
     (`transport_error_start`, section 5.2: a reconnect, the API unreachable,
     the link down, or a network wait with no media for the silence limit).
     Time before any of these never counts.
