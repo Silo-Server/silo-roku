@@ -4731,8 +4731,10 @@ collector) under the client-diagnostics v1 contract. Roku does the same,
 with `platform` `roku` (section 14), hosted only:
 
 - **Profiles.** Only a signed in profile with an explicit `is_child: false`
-  can record logs, receive a crash prompt or send a report. Borrowed
-  SiloControl sessions suspend all three. Main consumes the previous
+  in the latest profile list fetched for this account session can record
+  logs, receive a crash prompt or send a report. A saved list alone cannot
+  enable diagnostics. Borrowed SiloControl sessions suspend all three.
+  Main consumes the previous
   launch's adult marker in both the registry and `cachefs:` before the
   scene starts. ApiTask updates both before publishing a profile change.
   If either is missing, reports exclude the previous exit and logs. Roku's
@@ -4791,8 +4793,8 @@ with `platform` `roku` (section 14), hosted only:
   member of stored deflate blocks, since Roku has no compressor
   (`source/diagnostics/bundle.bs`); the collector inflates it like any
   other. Its own registry section (`silo.diagnostics`, 1 KB) keeps the
-  installation credential, the last five created reports for Delete Sent
-  Reports (including interrupted uploads), and the last exit already
+  installation credential, up to five report IDs for Delete Sent Reports
+  (including requests that started but lost the reply), and the last exit already
   reported or declined. Deletion uses the installation credential and
   works without an adult profile. Development builds take
   `diagnosticsCollector`, `diagnosticsSend`, and `diagnosticsCrash` ECP
