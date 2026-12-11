@@ -2533,7 +2533,7 @@ seven-row scrolling window.
 - Server: the connected server address and Change Server (section 5.4's
   saved servers when another is saved); app version is
   always visible in the rail. No server administration controls.
-- Diagnostics (section 11.1): Send Diagnostics Now under Report, whose OK
+- Diagnostics for adult profiles (section 11.1): Send Diagnostics Now under Report, whose OK
   asks first with the consent notice (Cancel, Send), and whose value is
   "Sending…", "Sent: SILO-XXXXXXXX", "Couldn't send", or, with nothing
   under way, "Includes the last crash" when the last launch ended in one;
@@ -4729,10 +4729,17 @@ Android TV and tvOS send diagnostics reports to Silo Diagnostics
 collector) under the client-diagnostics v1 contract. Roku does the same,
 with `platform` `roku` (section 14), hosted only:
 
+- **Profiles.** Only a signed in profile with an explicit `is_child: false`
+  can record logs, see Diagnostics in Settings, receive a crash prompt or
+  send a report. Main consumes the previous launch's adult marker before
+  the scene starts. ApiTask updates it before publishing a profile change.
+  Without that marker, reports exclude the previous exit and logs. Roku's
+  console can span profiles, so reports omit its text.
 - **The log.** Every `log.*` call, at every level and in release builds
   too, is posted from its thread to the render thread on an
   `roRenderThreadQueue`, without a rendezvous (`source/util/log.bs`).
-  AppScene hands the calls to `DiagnosticsTask` every half second, at once
+  AppScene discards calls outside adult sessions and hands the rest to
+  `DiagnosticsTask` every half second, at once
   for a warning or an error (`components/AppSceneDiagnostics.bs`). The Task
   writes them as contract lines (`source/diagnostics/line.bs`): the
   category follows the tag, registered fields become `attrs` with their

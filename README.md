@@ -67,8 +67,8 @@ watch it. [`docs/spec.md`](docs/spec.md) section 3 has the full scope.
 - **Roku integration:** deep links for movies, episodes, series, and
   seasons, and the SiloControl receiver, so a Silo phone app can act as a
   remote and hand playback off to the TV.
-- **Diagnostics:** Settings > Diagnostics sends a redacted log to Silo
-  Diagnostics, and Home offers to after a crash.
+- **Diagnostics:** Adults can send a redacted log to Silo Diagnostics from
+  Settings or from the prompt after a crash on an adult profile.
 
 ## Layout
 

@@ -317,9 +317,10 @@ playback starts or the player shows an error.
 
 ## Diagnostics
 
-Every log call, at every level, goes into the diagnostics log as well as the
-console (docs/spec.md section 11.1); Settings > Diagnostics sends it to Silo
-Diagnostics, and Home offers to after a crash. Development builds take three
+Select an adult profile before testing diagnostics. The app records every log
+level while that profile is active (docs/spec.md section 11.1). Settings >
+Diagnostics sends the log to Silo Diagnostics. Home offers to send it after
+a crash on an adult profile. Development builds take three
 ECP parameters, at launch or while running, so a report can go to a local
 collector instead (`npm run dev` in a `Silo-Server/silo-diagnostics`
 checkout with `roku` in its platforms, started with `--ip 0.0.0.0` on a
