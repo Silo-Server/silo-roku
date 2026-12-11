@@ -251,6 +251,64 @@ namespace tests
             m.assertFalse(playback.connection.provesLink(connection, invalid, m.WEEK, m.MEASURED))
         end sub
 
+        @it("respects retest_after in both directions")
+        sub _()
+            connection = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: "2026-10-17T19:02:11Z", transport: "wifi" },
+                retest_after: "2026-10-17T19:32:11Z"
+            }
+            m.assertTrue(playback.connection.isConstrained(connection))
+            ' Before retest_after: provesLink is true so no early probe runs.
+            m.assertTrue(playback.connection.provesLink(connection, 50000, m.WEEK, m.MEASURED + 600))
+            ' At or after retest_after: provesLink is false so automatic quick probe is due.
+            m.assertFalse(playback.connection.provesLink(connection, 50000, m.WEEK, m.MEASURED + 1800))
+        end sub
+
+        @it("replaces a settled probe clean playback outgrew with a lower bound at the headroom, measured now")
+        sub _()
+            probe = { kbps: 10000, lower_bound: false, measured_at: "2026-10-17T19:02:11Z", transport: "wifi" }
+            now = m.MEASURED + 600
+            m.assertEqual(playback.connection.recoveredReading(probe, 50000, 40000, 180000, now), { kbps: 40000, lower_bound: true, measured_at: now, transport: "wifi" })
+            ' A result the server never answered for, held with epoch seconds.
+            unsent = { kbps: 10000, lower_bound: false, measured_at: m.MEASURED }
+            m.assertEqual(playback.connection.recoveredReading(unsent, invalid, 12500, 180000, now), { kbps: 12500, lower_bound: true, measured_at: now })
+        end sub
+
+        @it("keeps a probe clean playback did not outgrow")
+        sub _()
+            probe = { kbps: 10000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" }
+            now = m.MEASURED + 600
+            ' Headroom under ceil(10000 * 1.25).
+            m.assertInvalid(playback.connection.recoveredReading(probe, 50000, 12499, 180000, now))
+            ' Measured inside the clean window.
+            m.assertInvalid(playback.connection.recoveredReading(probe, 50000, 40000, 601000, now))
+            ' At the target already.
+            m.assertInvalid(playback.connection.recoveredReading(probe, 10000, 40000, 180000, now))
+            ' A lower bound, or headroom outside 100..1,000,000 kbps.
+            m.assertInvalid(playback.connection.recoveredReading({ kbps: 10000, lower_bound: true, measured_at: m.MEASURED }, 50000, 40000, 180000, now))
+            m.assertInvalid(playback.connection.recoveredReading(probe, 50000, 1000001, 180000, now))
+            m.assertInvalid(playback.connection.recoveredReading(invalid, 50000, 40000, 180000, now))
+        end sub
+
+        @it("computes retest wakeup delays across retest_after and the 60s playback cooldown")
+        sub _()
+            connection = { retest_after: m.MEASURED + 1800 }
+            ' Future retest_after outside cooldown uses server wait.
+            m.assertEqual(playback.connection.retestWakeupSeconds(connection, m.MEASURED + 600, invalid, 100000, 60000), 1200)
+            ' Overdue retest_after inside 60s playback cooldown waits for remaining cooldown (rounded up, min 1s).
+            m.assertEqual(playback.connection.retestWakeupSeconds(connection, m.MEASURED + 1810, 100000, 120000, 60000), 40)
+            m.assertEqual(playback.connection.retestWakeupSeconds(connection, m.MEASURED + 1810, 100000, 119500, 60000), 41)
+            m.assertEqual(playback.connection.retestWakeupSeconds(connection, m.MEASURED + 1810, 100000, 159999, 60000), 1)
+            ' Future retest_after earlier than the media gate waits for the later media-gate deadline.
+            m.assertEqual(playback.connection.retestWakeupSeconds({ retest_after: m.MEASURED + 30 }, m.MEASURED + 10, 0, 10000, 60000), 50)
+            ' Future retest_after later than the media gate waits for retest_after.
+            m.assertEqual(playback.connection.retestWakeupSeconds({ retest_after: m.MEASURED + 120 }, m.MEASURED + 10, 0, 10000, 60000), 110)
+            ' Overdue retest_after outside cooldown needs no wake timer.
+            m.assertEqual(playback.connection.retestWakeupSeconds(connection, m.MEASURED + 1800, 100000, 160000, 60000), 0)
+            ' Absent retest_after needs no wake timer.
+            m.assertEqual(playback.connection.retestWakeupSeconds({}, m.MEASURED, 100000, 110000, 60000), 0)
+        end sub
+
         '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
         @describe("the start's estimate")
         '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -278,6 +336,364 @@ namespace tests
         sub _()
             m.assertInvalid(playback.connection.freshEstimate(m.example(), invalid, m.MEASURED))
             m.assertInvalid(playback.connection.freshEstimate(invalid, m.WEEK, m.MEASURED))
+        end sub
+
+        '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+        @describe("AppSceneConnection recovery scheduling and races")
+        '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+        function okAnswer(body as Dynamic) as Object
+            return { ok: true, status: 200, headers: {}, body: body }
+        end function
+
+        function autoCaps(targetKbps = 50000 as Integer) as Object
+            return {
+                features: ["buffering_quality_v1", "connection_speed_v1", "bandwidth_probe_location_v1"],
+                bandwidth_probe_url: "https://probe.example/bin",
+                bandwidth_probe_automatic: true,
+                bandwidth_probe_target_kbps: targetKbps,
+                bandwidth_probe_max_age_seconds: m.WEEK
+            }
+        end function
+
+        function signedInProbe(clockMs as Integer, epochSeconds as Integer) as Object
+            probe = CreateObject("roSGNode", "ConnectionProbe")
+            probe.callFunc("probeSetClock", clockMs, epochSeconds)
+            probe.callFunc("probeSignIn", "https://silo.example", "acc-1", "prof-1")
+            return probe
+        end function
+
+        @it("reschedules recovery wakeup for remaining playback cooldown when constrained playback ends under 60s with retest_after due")
+        sub _()
+            probe = m.signedInProbe(100000, m.MEASURED + 1810)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            dueBody = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 1800
+            }
+            probe.callFunc("probeAnswer", 1, m.okAnswer(dueBody))
+
+            ' Start playback at t=100s, exit 20s later (40s remaining in 60s cooldown).
+            probe.callFunc("probeMedia", true)
+            probe.callFunc("probeAdvance", 20)
+            probe.callFunc("probeMedia", false)
+            ' Exit triggered connectionCheck() -> capabilities first, then connection.
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.sent.Count(), 3)
+            m.assertEqual(state.sent[2].path, "/api/v2/playback/capabilities")
+            probe.callFunc("probeAnswer", 2, m.okAnswer(m.autoCaps()))
+            m.assertEqual(probe.callFunc("probeState").sent.Count(), 4)
+            probe.callFunc("probeAnswer", 3, m.okAnswer(dueBody))
+
+            state = probe.callFunc("probeState")
+            m.assertFalse(state.quietRunning, "automatic probe waits for playback cooldown")
+            m.assertTrue(state.wakeRunning, "wakeup timer scheduled for remaining cooldown")
+            m.assertEqual(state.wakeDuration, 40)
+
+            ' Once the 40s cooldown expires, wakeup fires and schedules the quiet check.
+            probe.callFunc("probeAdvance", 40)
+            probe.callFunc("probeRetestDue")
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.sent.Count(), 5)
+            probe.callFunc("probeAnswer", 4, m.okAnswer(m.autoCaps()))
+            probe.callFunc("probeAnswer", 5, m.okAnswer(dueBody))
+
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.quietRunning)
+            m.assertFalse(state.wakeRunning)
+        end sub
+
+        @it("waits for the later of retest_after and the playback cooldown, and reschedules if retest wakeup fires during cooldown")
+        sub _()
+            probe = m.signedInProbe(0, m.MEASURED)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            body = {
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 30
+            }
+            probe.callFunc("probeAnswer", 1, m.okAnswer(body))
+
+            ' Playback starts at t=0 and ends at t=10; retest_after is at t=30, media gate opens at t=60.
+            probe.callFunc("probeMedia", true)
+            probe.callFunc("probeAdvance", 10)
+            probe.callFunc("probeMedia", false)
+            probe.callFunc("probeAnswer", 2, m.okAnswer(m.autoCaps()))
+            probe.callFunc("probeAnswer", 3, m.okAnswer(body))
+
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.wakeRunning)
+            m.assertEqual(state.wakeDuration, 50, "waits for media gate at t=60 rather than t=30")
+
+            ' Even if onConnectionRetestDue fires early at t=30 during cooldown, it reschedules without dropping the check.
+            probe.callFunc("probeAdvance", 20)
+            sentBefore = state.sent.Count()
+            probe.callFunc("probeRetestDue")
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.sent.Count(), sentBefore)
+            m.assertTrue(state.wakeRunning)
+            m.assertEqual(state.wakeDuration, 30)
+
+            ' At t=60, wakeup runs connectionCheck().
+            probe.callFunc("probeAdvance", 30)
+            probe.callFunc("probeRetestDue")
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.sent.Count(), sentBefore + 1)
+        end sub
+
+        @it("reads the connection after plan summaries, and adopts what the server answers as it is")
+        sub _()
+            probe = m.signedInProbe(100000, Int(m.MEASURED) + 600)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.sent[1].path, "/api/v2/playback/connection")
+            m.assertTrue(state.sent[1].afterSummary, "a read waits for the summaries sent before it")
+            m.assertFalse(state.sent[0].afterSummary, "capabilities do not")
+            slow = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: "2026-10-17T19:02:11Z", transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: "2026-10-17T19:02:11Z" },
+                retest_after: "2026-10-17T19:32:11Z"
+            }
+            probe.callFunc("probeAnswer", 1, m.okAnswer(slow))
+            m.assertEqual(probe.callFunc("probeEstimate"), 10000)
+
+            ' Clean playback outgrew the 10 Mbps probe: the next start sends
+            ' the headroom before any read.
+            probe.callFunc("probeMedia", true)
+            probe.callFunc("probeRecovery", 40000, 180000)
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.connection.probe, { kbps: 40000, lower_bound: true, measured_at: Int(m.MEASURED) + 600, transport: "wifi" })
+            m.assertEqual(state.estimate, 40000)
+            m.assertEqual(state.published.connection.probe.kbps, 40000, "Settings shows it")
+
+            ' A read is adopted as the server answers, even with the slow probe.
+            probe.callFunc("probeMedia", false)
+            probe.callFunc("probeAnswer", 2, m.okAnswer(m.autoCaps()))
+            probe.callFunc("probeAnswer", 3, m.okAnswer(slow))
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.connection.probe.kbps, 10000)
+            m.assertEqual(state.estimate, 10000)
+        end sub
+
+        @it("replaces an outgrown unsent result with the headroom while keeping lower-bound and newer ones")
+        sub _()
+            ' 1. A settled result the server never answered for is replaced.
+            probe = m.signedInProbe(100000, m.MEASURED)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            probe.callFunc("probeAnswer", 1, m.okAnswer({}))
+            probe.callFunc("probeTestSpeed")
+            probe.callFunc("probeMeasure", { ok: true, kbps: 10000, lower_bound: false, bytes: 2000000, duration_ms: 1600 })
+            ' POST /results loses its response (status 0) -> saved in m.conn.unsent.
+            probe.callFunc("probeAnswer", 3, { ok: false, status: 0, headers: {}, body: invalid })
+            probe.callFunc("probeAnswer", 4, m.okAnswer({}))
+            m.assertEqual(probe.callFunc("probeEstimate"), 10000)
+
+            probe.callFunc("probeAdvance", 600)
+            probe.callFunc("probeRecovery", 40000, 180000)
+            state = probe.callFunc("probeState")
+            m.assertEqual(state.unsent, { kbps: 40000, lower_bound: true, measured_at: Int(m.MEASURED) + 600 })
+            m.assertEqual(state.estimate, 40000)
+
+            ' 2. A lower-bound unsent result is kept.
+            probe2 = m.signedInProbe(100000, m.MEASURED)
+            probe2.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            probe2.callFunc("probeAnswer", 1, m.okAnswer({}))
+            probe2.callFunc("probeTestSpeed")
+            probe2.callFunc("probeMeasure", { ok: true, kbps: 10000, lower_bound: true, bytes: 2000000, duration_ms: 1600 })
+            probe2.callFunc("probeAnswer", 3, { ok: false, status: 0, headers: {}, body: invalid })
+            probe2.callFunc("probeAnswer", 4, m.okAnswer({}))
+            probe2.callFunc("probeAdvance", 600)
+            probe2.callFunc("probeRecovery", 40000, 180000)
+            state2 = probe2.callFunc("probeState")
+            m.assertTrue(state2.unsent.lower_bound)
+            m.assertEqual(state2.estimate, 10000)
+
+            ' 3. A settled unsent result taken inside the clean window is kept.
+            probe3 = m.signedInProbe(100000, m.MEASURED + 500)
+            probe3.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            probe3.callFunc("probeAnswer", 1, m.okAnswer({}))
+            probe3.callFunc("probeTestSpeed")
+            probe3.callFunc("probeMeasure", { ok: true, kbps: 10000, lower_bound: false, bytes: 2000000, duration_ms: 1600 })
+            probe3.callFunc("probeAnswer", 3, { ok: false, status: 0, headers: {}, body: invalid })
+            probe3.callFunc("probeAnswer", 4, m.okAnswer({}))
+            probe3.callFunc("probeAdvance", 60)
+            probe3.callFunc("probeRecovery", 40000, 180000)
+            state3 = probe3.callFunc("probeState")
+            m.assertFalse(state3.unsent.lower_bound)
+            m.assertEqual(state3.estimate, 10000)
+
+            ' 4. Replacing the unsent result leaves a server probe it did not outgrow.
+            probe4 = m.signedInProbe(100000, m.MEASURED + 10)
+            probe4.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps(50000)))
+            probe4.callFunc("probeAnswer", 1, m.okAnswer({}))
+            probe4.callFunc("probeTestSpeed")
+            probe4.callFunc("probeMeasure", { ok: true, kbps: 10000, lower_bound: false, bytes: 2000000, duration_ms: 1600 })
+            probe4.callFunc("probeAnswer", 3, { ok: false, status: 0, headers: {}, body: invalid })
+            server45k = {
+                probe: { kbps: 45000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" }
+            }
+            probe4.callFunc("probeAnswer", 4, m.okAnswer(server45k))
+            probe4.callFunc("probeAdvance", 200)
+            probe4.callFunc("probeRecovery", 40000, 125000)
+            state4 = probe4.callFunc("probeState")
+            m.assertEqual(state4.unsent.kbps, 40000)
+            m.assertEqual([state4.connection.probe.kbps, state4.connection.probe.lower_bound], [45000, false], "a server probe the headroom did not outgrow stays")
+            m.assertEqual(state4.estimate, 45000)
+        end sub
+
+        @it("schedules a bounded retry when a due recovery check fails transiently on capabilities or connection read")
+        sub _()
+            probe = m.signedInProbe(100000, m.MEASURED)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            constrainedBody = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 1800
+            }
+            probe.callFunc("probeAnswer", 1, m.okAnswer(constrainedBody))
+            m.assertTrue(probe.callFunc("probeState").wakeRunning)
+
+            ' Deadline elapses and retest timer fires, but capabilities fails once -> schedules 60s retry.
+            probe.callFunc("probeAdvance", 1800)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 2, { ok: false, status: 503, headers: {}, body: invalid })
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.wakeRunning, "failed due capabilities check arms retry timer")
+            m.assertEqual(state.wakeDuration, 60)
+
+            ' Retry fires, capabilities succeeds, connection read fails once -> arms another 60s retry.
+            probe.callFunc("probeAdvance", 60)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 3, m.okAnswer(m.autoCaps()))
+            probe.callFunc("probeAnswer", 4, { ok: false, status: 503, headers: {}, body: invalid })
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.wakeRunning, "failed due connection read arms retry timer")
+            m.assertEqual(state.wakeDuration, 60)
+
+            ' Third failure hits cap -> next failure does not spin forever.
+            probe.callFunc("probeAdvance", 60)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 5, { ok: false, status: 503, headers: {}, body: invalid })
+            m.assertTrue(probe.callFunc("probeState").wakeRunning)
+            probe.callFunc("probeAdvance", 60)
+            probe.callFunc("probeRetestDue")
+            probe.callFunc("probeAnswer", 6, { ok: false, status: 503, headers: {}, body: invalid })
+            m.assertFalse(probe.callFunc("probeState").wakeRunning, "retry cap stops unbounded polling")
+
+            ' Transient location failure during a due recovery probe also schedules a bounded retry.
+            probe2 = m.signedInProbe(100000, m.MEASURED + 1800)
+            probe2.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            probe2.callFunc("probeAnswer", 1, m.okAnswer(constrainedBody))
+            probe2.callFunc("probeAdvance", 5)
+            probe2.callFunc("probeQuiet")
+            probe2.callFunc("probeAnswer", 2, m.okAnswer(constrainedBody))
+            ' Location request (index 3) returns 503 -> connectionTestEnded("unavailable").
+            probe2.callFunc("probeAnswer", 3, { ok: false, status: 503, headers: {}, body: invalid })
+            state2 = probe2.callFunc("probeState")
+            m.assertFalse(state2.testing)
+            m.assertTrue(state2.wakeRunning, "transient location failure schedules retry")
+            m.assertEqual(state2.wakeDuration, 60)
+
+            ' Transient POST /results failure during a due recovery probe also schedules a bounded retry
+            ' after the follow-up GET /connection returns the unchanged overdue retest_after.
+            probe3 = m.signedInProbe(100000, m.MEASURED + 1800)
+            probe3.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            probe3.callFunc("probeAnswer", 1, m.okAnswer(constrainedBody))
+            probe3.callFunc("probeAdvance", 5)
+            probe3.callFunc("probeQuiet")
+            probe3.callFunc("probeAnswer", 2, m.okAnswer(constrainedBody))
+            probe3.callFunc("probeMeasure", { ok: true, kbps: 12000, lower_bound: false, bytes: 2000000, duration_ms: 1300 })
+            probe3.callFunc("probeAnswer", 4, { ok: false, status: 503, headers: {}, body: invalid })
+            probe3.callFunc("probeAnswer", 5, m.okAnswer(constrainedBody))
+            state3 = probe3.callFunc("probeState")
+            m.assertTrue(state3.wakeRunning, "failed results POST schedules bounded retry")
+            m.assertEqual(state3.wakeDuration, 60)
+
+            ' Rate-limit hold from a manual test extending past a future retest_after defers wakeup to the hold.
+            probe4 = m.signedInProbe(100000, m.MEASURED)
+            probe4.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            nearFutureBody = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 20
+            }
+            probe4.callFunc("probeAnswer", 1, m.okAnswer(nearFutureBody))
+            probe4.callFunc("probeTestSpeed")
+            probe4.callFunc("probeMeasure", { ok: false, reason: "rate_limited", retryAfter: 90 })
+            state4 = probe4.callFunc("probeState")
+            m.assertTrue(state4.wakeRunning, "wakeup deferred to rate-limit hold beyond retest_after")
+            m.assertEqual(state4.wakeDuration, 90)
+        end sub
+
+        @it("preserves plan-derived constraint when an in-flight connection GET completes unconstrained during playback")
+        sub _()
+            probe = m.signedInProbe(100000, m.MEASURED)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            ' GET /connection (index 1) is still in flight when playback starts and loads a constrained plan.
+            probe.callFunc("probeMedia", true)
+            probe.callFunc("probeConstrained")
+            ' Stale pre-playback GET arrives with no learned_limit and no retest_after.
+            probe.callFunc("probeAnswer", 1, m.okAnswer({ connection: "remote" }))
+            state = probe.callFunc("probeState")
+            m.assertFalse(state.constrained)
+            m.assertTrue(state.planConstrained)
+
+            ' Exiting playback still runs connectionCheck() and consumes planConstrained.
+            probe.callFunc("probeMedia", false)
+            state = probe.callFunc("probeState")
+            m.assertFalse(state.planConstrained)
+            m.assertEqual(state.sent.Count(), 3)
+            m.assertEqual(state.sent[2].path, "/api/v2/playback/capabilities")
+        end sub
+
+        @it("re-arms wakeup timer when a constrained automatic probe finishes and retest_after advances")
+        sub _()
+            probe = m.signedInProbe(100000, m.MEASURED + 1800)
+            probe.callFunc("probeAnswer", 0, m.okAnswer(m.autoCaps()))
+            dueBody = {
+                probe: { kbps: 10000, lower_bound: false, measured_at: m.MEASURED, transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 1800
+            }
+            probe.callFunc("probeAnswer", 1, m.okAnswer(dueBody))
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.quietRunning)
+
+            ' Quiet delay fires -> pre-test GET /connection -> automatic quick probe starts.
+            probe.callFunc("probeAdvance", 5)
+            probe.callFunc("probeQuiet")
+            probe.callFunc("probeAnswer", 2, m.okAnswer(dueBody))
+            state = probe.callFunc("probeState")
+            m.assertTrue(state.testing)
+            m.assertTrue(state.tested)
+            m.assertEqual(state.sent[3].path, "/api/v2/playback/bandwidth-probe/location")
+
+            ' Quick probe finishes still constrained; POST /results succeeds -> GET /connection returns advanced retest_after.
+            probe.callFunc("probeAdvance", 2)
+            probe.callFunc("probeMeasure", { ok: true, kbps: 11000, lower_bound: false, bytes: 2000000, duration_ms: 1450 })
+            m.assertEqual(probe.callFunc("probeState").sent[4].path, "/api/v2/playback/bandwidth-probe/results")
+            probe.callFunc("probeAnswer", 4, m.okAnswer({}))
+            advancedBody = {
+                probe: { kbps: 11000, lower_bound: false, measured_at: m.MEASURED + 1807, transport: "wifi" },
+                learned_limit: { kbps: 10000, observed_at: m.MEASURED },
+                retest_after: m.MEASURED + 1807 + 3600
+            }
+            probe.callFunc("probeAnswer", 5, m.okAnswer(advancedBody))
+
+            state = probe.callFunc("probeState")
+            m.assertFalse(state.testing)
+            m.assertTrue(state.tested)
+            m.assertFalse(state.quietRunning)
+            m.assertTrue(state.wakeRunning, "wakeup timer re-armed for new retest_after")
+            m.assertEqual(state.wakeDuration, 3600)
+
+            ' When the new retest_after arrives, wakeup resets tested and starts a fresh check cycle.
+            probe.callFunc("probeAdvance", 3600)
+            probe.callFunc("probeRetestDue")
+            state = probe.callFunc("probeState")
+            m.assertFalse(state.tested)
+            m.assertEqual(state.sent.Count(), 7)
+            m.assertEqual(state.sent[6].path, "/api/v2/playback/capabilities")
         end sub
     end class
 end namespace
