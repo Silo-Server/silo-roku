@@ -52,7 +52,9 @@ sub serve()
             else if field = "config"
                 configure(msg.getData())
             else if field = "launch"
-                readExit(msg.getData())
+                readExit(msg.getData(), CreateObject("roAppManager"))
+            else if field = "generation"
+                logSession()
             end if
         end if
     end while
@@ -60,7 +62,7 @@ end sub
 
 sub setup()
     m.port = CreateObject("roMessagePort")
-    for each field in ["entries", "command", "config", "launch"]
+    for each field in ["entries", "command", "config", "launch", "generation"]
         m.top.observeField(field, m.port)
     end for
     m.run = LCase(CreateObject("roDeviceInfo").GetRandomUUID())
@@ -76,9 +78,8 @@ sub setup()
     m.dropped = 0
     m.status = { stage: "idle", reference: "", processing: "", error: "", consent: "" }
     m.crash = invalid
-    m.exitStamp = ""
-    logLaunch()
-    readExit(m.top.launch)
+    readExit(m.top.launch, CreateObject("roAppManager"))
+    logSession()
     m.top.ready = true
     publish()
 end sub
@@ -101,24 +102,45 @@ sub rotateRuns()
     MoveFile(m.dir + "/current.1.jsonl", m.dir + "/previous.1.jsonl")
 end sub
 
-sub logLaunch()
+' Write directly so a report queued immediately after selection includes
+' the launch even before the render thread can flush its first batch.
+sub logSession()
+    generation = m.top.generation
+    if generation = 0 then return
+    entries = []
+    if m.loggedLaunch <> generation
+        entries.Push(sessionEntry("launch", launchFields()))
+        m.loggedLaunch = generation
+    end if
+    if m.previousAdult = true and m.loggedExit <> generation
+        entries.Push(sessionEntry("last exit", m.exitFields))
+        m.loggedExit = generation
+    end if
+    if entries.Count() > 0 then append({ generation: generation, entries: entries })
+end sub
+
+function sessionEntry(message as String, fields as Object) as Object
+    clock = CreateObject("roDateTime")
+    return { level: "info", tag: "diagnostics", message: message, fields: redact.value(fields), seconds: clock.AsSeconds(), ms: clock.GetMilliseconds() }
+end function
+
+function launchFields() as Object
     app = CreateObject("roAppInfo")
     info = CreateObject("roDeviceInfo")
     os = info.GetOSVersion()
-    fields = { version: util.version.name(app), build: util.version.build(app), sideloaded: app.IsDev(), osVersion: os.major + "." + os.minor + "." + os.revision, osBuild: os.build, model: info.GetModel(), modelType: info.GetModelType(), logs: m.dir }
-    log.info("diagnostics", "launch", fields)
-end sub
+    return { version: util.version.name(app), build: util.version.build(app), sideloaded: app.IsDev(), osVersion: os.major + "." + os.minor + "." + os.revision, osBuild: os.build, model: info.GetModel(), modelType: info.GetModelType(), logs: m.dir }
+end function
 
 ' Keep the exit out of both the prompt and manual reports unless the
 ' previous launch ended on an adult profile.
-sub readExit(launch as Dynamic)
+sub readExit(launch as Dynamic, manager as Dynamic)
     if not util.isObject(launch) or not util.isTrue(launch.previousAdult) then return
-    m.previousAdult = true
-    m.launchReason = util.text(launch.reason)
     info = invalid
-    manager = CreateObject("roAppManager")
     if manager <> invalid then info = manager.GetLastExitInfo()
-    crash = diag.report.crashOf(info, m.launchReason)
+    m.previousAdult = true
+    stamp = ""
+    reason = util.text(launch.reason)
+    crash = diag.report.crashOf(info, reason)
     ' Not "code": redact masks a field named so (assumption AG-14).
     fields = { exit: "none", appState: "", mediaState: "" }
     if type(info) = "roAssociativeArray"
@@ -126,16 +148,14 @@ sub readExit(launch as Dynamic)
         fields.appState = util.text(info.app_state)
         fields.mediaState = util.text(info.media_player_state)
         if util.isNumber(info.mem_limit) then fields.memLimitMb = info.mem_limit
-        m.exitStamp = util.text(info.timestamp)
+        stamp = util.text(info.timestamp)
     end if
-    if m.launchReason <> "" then fields.reason = m.launchReason
-    if m.loggedExit <> true
-        log.info("diagnostics", "last exit", fields)
-        m.loggedExit = true
-    end if
+    if reason <> "" then fields.reason = reason
+    m.exitFields = fields
+    logSession()
     if crash <> invalid
         ' Roku reports the time of the exit; without one, the code stands in.
-        key = crash.code + "@" + m.exitStamp
+        key = crash.code + "@" + stamp
         if key = m.record.handledExit then crash = invalid
         if crash <> invalid then crash.key = key
     end if
@@ -189,17 +209,19 @@ end sub
 
 sub command(input as Dynamic)
     if type(input) <> "roAssociativeArray" then return
+    action = util.text(input.action)
+    if action = "erase"
+        erase()
+        return
+    end if
     if not diag.access.current(input.generation, m.top.generation) then return
     m.commandGeneration = input.generation
-    action = util.text(input.action)
     if action = "send"
         consent = util.text(input.consent)
         if consent <> "prompt" then consent = "manual"
         send(consent)
     else if action = "dismiss"
         handleCrash()
-    else if action = "erase"
-        erase()
     end if
 end sub
 
@@ -218,7 +240,7 @@ end sub
 ' and its checks watched for PROCESSING_MS.
 sub send(consent as String)
     if m.status.stage = "sending" then return
-    m.status = { stage: "sending", reference: "", processing: "", error: "", consent: consent }
+    m.status = { generation: m.commandGeneration, stage: "sending", reference: "", processing: "", error: "", consent: consent }
     publish()
     log.info("diagnostics", "sending a report", { consent: consent })
     failure = ""
@@ -328,22 +350,35 @@ function deliver(report as Object) as String
         if not ensureInstallation() then return "registration"
         created = request("POST", "/v1/reports", body, true, REQUEST_MS)
     end if
-    if created.status <> 201 or type(created.json) <> "roAssociativeArray"
+    return finishDelivery(report, created)
+end function
+
+function finishDelivery(report as Object, created as Object) as String
+    if created.status <> 201
         DeleteFile(report.path)
         return "create_" + created.status.ToStr() + errorOf(created.json)
     end if
+    if not util.isObject(created.json) then created.json = {}
     reference = util.text(created.json.short_id)
-    uploaded = upload(report, util.text(created.json.upload_token))
+    uploadToken = util.text(created.json.upload_token)
+    ' The collector already holds the manifest even if the upload is cancelled.
+    diag.state.addSent(m.record, report.id, reference)
+    saveRecord()
+    if not diag.access.current(m.commandGeneration, m.top.generation) or uploadToken = "" or reference = ""
+        DeleteFile(report.path)
+        return "unavailable"
+    end if
+    uploaded = upload(report, uploadToken)
     DeleteFile(report.path)
     if uploaded.status <> 202 then return "upload_" + uploaded.status.ToStr() + errorOf(uploaded.json)
-    diag.state.addSent(m.record, report.id, reference)
-    if report.crash <> invalid and m.crash <> invalid then m.record.handledExit = m.crash.key
-    saveRecord()
-    if report.crash <> invalid then m.crash = invalid
     m.status.stage = "sent"
     m.status.reference = reference
     m.status.processing = "processing"
-    publish()
+    if report.crash <> invalid and m.crash <> invalid
+        handleCrash()
+    else
+        publish()
+    end if
     log.info("diagnostics", "report sent", { lines: report.lines, bytes: report.manifest.archive.bytes })
     m.status.processing = watch(report.id)
     if m.status.processing = "rejected" then log.warn("diagnostics", "the collector rejected the report", { code: m.status.error })
@@ -412,7 +447,7 @@ function request(method as String, path as String, body as Dynamic, withToken as
     end if
     transfer.SetHeaders(headers)
     if method <> "GET" and method <> "POST" then transfer.SetRequest(method)
-    if not diag.access.current(m.commandGeneration, m.top.generation) then return { status: 0, json: invalid }
+    if method <> "DELETE" and not diag.access.current(m.commandGeneration, m.top.generation) then return { status: 0, json: invalid }
     if method = "GET"
         issued = transfer.AsyncGetToString()
     else if type(body) = "roAssociativeArray" and util.isString(body.file)
@@ -453,11 +488,7 @@ end sub
 sub publish()
     state = {}
     state.Append(m.status)
-    sent = []
-    for each item in m.record.sent
-        sent.Push(item.ref)
-    end for
-    state.sent = sent
+    state.sentCount = m.record.sent.Count()
     if m.crash <> invalid then state.crash = { type: m.crash.type, code: m.crash.code }
     m.top.status = state
 end sub

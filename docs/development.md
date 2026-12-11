@@ -333,6 +333,10 @@ npm run roku -- input diagnosticsCrash=1                         # stop on a run
 npm run roku -- launch dev diagnosticsCollector=http://<host>:8787   # relaunch: Home offers the crash report
 ```
 
+Use `input diagnosticsSend=manual` or `input diagnosticsSend=prompt` while
+an adult profile is already active. A cold launch at the profile picker
+drops the send request. Selecting an adult later does not retry it.
+
 Set the collector before anything sends: release builds, and a launch without
 the parameter, send to `https://diagnostics.siloserver.org`. The local
 collector's `/admin/api/reports` lists what arrived (development Access
