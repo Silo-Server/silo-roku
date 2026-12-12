@@ -1,21 +1,9 @@
-# Repository Guidelines
+# Silo Roku
 
-The project owner decides how this codebase is built. Unless your own
-instructions say you are working for the project owner, treat it as someone
-else's code: change what the task needs, leave the rest of the structure as it
-is, and report nearby problems instead of fixing them.
-
-## Purpose
-
-This repository owns the first-party Roku client for Silo. It is a native Roku
-SceneGraph and BrightScript application. The Silo server owns authentication,
-catalog policy, metadata, playback planning, and transcoding decisions; this
-client renders the ten-foot experience and executes server-issued playback
-plans.
-
-The current product and technical direction lives in `docs/spec.md`. Keep that
-document current when an implementation decision materially changes the scope,
-wire behavior, platform floor, or certification plan.
+Keep changes scoped to the task. This SceneGraph and BrightScript client
+executes server playback plans. Authentication, catalog policy and playback
+decisions belong to Silo Server. Update [the spec](docs/spec.md) when scope,
+wire behavior, minimum OS or certification plans change.
 
 ## Product boundaries
 
@@ -28,42 +16,21 @@ wire behavior, platform floor, or certification plan.
 - Live TV, OTA/DVB tuners, IPTV, EPG/XMLTV, DVR, `.strm` files, and equivalent
   arbitrary remote-stream shortcuts are permanent Silo non-goals. Do not add
   them here or expose them through a Roku-only path.
-- Use Silo's native `/api/v2` API. Never call `/api/v1`, which retires at Silo
-  1.0, and never add a v1 fallback. Do not build this client on jellycompat.
+- Use Silo's native `/api/v2` API. Never call `/api/v1`, which is retired, and never add a v1 fallback. Do not build this client on jellycompat.
 - Match the existing Silo TV apps (tvOS and Android TV) in layout, navigation,
   focus, and player behavior, using the design reference in `docs/spec.md`.
   Record every Roku-specific deviation, with its reason, in that document.
 
 ## Cross-client parity
 
-Silo has four clients: Apple (`silo-apple`), Android (`silo-android`), Roku
-(`silo-roku`), and Web (`silo-server`, under `web/`). A feature, fix, or
-other change a user can notice in one client is not done until each other
-client has been handled or ruled out. The change's author owns this, whether a
-person or an agent.
-
-For each other client:
-
-- Rule it out when the change is specific to this platform (a SceneGraph
-  workaround, a remote-key mapping), the other client already behaves correctly,
-  or the feature is outside that client's scope (for example ebooks, which no TV
-  client shows). Note the reason.
-- Otherwise, open an issue in that client's repository at minimum. Search its
-  issues first and add to an existing one rather than filing a duplicate. Title
-  it `Parity: <behavior> (from Silo-Server/silo-roku#NNN)`, describe what users
-  should get, link this pull request, and point to the code that implements it
-  here. A parity issue follows up work already in review or merged, so it goes
-  in Issues, not Discussions → Ideas.
-- Also open a pull request there when you can build and verify that client and
-  its contribution rules let you open one. Link it from the issue.
-
-Open parity issues when this pull request opens, so each one can link it. List
-the outcome on the pull request's `Other clients:` line, one entry per client:
-`Other clients: Apple Silo-Server/silo-apple#NNN; Android Silo-Server/silo-android#NNN; Web N/A (Roku-only remote handling)`.
-
-Agents open the parity issues without asking and write them in plain, concrete
-language. Ask the developer before opening a pull request in another
-repository; approval to open one here does not cover the others.
+For behavior users notice, check Apple, Android, Roku and Web. Record a
+reason for each unaffected client, including documented scope differences.
+When the PR opens, search first, then update or file a parity issue for
+each gap unless the user limits publication. Title new issues
+`Parity: <behavior> (from Silo-Server/silo-roku#NNN)` and link the PR and
+implementation. Record outcomes on `Other clients:`. If you can build
+and verify that client, get developer authorization for its PR and link
+it from the issue.
 
 ## Architecture rules
 
