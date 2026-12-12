@@ -763,12 +763,20 @@ their existing HD/FHD assets.
     name." in 20 px at 55%, 4 px below, 60 px from the top and 80 px from
     the left; Cancel, a compact button, at the right.
   - 32 px below, the preview column, 360 px wide: the picker's tile at rest
-    with the name typed (or "Your Name"), its initial, and the lock and KIDS
-    badges the PIN and Child Profile give it; "Your tile will look like
-    this." 24 px under the name while there is none.
+    with the typed name (or "Your Name") and the chosen picture or initial.
+    PIN and Child Profile add the lock and KIDS badges. Until a name is
+    entered, "Your tile will look like this." appears 24 px below it.
   - 80 px to its right, the form, which scrolls to keep the highlighted
     control 60 px inside the screen. Sections 32 px apart, each under an
     uppercase caption (19 px SemiBold, letter-spaced, 50%), 10 px above it:
+    - Avatar appears when the profile list reports `farm_avatars_supported: true`.
+      If that request fails, Try again reloads the list without clearing
+      the form. A successful response without the flag hides the row.
+      Choose Animals, Farmers, Harvest, Buildings or Machines with OK, then
+      move down to the pictures. OK previews a picture and marks it with a
+      check. OK again clears it. Changing categories keeps the selection.
+      A selection sends `avatar: "preset:farm-<id>"` when creating the profile.
+      Otherwise the request omits `avatar`.
     - Name: a first-run field, "Profile name", typed with the Roku keyboard,
       at most 64 characters;
     - PIN (optional): a field, "4-digit PIN", typed with the keyboard's
@@ -2600,8 +2608,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Showing the picker this way forgets the one profile token tvOS keeps | It forgets every profile token the device keeps | Roku keeps tokens for several profiles of the login session (section 7.3), and any of them would open its profile without a PIN (AG-573) |
 | A PIN lockout shows the server's text (Android TV) | The minutes left from `Retry-After`, as tvOS words them | Section 7.3 |
 | The brand light drifts slowly | A still image of the same mesh at rest | Packaged art (section 5.4) costs no frame time on low-memory devices |
-| Preset (SVG), emoji, and DiceBear avatars are drawn | The name's initial on the profile's colour | Roku cannot draw SVG or colour emoji, and the client does not rewrite avatar URLs |
-| New Profile has Style and Avatar sections: DiceBear presets in an 18-avatar grid with Shuffle | No avatar choice; a new profile has none, so every client draws its initial | The previews are PNG URLs the clients build on api.dicebear.com: AGENTS.md allows no client-invented URLs, and the privacy policy says the app sends nothing to a third party. The server's own preset URL is SVG, which Roku cannot draw (assumption AG-520) |
+| Legacy SVG and emoji avatars | Roku shows the name’s initial when it cannot draw a legacy avatar. Farm PNGs and uploaded photos appear in the picker and menus. | Roku cannot draw SVG or colour emoji. |
 | Add profile is always the picker's last tile | It shows only when the household has a primary profile (Android TV) | Only the primary profile may create profiles (section 7.3) |
 | Create Profile is disabled until there is a name and a whole PIN | It stays enabled, and answers with tvOS's own alerts for what is missing | CapsuleButton has no disabled state, and the alerts say what to fix |
 | New Profile's section captions are 13 pt, over a soft white glow | 19 px (Settings' section captions), on plain black | 13 px is hard to read across a room; the glow would be another packaged image |
