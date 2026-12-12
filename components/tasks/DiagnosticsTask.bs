@@ -1,3 +1,4 @@
+import "pkg:/source/diagnostics/access.bs"
 import "pkg:/source/diagnostics/bundle.bs"
 import "pkg:/source/diagnostics/line.bs"
 import "pkg:/source/diagnostics/report.bs"
@@ -6,9 +7,9 @@ import "pkg:/source/util/log.bs"
 import "pkg:/source/util/values.bs"
 import "pkg:/source/util/version.bs"
 
-' The diagnostics log and its hosted reports (spec section 11.1). Every log
-' call, at every level and in every build, arrives here from AppScene as an
-' entry, becomes a contract line (source/diagnostics/line.bs), and is
+' The diagnostics log and its hosted reports (spec section 11.1). Each log
+' call from an adult session arrives here from AppScene as an entry,
+' becomes a contract line (source/diagnostics/line.bs), and is
 ' appended to this launch's file. The files live in cachefs:, which Roku
 ' keeps across launches until it needs the room, so the launch before this
 ' one, the one a crash ended, can be sent too; where cachefs: is missing
@@ -51,8 +52,9 @@ sub serve()
             else if field = "config"
                 configure(msg.getData())
             else if field = "launch"
-                m.launchReason = launchReason(msg.getData())
-                readExit()
+                readExit(msg.getData(), CreateObject("roAppManager"))
+            else if field = "generation"
+                logSession()
             end if
         end if
     end while
@@ -60,7 +62,7 @@ end sub
 
 sub setup()
     m.port = CreateObject("roMessagePort")
-    for each field in ["entries", "command", "config", "launch"]
+    for each field in ["entries", "command", "config", "launch", "generation"]
         m.top.observeField(field, m.port)
     end for
     m.run = LCase(CreateObject("roDeviceInfo").GetRandomUUID())
@@ -68,7 +70,6 @@ sub setup()
     m.files = CreateObject("roFileSystem")
     m.section = CreateObject("roRegistrySection", diag.state.SECTION_NAME)
     m.record = diag.state.read(m.section)
-    m.launchReason = launchReason(m.top.launch)
     m.dir = logDir()
     rotateRuns()
     m.fileBytes = 0
@@ -77,17 +78,11 @@ sub setup()
     m.dropped = 0
     m.status = { stage: "idle", reference: "", processing: "", error: "", consent: "" }
     m.crash = invalid
-    m.exitStamp = ""
-    logLaunch()
-    readExit()
+    readExit(m.top.launch, CreateObject("roAppManager"))
+    logSession()
     m.top.ready = true
     publish()
 end sub
-
-function launchReason(launch as Dynamic) as String
-    if not util.isObject(launch) then return ""
-    return util.text(launch.reason)
-end function
 
 ' cachefs: when Roku has it for this app, else tmp:.
 function logDir() as String
@@ -107,22 +102,45 @@ sub rotateRuns()
     MoveFile(m.dir + "/current.1.jsonl", m.dir + "/previous.1.jsonl")
 end sub
 
-sub logLaunch()
+' Write directly so a report queued immediately after selection includes
+' the launch even before the render thread can flush its first batch.
+sub logSession()
+    generation = m.top.generation
+    if generation = 0 then return
+    entries = []
+    if m.loggedLaunch <> true
+        entries.Push(sessionEntry("launch", launchFields()))
+        m.loggedLaunch = true
+    end if
+    if m.previousAdult = true and m.loggedExit <> true
+        entries.Push(sessionEntry("last exit", m.exitFields))
+        m.loggedExit = true
+    end if
+    if entries.Count() > 0 then append({ generation: generation, entries: entries })
+end sub
+
+function sessionEntry(message as String, fields as Object) as Object
+    clock = CreateObject("roDateTime")
+    return { level: "info", tag: "diagnostics", message: message, fields: redact.value(fields), seconds: clock.AsSeconds(), ms: clock.GetMilliseconds() }
+end function
+
+function launchFields() as Object
     app = CreateObject("roAppInfo")
     info = CreateObject("roDeviceInfo")
     os = info.GetOSVersion()
-    fields = { version: util.version.name(app), build: util.version.build(app), sideloaded: app.IsDev(), osVersion: os.major + "." + os.minor + "." + os.revision, osBuild: os.build, model: info.GetModel(), modelType: info.GetModelType(), logs: m.dir }
-    log.info("diagnostics", "launch", fields)
-end sub
+    return { version: util.version.name(app), build: util.version.build(app), sideloaded: app.IsDev(), osVersion: os.major + "." + os.minor + "." + os.revision, osBuild: os.build, model: info.GetModel(), modelType: info.GetModelType(), logs: m.dir }
+end function
 
-' Roku's record of how the last launch ended: a failure becomes the crash
-' to offer (state.crash) unless it was already reported or dismissed. Logged
-' either way, so every report says how the launch before it ended.
-sub readExit()
+' Keep the exit out of both the prompt and manual reports unless the
+' previous launch ended on an adult profile.
+sub readExit(launch as Dynamic, manager as Dynamic)
+    if not util.isObject(launch) or not util.isTrue(launch.previousAdult) then return
     info = invalid
-    manager = CreateObject("roAppManager")
     if manager <> invalid then info = manager.GetLastExitInfo()
-    crash = diag.report.crashOf(info, m.launchReason)
+    m.previousAdult = true
+    stamp = ""
+    reason = util.text(launch.reason)
+    crash = diag.report.crashOf(info, reason)
     ' Not "code": redact masks a field named so (assumption AG-14).
     fields = { exit: "none", appState: "", mediaState: "" }
     if type(info) = "roAssociativeArray"
@@ -130,16 +148,14 @@ sub readExit()
         fields.appState = util.text(info.app_state)
         fields.mediaState = util.text(info.media_player_state)
         if util.isNumber(info.mem_limit) then fields.memLimitMb = info.mem_limit
-        m.exitStamp = util.text(info.timestamp)
+        stamp = util.text(info.timestamp)
     end if
-    if m.launchReason <> "" then fields.reason = m.launchReason
-    if m.loggedExit <> true
-        log.info("diagnostics", "last exit", fields)
-        m.loggedExit = true
-    end if
+    if reason <> "" then fields.reason = reason
+    m.exitFields = fields
+    logSession()
     if crash <> invalid
         ' Roku reports the time of the exit; without one, the code stands in.
-        key = crash.code + "@" + m.exitStamp
+        key = crash.code + "@" + stamp
         if key = m.record.handledExit then crash = invalid
         if crash <> invalid then crash.key = key
     end if
@@ -150,6 +166,7 @@ end sub
 ' Appends AppScene's batch of log calls to this launch's file as lines.
 sub append(data as Dynamic)
     if type(data) <> "roAssociativeArray" or type(data.entries) <> "roArray" then return
+    if not diag.access.current(data.generation, m.top.generation) then return
     if util.isNumber(data.dropped) then m.dropped = m.dropped + data.dropped
     text = ""
     count = 0
@@ -193,14 +210,18 @@ end sub
 sub command(input as Dynamic)
     if type(input) <> "roAssociativeArray" then return
     action = util.text(input.action)
+    if action = "erase"
+        erase()
+        return
+    end if
+    if not diag.access.current(input.generation, m.top.generation) then return
+    m.commandGeneration = input.generation
     if action = "send"
         consent = util.text(input.consent)
         if consent <> "prompt" then consent = "manual"
         send(consent)
     else if action = "dismiss"
         handleCrash()
-    else if action = "erase"
-        erase()
     end if
 end sub
 
@@ -219,7 +240,7 @@ end sub
 ' and its checks watched for PROCESSING_MS.
 sub send(consent as String)
     if m.status.stage = "sending" then return
-    m.status = { stage: "sending", reference: "", processing: "", error: "", consent: consent }
+    m.status = { generation: m.commandGeneration, stage: "sending", reference: "", processing: "", error: "", consent: consent }
     publish()
     log.info("diagnostics", "sending a report", { consent: consent })
     failure = ""
@@ -229,6 +250,7 @@ sub send(consent as String)
     else if not ensureInstallation()
         failure = "registration"
     end if
+    if not diag.access.current(m.commandGeneration, m.top.generation) then failure = "unavailable"
     if failure = ""
         report = capture(consent)
         if report = invalid
@@ -276,7 +298,10 @@ end function
 function capture(consent as String) as Dynamic
     CreateDirectory(WORK_DIR)
     logs = CreateObject("roByteArray")
-    for each name in ["previous.1.jsonl", "previous.jsonl", "current.1.jsonl", "current.jsonl"]
+    files = []
+    if m.previousAdult = true then files.Append(["previous.1.jsonl", "previous.jsonl"])
+    files.Append(["current.1.jsonl", "current.jsonl"])
+    for each name in files
         path = m.dir + "/" + name
         if m.files.Exists(path)
             part = CreateObject("roByteArray")
@@ -325,22 +350,41 @@ function deliver(report as Object) as String
         if not ensureInstallation() then return "registration"
         created = request("POST", "/v1/reports", body, true, REQUEST_MS)
     end if
-    if created.status <> 201 or type(created.json) <> "roAssociativeArray"
+    return finishDelivery(report, created)
+end function
+
+function finishDelivery(report as Object, created as Object) as String
+    if created.status <> 201
+        ' A lost response can leave a report on the collector. A POST that
+        ' never started must not displace an older ID from the deletion list.
+        if created.status <= 0 and util.isTrue(created.issued)
+            diag.state.addSent(m.record, report.id, "")
+            saveRecord()
+        end if
         DeleteFile(report.path)
         return "create_" + created.status.ToStr() + errorOf(created.json)
     end if
+    if not util.isObject(created.json) then created.json = {}
     reference = util.text(created.json.short_id)
-    uploaded = upload(report, util.text(created.json.upload_token))
+    uploadToken = util.text(created.json.upload_token)
+    ' The collector already holds the manifest even if the upload is cancelled.
+    diag.state.addSent(m.record, report.id, reference)
+    saveRecord()
+    if not diag.access.current(m.commandGeneration, m.top.generation) or uploadToken = "" or reference = ""
+        DeleteFile(report.path)
+        return "unavailable"
+    end if
+    uploaded = upload(report, uploadToken)
     DeleteFile(report.path)
     if uploaded.status <> 202 then return "upload_" + uploaded.status.ToStr() + errorOf(uploaded.json)
-    diag.state.addSent(m.record, report.id, reference)
-    if report.crash <> invalid and m.crash <> invalid then m.record.handledExit = m.crash.key
-    saveRecord()
-    if report.crash <> invalid then m.crash = invalid
     m.status.stage = "sent"
     m.status.reference = reference
     m.status.processing = "processing"
-    publish()
+    if report.crash <> invalid and m.crash <> invalid
+        handleCrash()
+    else
+        publish()
+    end if
     log.info("diagnostics", "report sent", { lines: report.lines, bytes: report.manifest.archive.bytes })
     m.status.processing = watch(report.id)
     if m.status.processing = "rejected" then log.warn("diagnostics", "the collector rejected the report", { code: m.status.error })
@@ -357,7 +401,7 @@ end function
 function watch(id as String) as String
     clock = CreateObject("roTimespan")
     state = "processing"
-    while clock.TotalMilliseconds() < PROCESSING_MS
+    while clock.TotalMilliseconds() < PROCESSING_MS and diag.access.current(m.commandGeneration, m.top.generation)
         sleep(POLL_MS)
         answer = request("GET", "/v1/reports/" + id, invalid, true, REQUEST_MS)
         if answer.status = 200 and type(answer.json) = "roAssociativeArray"
@@ -388,8 +432,9 @@ sub erase()
     publish()
 end sub
 
-' One request to the collector, waiting at most ms: { status, json }, with
-' status 0 when it did not answer. body is JSON for a POST, { file,
+' One request to the collector, waiting at most ms. issued records whether
+' the transfer started. Status 0 means no reply, negative is a transport
+' error, and positive is an HTTP response. body is JSON for a POST, { file,
 ' headers } for an upload, or invalid. withToken adds this Roku's
 ' installation credential; the collector takes no other credential, and no
 ' Silo header goes to it.
@@ -409,6 +454,8 @@ function request(method as String, path as String, body as Dynamic, withToken as
     end if
     transfer.SetHeaders(headers)
     if method <> "GET" and method <> "POST" then transfer.SetRequest(method)
+    answer = { status: 0, json: invalid, issued: false }
+    if method <> "DELETE" and not diag.access.current(m.commandGeneration, m.top.generation) then return answer
     if method = "GET"
         issued = transfer.AsyncGetToString()
     else if type(body) = "roAssociativeArray" and util.isString(body.file)
@@ -418,11 +465,15 @@ function request(method as String, path as String, body as Dynamic, withToken as
     else
         issued = transfer.AsyncPostFromString("")
     end if
-    answer = { status: 0, json: invalid }
     if not issued then return answer
+    answer.issued = true
     clock = CreateObject("roTimespan")
-    while clock.TotalMilliseconds() < ms
-        msg = wait(ms - clock.TotalMilliseconds(), port)
+    remaining = ms
+    while remaining > 0
+        if cancelIfStale(method, transfer) then return answer
+        if remaining > 100 then remaining = 100
+        msg = wait(remaining, port)
+        remaining = ms - clock.TotalMilliseconds()
         if type(msg) = "roUrlEvent" and msg.GetInt() = 1
             answer.status = msg.GetResponseCode()
             text = msg.GetString()
@@ -434,6 +485,12 @@ function request(method as String, path as String, body as Dynamic, withToken as
     transfer.AsyncCancel()
     log.warn("diagnostics", "collector did not answer", { method: method, ms: ms })
     return answer
+end function
+
+function cancelIfStale(method as String, transfer as Object) as Boolean
+    if method = "DELETE" or diag.access.current(m.commandGeneration, m.top.generation) then return false
+    transfer.AsyncCancel()
+    return true
 end function
 
 ' "_" and the collector's error code, or "".
@@ -449,11 +506,7 @@ end sub
 sub publish()
     state = {}
     state.Append(m.status)
-    sent = []
-    for each item in m.record.sent
-        sent.Push(item.ref)
-    end for
-    state.sent = sent
+    state.sentCount = m.record.sent.Count()
     if m.crash <> invalid then state.crash = { type: m.crash.type, code: m.crash.code }
     m.top.status = state
 end sub

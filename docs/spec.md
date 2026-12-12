@@ -2533,12 +2533,13 @@ seven-row scrolling window.
 - Server: the connected server address and Change Server (section 5.4's
   saved servers when another is saved); app version is
   always visible in the rail. No server administration controls.
-- Diagnostics (section 11.1): Send Diagnostics Now under Report, whose OK
+- Diagnostics (section 11.1): Adults see Send Diagnostics Now under Report, whose OK
   asks first with the consent notice (Cancel, Send), and whose value is
   "Sending…", "Sent: SILO-XXXXXXXX", "Couldn't send", or, with nothing
   under way, "Includes the last crash" when the last launch ended in one;
   and Delete Sent Reports under Sent Reports ("2 sent" or "None"), which
-  asks before it deletes. The footer is the consent notice, or the last
+  asks before it deletes. Other viewers see only the deletion row and its
+  explanation. For adults the footer is the consent notice, or the last
   report's reference once one is sent. Android TV's destination choice,
   debug-logging switch, timed capture, and per-report review are not
   offered: Roku reports go only to Silo Diagnostics, its log always holds
@@ -4729,10 +4730,20 @@ Android TV and tvOS send diagnostics reports to Silo Diagnostics
 collector) under the client-diagnostics v1 contract. Roku does the same,
 with `platform` `roku` (section 14), hosted only:
 
+- **Profiles.** Only a signed in profile with an explicit `is_child: false`
+  in the latest profile list fetched for this account session can record
+  logs, receive a crash prompt or send a report. A saved list alone cannot
+  enable diagnostics. Borrowed SiloControl sessions suspend all three.
+  Main consumes the previous
+  launch's adult marker in both the registry and `cachefs:` before the
+  scene starts. ApiTask updates both before publishing a profile change.
+  If either is missing, reports exclude the previous exit and logs. Roku's
+  console can span profiles, so reports omit its text.
 - **The log.** Every `log.*` call, at every level and in release builds
   too, is posted from its thread to the render thread on an
   `roRenderThreadQueue`, without a rendezvous (`source/util/log.bs`).
-  AppScene hands the calls to `DiagnosticsTask` every half second, at once
+  AppScene discards calls outside adult sessions and hands the rest to
+  `DiagnosticsTask` every half second, at once
   for a warning or an error (`components/AppSceneDiagnostics.bs`). The Task
   writes them as contract lines (`source/diagnostics/line.bs`): the
   category follows the tag, registered fields become `attrs` with their
@@ -4758,7 +4769,8 @@ with `platform` `roku` (section 14), hosted only:
   request with its method, path, status, duration, and outcome; each screen
   shown and its route; the player's `Video` states, downloaded segments
   (timing, size, bitrate; never the URL), and buffering start and end; how
-  the last launch ended (`roAppManager.GetLastExitInfo`, Roku OS 13); the
+  the last launch ended when an adult was active at exit
+  (`roAppManager.GetLastExitInfo`, Roku OS 13); the
   launch's app, OS, and model; platform events; and a heartbeat with memory
   use every minute.
 - **Reports.** Settings > Diagnostics (section 5.8.1) sends a report after
@@ -4771,8 +4783,8 @@ with `platform` `roku` (section 14), hosted only:
   `exit_info`, `provenance` `post_restart`). Each report holds
   `manifest.json`, `device.json` (model, display, HDR, codec and audio
   support, memory, locale, network type; no serial, advertising ID, device
-  name, or network name), and `logs.jsonl` with this launch's and the last
-  launch's lines.
+  name, or network name), and `logs.jsonl` with this launch's adult lines
+  and the previous launch's adult lines when both markers were present.
 - **Transport.** `DiagnosticsTask` checks the collector's capabilities
   (`collector_id` and notice version), registers a pseudonymous installation
   once (`POST /v1/installations`; no Silo credential or header goes to the
@@ -4781,8 +4793,10 @@ with `platform` `roku` (section 14), hosted only:
   member of stored deflate blocks, since Roku has no compressor
   (`source/diagnostics/bundle.bs`); the collector inflates it like any
   other. Its own registry section (`silo.diagnostics`, 1 KB) keeps the
-  installation credential, the last five reports for Delete Sent Reports,
-  and the last exit already reported or declined. Development builds take
+  installation credential, up to five report IDs for Delete Sent Reports
+  (including requests that started but lost the reply), and the last exit already
+  reported or declined. Deletion uses the installation credential and
+  works without an adult profile. Development builds take
   `diagnosticsCollector`, `diagnosticsSend`, and `diagnosticsCrash` ECP
   parameters ([`development.md`](development.md)).
 - **Hardware, 2026-10-31 (TCL 55R625, Roku OS 15.3.4).** Reports from

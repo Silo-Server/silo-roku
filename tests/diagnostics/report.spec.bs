@@ -1,3 +1,12 @@
+import "pkg:/source/auth/profiles.bs"
+import "pkg:/source/diagnostics/access.bs"
+import "pkg:/source/diagnostics/report.bs"
+import "pkg:/source/diagnostics/state.bs"
+import "pkg:/source/diagnostics/viewer.bs"
+import "pkg:/source/library/prefs.bs"
+import "pkg:/source/storage/registry.bs"
+import "pkg:/source/tests/helpers/registry.bs"
+
 namespace tests
 
     @suite("diag.report and diag.state")
@@ -8,6 +17,145 @@ namespace tests
         end function
 
         '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+        @describe("profile access")
+
+        @it("requires a signed in adult even after parsing or restoring a profile")
+        sub _()
+            m.assertFalse(diag.access.allowed(invalid))
+            m.assertFalse(diag.access.allowed({ status: "signed_in" }))
+            m.assertFalse(diag.access.allowed({ status: "signed_out", profile: { isChild: false } }))
+            profiles = api.auth.profiles.list({ items: [{ id: "kid", is_child: true }, { id: "missing" }, { id: "bad", is_child: "false" }, { id: "adult", is_child: false }] })
+            for each profile in storage.decodeProfiles(storage.encodeProfiles(profiles))
+                m.assertEqual(diag.access.allowed({ status: "signed_in", profile: profile }), profile.id = "adult")
+            end for
+            legacy = storage.decodeProfiles([{ id: "legacy" }])
+            m.assertFalse(diag.access.allowed({ status: "signed_in", profile: legacy[0] }))
+        end sub
+
+        @it("suspends adult access until borrowed playback ends")
+        sub _()
+            session = { status: "signed_in", profile: { isChild: false }, borrowed: { profileId: "guest" } }
+            m.assertFalse(diag.access.allowed(session))
+            session.borrowed = invalid
+            m.assertTrue(diag.access.allowed(session))
+        end sub
+
+        @it("consumes the last adult marker once and clears it before a child session")
+        sub _()
+            section = tests.registry.section({})
+            path = "tmp:/viewer-test"
+            m.assertFalse(diag.viewer.takePrevious(section, path))
+            diag.viewer.mark(section, true, path)
+            m.assertTrue(diag.viewer.takePrevious(section, path))
+            m.assertFalse(diag.viewer.takePrevious(section, path))
+            diag.viewer.mark(section, true, path)
+            diag.viewer.mark(section, false, path)
+            m.assertFalse(diag.viewer.takePrevious(section, path))
+            diag.viewer.mark(section, true, path)
+            section.deleteResult = false
+            diag.viewer.mark(section, false, path)
+            section.deleteResult = true
+            m.assertFalse(diag.viewer.takePrevious(section, path))
+            diag.viewer.mark(section, true, path)
+            section.flushResult = false
+            m.assertFalse(diag.viewer.takePrevious(section, path))
+        end sub
+
+        @it("rejects a stale registry grant when both delete and overwrite fail")
+        sub _()
+            path = "tmp:/refused-viewer"
+            section = tests.registry.section({})
+            m.assertTrue(diag.viewer.mark(section, true, path))
+            section.deleteResult = false
+            section.writeResult = false
+            m.assertFalse(diag.viewer.mark(section, false, path))
+            m.assertEqual(section.Read("adult"), "1")
+            section.deleteResult = true
+            m.assertFalse(diag.viewer.takePrevious(section, path))
+        end sub
+
+        @it("keeps send progress and failures in their original session")
+        sub _()
+            state = { generation: 1, stage: "sending", sentCount: 2, crash: { type: "crash" } }
+            m.assertEqual(diag.access.visibleStatus(state, 1), state)
+            m.assertEqual(diag.access.visibleStatus(state, 0), { stage: "idle", sentCount: 2 })
+            state.stage = "failed"
+            m.assertEqual(diag.access.visibleStatus(state, 3), { stage: "idle", sentCount: 2, crash: state.crash })
+        end sub
+
+        @it("retains an interrupted creation for deletion and removes its archive")
+        sub _()
+            task = CreateObject("roSGNode", "DiagnosticsTaskProbe")
+            created = { status: 201, json: { short_id: "ref", upload_token: "test" } }
+            m.assertEqual(task.callFunc("probeInterrupted", created), { result: "unavailable", sent: [{ id: "created", ref: "ref" }], archive: false })
+        end sub
+
+        @it("retains only issued creations with an uncertain result for deletion")
+        sub _()
+            task = CreateObject("roSGNode", "DiagnosticsTaskProbe")
+            m.assertEqual(task.callFunc("probeInterrupted", { status: 0, issued: true, json: invalid }), { result: "create_0", sent: [{ id: "created", ref: "" }], archive: false })
+            m.assertEqual(task.callFunc("probeInterrupted", { status: -56, issued: true, json: invalid }), { result: "create_-56", sent: [{ id: "created", ref: "" }], archive: false })
+            m.assertEqual(task.callFunc("probeInterrupted", { status: 0, issued: false, json: invalid }), { result: "create_0", sent: [], archive: false })
+            m.assertEqual(task.callFunc("probeInterrupted", { status: 400, json: invalid }), { result: "create_400", sent: [], archive: false })
+        end sub
+
+        @it("cancels active uploads when the session changes and lets deletion finish")
+        sub _()
+            task = CreateObject("roSGNode", "DiagnosticsTaskProbe")
+            task.generation = 1
+            m.assertFalse(task.callFunc("probeCancellation", "PUT"))
+            task.generation = 0
+            m.assertTrue(task.callFunc("probeCancellation", "PUT"))
+            m.assertFalse(task.callFunc("probeCancellation", "DELETE"))
+            task.generation = 3
+            m.assertTrue(task.callFunc("probeCancellation", "PUT"))
+        end sub
+
+        @it("rejects queued sends after switching away and back")
+        sub _()
+            task = CreateObject("roSGNode", "DiagnosticsTaskProbe")
+            send = { action: "send", consent: "manual", generation: 1 }
+            m.assertInvalid(task.callFunc("probeCommand", send))
+            task.generation = 1
+            m.assertEqual(task.callFunc("probeCommand", send), 1)
+            task.generation = 0
+            m.assertInvalid(task.callFunc("probeCommand", send))
+            task.generation = 3
+            m.assertInvalid(task.callFunc("probeCommand", send))
+            m.assertInvalid(task.callFunc("probeCommand", { action: "send", consent: "prompt" }))
+        end sub
+
+        @it("only attaches a previous crash with an adult marker")
+        sub _()
+            task = CreateObject("roSGNode", "DiagnosticsTaskProbe")
+            launch = { reason: "EXIT_BRIGHTSCRIPT_CRASH" }
+            m.assertInvalid(task.callFunc("probeExit", launch))
+            launch.previousAdult = false
+            m.assertInvalid(task.callFunc("probeExit", launch))
+            launch.previousAdult = true
+            crash = task.callFunc("probeExit", launch)
+            m.assertEqual(crash.type, "crash")
+            launch.info = { exit_code: "EXIT_USER_NAV" }
+            m.assertInvalid(task.callFunc("probeExit", launch))
+        end sub
+
+        @it("writes startup facts once per run even when launch arrives late")
+        sub _()
+            task = CreateObject("roSGNode", "DiagnosticsTaskProbe")
+            task.generation = 1
+            first = task.callFunc("probeSession")
+            m.assertTrue(Instr(1, first, "launch") > 0)
+            m.assertEqual(Instr(1, first, "last exit"), 0)
+            task.callFunc("probeExit", { previousAdult: true, info: { exit_code: "EXIT_USER_NAV" } })
+            second = task.callFunc("probeSession")
+            m.assertTrue(Instr(1, second, "last exit") > 0)
+            m.assertEqual(task.callFunc("probeSession"), second)
+            task.generation = 0
+            m.assertEqual(task.callFunc("probeSession"), second)
+            task.generation = 3
+            m.assertEqual(task.callFunc("probeSession"), second)
+        end sub
+
         @describe("exits")
         '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
@@ -31,7 +179,7 @@ namespace tests
             m.assertEqual(crash.summary, "Roku ended Silo with EXIT_CHANNEL_MEM_LIMIT_FG over its 580 MB memory limit")
             m.assertEqual(crash.occurred_at, "2026-10-31T03:10:35.126Z")
             m.assertFalse(crash.foreground)
-            m.assertEqual(crash.stack_excerpt, "Exiting 'Silo' at {ip}")
+            m.assertInvalid(crash.stack_excerpt, "Roku console lines have no profile attribution")
         end sub
 
         @it("falls back to Main's launch reason when Roku keeps no record")
@@ -106,7 +254,7 @@ namespace tests
 
         @it("keeps every registry section together within Roku's 32 KB")
         sub _()
-            total = storage.BUDGET_BYTES + storage.ACCOUNTS_BUDGET_BYTES + libraryPrefs.BUDGET_BYTES + diag.state.BUDGET_BYTES
+            total = storage.BUDGET_BYTES + storage.ACCOUNTS_BUDGET_BYTES + libraryPrefs.BUDGET_BYTES + diag.state.BUDGET_BYTES + diag.viewer.MARKER_BYTES
             m.assertTrue(total <= 32768, "total " + total.ToStr())
         end sub
 
