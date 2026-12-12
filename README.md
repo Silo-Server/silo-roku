@@ -154,34 +154,49 @@ Feature ideas go in
 not issues. Search first and upvote an existing idea rather than repeating it.
 Maintainers open an issue for an idea when they plan to build it.
 
-Pull requests are still welcome from contributors who've had one merged in a
-Silo repository, or when a maintainer asks for one. A feature pull request (a
-`feat` title) from someone without triage or write access must also link, in
-its description, an issue in this repository that a maintainer has labeled
-`accepted`. A workflow closes other pull
-requests without review when they open. That isn't a judgment of the work: if
-the problem still matters, open an issue and link the closed pull request. Once
-a feature's issue is labeled `accepted`, link it in a new pull request, or ask a
-maintainer to reopen the closed one. If a maintainer asked you for a pull
-request and you haven't had one merged yet, the workflow still closes it when it
-opens; the maintainer reopens it, and the check leaves it alone from then on.
+Everyone follows the [parity](#cross-client-parity) and [evidence](#evidence)
+requirements and fills in the [PR template](.github/PULL_REQUEST_TEMPLATE.md),
+including the AI disclosure. Authors with triage or higher access can skip
+the eligibility rules.
 
-A change users can notice is not done until each other Silo client (Apple,
-Android, and Web) has been handled or ruled out. For each one that needs the
-same change, open an issue in its repository at minimum, linking your pull
-request; search first and add to an existing issue when there is one. Open a
-pull request there too if you can build and verify that client and its
-contribution rules let you. List the outcome on the template's `Other clients:`
-line. [Cross-client parity](AGENTS.md#cross-client-parity) has the details.
+### Contributor eligibility
 
-Two more rules apply to pull requests from anyone without triage or write
-access, including invited ones. Open the pull request ready for review: the
-workflow closes drafts, both when they open and when they are converted to
-drafts. And every pull request needs evidence. One whose `Evidence` check still
-asks for evidence 24 hours after it opens, or after a maintainer reopens it, is
-closed without review, so publish or attach evidence soon after you open it.
+These rules apply to authors without triage or higher access.
 
-Evidence shows reviewers the change working without building the branch:
+- You need a merged pull request in a Silo repository or a maintainer’s
+  invitation. Until you have a merged pull request, the workflow closes new
+  submissions automatically. The inviting maintainer can reopen yours.
+- For a feature (`feat`), propose the idea in Discussions → Ideas first.
+  In the pull request description, link an issue in this repository that
+  a maintainer has labeled `accepted`.
+- Open the pull request ready for review. The workflow closes drafts,
+  including pull requests converted to drafts.
+- Supply evidence promptly. The workflow closes the pull request if the
+  `Evidence` check still asks for it 24 hours after opening or reopening.
+
+If the workflow closes your pull request, link it from the bug report or
+feature idea. Once you meet the requirements, ask a maintainer to reopen it.
+
+### Cross-client parity
+
+For behavior users can observe, check Apple, Android, Roku and Web. Explain which
+clients already behave correctly, differ by design or fall outside scope.
+When opening the pull request, search each affected client’s issues.
+Update an existing report or file one for each gap. Use
+`Parity: <behavior> (from Silo-Server/silo-roku#NNN)` and link the pull request
+and implementation. When you can build and verify the change and that
+repository permits it, open a linked pull request there too.
+
+For agents, permission to open the original pull request covers parity
+issues unless the developer limits publication. Open additional pull
+requests only when the developer or an authorized workflow covers them.
+
+Record each issue, pull request or reason for exclusion on `Other clients:`.
+Use `Other clients: N/A (no client-visible change)` when appropriate.
+
+### Evidence
+
+Show how the change works so reviewers can verify it without building the branch.
 
 - **A change users can see:** before-and-after screenshots of the same screen
   with the same data, taken on a Roku device, and a short recording when motion,
@@ -189,7 +204,7 @@ Evidence shows reviewers the change working without building the branch:
   captures the screen. Name the Roku model, Roku OS version, and build for each
   capture.
 - **A change nothing shows:** the steps you ran, the build or commit, and
-  trimmed test or lint results that show it does what the description says.
+  trimmed test or lint results in a fenced code block or private evidence link.
 
 Attach evidence under the pull request's Evidence heading, cropping or blurring
 server addresses, account names, and personal library contents, since GitHub is

@@ -16,21 +16,17 @@ wire behavior, minimum OS or certification plans change.
 - Live TV, OTA/DVB tuners, IPTV, EPG/XMLTV, DVR, `.strm` files, and equivalent
   arbitrary remote-stream shortcuts are permanent Silo non-goals. Do not add
   them here or expose them through a Roku-only path.
-- Use Silo's native `/api/v2` API. Never call `/api/v1`, which is retired, and never add a v1 fallback. Do not build this client on jellycompat.
+- Use the native `/api/v2` API. Never fall back to retired v1 routes or jellycompat.
 - Match the existing Silo TV apps (tvOS and Android TV) in layout, navigation,
   focus, and player behavior, using the design reference in `docs/spec.md`.
   Record every Roku-specific deviation, with its reason, in that document.
 
 ## Cross-client parity
 
-For behavior users notice, check Apple, Android, Roku and Web. Record a
-reason for each unaffected client, including documented scope differences.
-When the PR opens, search first, then update or file a parity issue for
-each gap unless the user limits publication. Title new issues
-`Parity: <behavior> (from Silo-Server/silo-roku#NNN)` and link the PR and
-implementation. Record outcomes on `Other clients:`. If you can build
-and verify that client, get developer authorization for its PR and link
-it from the issue.
+For behavior users notice, check Apple, Android, Roku and Web. Track gaps
+[when the PR opens](README.md#cross-client-parity).
+Before proposing a feature, check [Contributing](README.md#contributing).
+Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) for authorized submissions.
 
 ## Architecture rules
 
