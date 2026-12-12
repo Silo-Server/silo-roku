@@ -770,6 +770,8 @@ their existing HD/FHD assets.
     control 60 px inside the screen. Sections 32 px apart, each under an
     uppercase caption (19 px SemiBold, letter-spaced, 50%), 10 px above it:
     - Avatar appears when the profile list reports `farm_avatars_supported: true`.
+      If that request fails, Try again reloads the list without clearing
+      the form. A successful response without the flag hides the row.
       Choose Animals, Farmers, Harvest, Buildings or Machines with OK, then
       move down to the pictures. OK previews a picture and marks it with a
       check. OK again clears it. Changing categories keeps the selection.
