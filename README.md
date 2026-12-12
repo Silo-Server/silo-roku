@@ -171,8 +171,10 @@ These rules apply to authors without triage or higher access.
   a maintainer has labeled `accepted`.
 - Open the pull request ready for review. The workflow closes drafts,
   including pull requests converted to drafts.
-- Supply evidence promptly. The workflow closes the pull request if the
-  `Evidence` check still asks for it 24 hours after opening or reopening.
+- If the `Evidence` check still needs evidence after 24 hours, the workflow
+  closes the pull request. The clock starts when the PR opens. It restarts
+  when a maintainer reopens it or someone marks it ready for review.
+  Reopening your own PR as a contributor does not reset the clock.
 
 If the workflow closes your pull request, link it from the bug report or
 feature idea. Once you meet the requirements, ask a maintainer to reopen it.
