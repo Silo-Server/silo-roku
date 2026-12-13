@@ -2343,10 +2343,11 @@ Subtitles tab (criterion 4.8).
     loads ("Picking at random"); Pick Another, a 330 px pill (Keep
     Watching's resting width, as on tvOS), alone on a row 18 px under Play
     Next Up and its ring, with Keep Watching and Back 18 px under it, as
-    Android TV stacks them (section 5.9); and Stop shuffling, the toggle's
+    on tvOS and Android TV; and Stop shuffling, the toggle's
     style, 12 px after the toggle. Down goes from Play Next Up to Pick
     Another, then to Keep Watching, and Up back; Left and Right on Pick
-    Another do nothing. A movie pick shows its release
+    Another do nothing. Up and Down skip Pick Another while it is
+    disabled. A movie pick shows its release
     date and runtime as an episode shows its air date and runtime.
   - Play Next Up, the countdown, Play/Pause, and the phone's next-item command
     first send `POST /api/v2/shuffles/{id}/advance` with the item that
@@ -2758,8 +2759,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | No Replay key | Replay skips back by the skip-back value clamped to 10–25 s, with "Instant replay" captions for the replayed span once its seek commits; a Replay that Back cancels, or whose merged seek lands past where it was pressed, shows none | Certification criteria 4.8 and 4.9 (implementation plan section 6.10) |
 | Scrub previews come from the server's sprite sheets or, without them, from frames the player cuts from the stream | The server's sheets only; a title without them shows the time and "Previews aren't available for this title" | Roku apps cannot read frames from the `Video` node |
 | A sheet decodes at full size, and only the latest one stays decoded | A sheet decodes within 1600 px on each side (a default 300 px thumbnail at 160 px, drawn 320 px wide on the card and 480 px held); the sheet in use and the next one in the direction of travel stay loaded, the sheet in use alone on the low tier | Texture memory on 512 MB devices and sheet changes at 32× (plan sections 4.8 and 6.9; hardware test H20); the drawn size costs no texture |
-| A shuffle's Up Next puts Pick Another between Play Next Up and the countdown ring | Pick Another has a row of its own under Play Next Up and the ring, above Keep Watching and Back, as on Android TV | With Play Next Up's label in most translations the three ran past the safe area's right edge, the ring partly off screen in ten (decision AG-665) |
-| Up Next's Keep Watching keeps a fixed width | It widens to give a longer label 40 px each side, as Play Next Up does, and Back moves with it | Its Czech and Russian labels are wider than the 330 px pill (decision AG-665) |
+| On tvOS, Keep Watching and Exit Playback stack when their labels need more than one row | Roku uses Keep Watching and Back on one row, as on Android TV. Keep Watching grows to fit its label and Back follows it by 20 px. | The shorter Back label lets the pair fit in every shipped language (AG-665). |
 | The next episode's still fills the screen behind Up Next, dimmed, around the video | No still: the rest of the screen is black | Roku draws video beneath the UI, so a full-screen image would cover the shrunken video |
 | A shuffle's next pick that fails to start returns to Up Next with "Couldn't start the next pick. Try again or go back." | The player's failure screen shows, with Retry and Go Back, as for any next item | Roku starts the next item as a new session of the same player (assumption AG-100), whose failure screen serves every start (assumption AG-381) |
 | A shuffle plays every part of a multi-part item before moving on | A multi-part pick plays as its start plans it, from its beginning | The Roku player chains no parts on any start (assumption AG-381) |
