@@ -30,6 +30,9 @@
   xmark.png      an X: Cancel Request (tvOS's xmark)
   open.png       an arrow up and to the right: Open in Library
                  (arrow.up.right)
+  episodes.png   20 px: a rounded frame with two layers stacked behind it in
+                 a 2.2 px stroke, a multi-episode video's mark beside "2
+                 episodes" (tvOS's square.stack)
   status_{clock,arrow,check,alert}.png
                  20 px: a request card's corner badge for pending, on the
                  way, in the library, and needing the viewer (tvOS's clock,
@@ -127,7 +130,7 @@ def rounded_rect_distance(x, y, cx, cy, half_w, half_h, radius):
     return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius
 
 
-def stack(size):
+def stack(size, stroke=STROKE):
     """A rounded frame in a 3.4 px stroke, with two shorter lines above it for
     the layers behind, about 2 px apart so they stay separate at 34 px, as
     tvOS's rectangle.stack draws a stack."""
@@ -138,9 +141,9 @@ def stack(size):
     layers = ((size * 0.24, size * 0.26, size * 0.76, size * 0.26), (size * 0.34, size * 0.10, size * 0.66, size * 0.10))
 
     def covered(x, y):
-        if abs(rounded_rect_distance(x, y, cx, cy, half_w, half_h, radius)) <= STROKE / 2:
+        if abs(rounded_rect_distance(x, y, cx, cy, half_w, half_h, radius)) <= stroke / 2:
             return True
-        return any(segment_distance(x, y, *line) <= STROKE / 2 for line in layers)
+        return any(segment_distance(x, y, *line) <= stroke / 2 for line in layers)
     return coverage(size, covered, GLYPH_SCALE)
 
 
@@ -462,6 +465,7 @@ def images():
     yield "bell_slash.png", bell_slash(GLYPH)
     yield "xmark.png", xmark(GLYPH)
     yield "open.png", open_arrow(GLYPH)
+    yield "episodes.png", stack(STATUS, STATUS_STROKE * 0.85)
     yield "status_clock.png", status_clock(STATUS)
     yield "status_arrow.png", status_arrow(STATUS)
     yield "status_check.png", status_check(STATUS)

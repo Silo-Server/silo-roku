@@ -582,32 +582,26 @@ their existing HD/FHD assets.
     - Primary: a white 8% fill with a white 14% outline.
     - Plain (Back, Change server, Cancel): no capsule at rest, labels at 62%.
     - Focused: an `#EDEDED` fill with black text, scaled 1.06.
-- **Set up with your phone.** Server setup opens here, as tvOS's
-  `TVServerSetupView` does, while the Roku waits for a phone (companion
-  sign-in, [`companion-pairing.md`](companion-pairing.md)): the chip
-  "Looking for a phone or tablet…" with a spinner, 36 px over "Set up with
-  your phone"; "It's the easiest way. There's nothing to type with the
-  remote." in 32 px; "No phone nearby?" 64 px under it in 26 px at 40%; and
-  Enter server address (globe) 18 px under that. On the right, without a
-  card, the three setup steps 30 px apart, 700 px wide: a 168 px tile
-  (radius 34, white 6% under a white 14% outline) holding a picture (the
-  app icon; the phone's setup card with its Set Up button ringed in
-  orange; a green check), its number on a 52 px white disc 16 px outside
-  the tile's top left, and the title in 38 px Bold 34 px to its right:
-  "Open Silo on your phone", "Tap Set Up", "Finish on your phone". The TV's
-  name sits in the top row's chip with a TV glyph.
-- **Server address.** Enter server address swaps in the address entry in
-  place: "Enter your server address", "Type the address you use for Silo.",
-  then the field (globe; placeholder `media.example.com`), then Advanced
-  options (a compact plain button with a gear, "Hide advanced options" while
-  open), which shows the protocol (Auto, HTTPS, HTTP; compact buttons 14 px
-  apart, the chosen one checked) and a 250 px Port field ("Port: auto"),
-  then Connect and Back, which returns to the phone (as does the remote's
-  Back). A chosen protocol replaces a typed one; a port typed in the address
-  wins over the Port field. An address without a scheme tries HTTPS, then
-  HTTP. Before using plain HTTP, the client asks "Connect without
-  encryption?". The address keyboard keeps its `https://`, `http://`, and
-  `.com` chips (5.9).
+- **Server address.** Server setup opens directly on on-device address entry
+  while the Roku continues to advertise `_silopair-roku._tcp` in the
+  background so a phone on the same Wi‑Fi can still discover and set up the
+  TV ([`companion-pairing.md`](companion-pairing.md)). Above the address field,
+  up to two verified Silo servers discovered on the local network
+  (`_silo._tcp.local`, verified via `GET /api/v2/system/identity` and text-only
+  `GET /api/v2/theme/branding`) appear as compact 80 px server cards without
+  moving focus off the address field. Below the field sit Advanced options (a
+  compact plain button with a gear, "Hide advanced options" while open, which
+  shows the protocol Auto/HTTPS/HTTP and a 250 px Port field) and the action
+  row: Connect and Try the demo on first run (signing in to the shared demo
+  account on `https://demo.siloserver.org` via `POST /api/v2/auth/demo` with an
+  ordinary session after strict `request_origin` verification), or Connect and
+  Back when Change server pushed the screen. Pressing Back while connecting or opening the demo cancels the
+  in-flight attempt. A chosen protocol replaces a typed one; a port typed in
+  the address wins over the Port field. An address without a scheme tries
+  HTTPS, then HTTP. Before using plain HTTP (typed or discovered on LAN), the
+  client asks "Connect without encryption?", and for discovered LAN servers
+  also confirms `server_id` matches before saving the origin. The address
+  keyboard keeps its `https://`, `http://`, and `.com` chips (5.9).
 - **Saved servers.** Change server (sign-in and the message screens; the
   picker, Settings, and the avatar menu reach servers through Change
   Account, section 7.5) opens this list
@@ -632,24 +626,35 @@ their existing HD/FHD assets.
   - Remove asks "Remove {server}?" (Remove / Cancel). Removing the current
     server signs it out and switches to the most recently used saved
     server, which the dialog names, or to address entry when none is left.
-- **Sign-in.** As tvOS's `TVLoginView`:
+- **Sign-in.** On-device password sign-in leads whenever the server accepts
+  passwords, while the device-code loop runs in the background when the server
+  offers code sign-in so companion phone pairing and "Use your phone instead"
+  stay immediately ready:
   - A server card sits above the headline: an 80 px mark (the server's
     initial), the server's own name (theme/branding's `server_name`, read
     as the screen opens; its host until then) in 34 px Bold, its host in
     23 px at 40%, and a "SECURE" (lock) or "HTTP" (open lock) badge.
     Padding 24, radius 30.
-  - With a code (the server's `auth/device/capability` says available):
-    "Sign in to {server}"; "Scan the code with your phone's camera, or go
-    to {host}/activate and enter it. Approve on your phone and this Roku
-    signs in by itself."; the nearby hint (a phone glyph, "Have Silo on your
-    phone? Open it on the same Wi‑Fi to sign in this TV.", 22 px at 40%);
-    then the state's action (Try again, or Show a new code), Sign in with a
-    password (key; when the server takes passwords), and Change server. The
-    card holds the QR code (360 px on a white frame, radius 24, 30 px
-    margin), the code grouped 4+4 in 72 px, `{host}/activate` in 24 px, and
-    the status line with a small spinner ("Waiting for approval", "Continue
-    on your phone", "Signed in as {account}", …); a state that ended shows a
-    symbol in place of the QR code. Section 7.2 runs the code.
+  - Password form (default when `password_login` is offered): "Sign in with a
+    password"; "Use your {server} username and password." (or "This server
+    only supports password sign-in." without codes); Username (person), then
+    Password (lock) with a 76 px eye button beside it (eye with a slash while
+    shown), then the error line, then Sign in, Use your phone instead (QR
+    code; switches to the code view when offered), and Change server.
+  - Code view (reached via "Use your phone instead", or directly when the
+    server disables passwords while offering codes): "Sign in to {server}";
+    "Scan the code with your phone's camera, or go to {host}/activate and
+    enter it. Approve on your phone and this Roku signs in by itself."; the
+    nearby hint (a phone glyph, "Have Silo on your phone? Open it on the same
+    Wi‑Fi to sign in this TV.", 22 px at 40%); then the state's action (Try
+    again, or Show a new code), Sign in with a password (key; when the server
+    takes passwords), and Change server. Back from the code view returns to
+    the password form without stopping the background code loop. The card
+    holds the QR code (360 px on a white frame, radius 24, 30 px margin), the
+    code grouped 4+4 in 72 px, `{host}/activate` in 24 px, and the status
+    line with a small spinner ("Waiting for approval", "Continue on your
+    phone", "Signed in as {account}", …); a state that ended shows a symbol
+    in place of the QR code. Section 7.2 runs the code.
   - A declined or paused code has none on screen, so the lead reads "Show a
     new code to try again, or sign in with a password." ("Show a new code to
     try again." when the server takes no passwords). A declined code's
@@ -659,12 +664,6 @@ their existing HD/FHD assets.
     row, the row is drawn in the compact button size when it would reach
     the card, so a focused Change server stays clear of it (a Roku fit
     adjustment: tvOS cuts the labels off instead).
-  - Sign in with a password swaps in the form: "Sign in with a password";
-    "Use your {server} username and password." (or "This server only
-    supports password sign-in." without codes); Username (person), then
-    Password (lock) with a 76 px eye button beside it (eye with a slash
-    while shown), then the error line, then Sign in, Use your phone instead
-    (QR code; back to the code, as Back is), and Change server.
   - A failure shows "Incorrect username or password." (tvOS's wording).
 - **Server not ready.** When `GET /api/v2/system/setup` reports
   `needs_setup`, sign-in becomes tvOS's message screen: the server card with
@@ -764,12 +763,20 @@ their existing HD/FHD assets.
     name." in 20 px at 55%, 4 px below, 60 px from the top and 80 px from
     the left; Cancel, a compact button, at the right.
   - 32 px below, the preview column, 360 px wide: the picker's tile at rest
-    with the name typed (or "Your Name"), its initial, and the lock and KIDS
-    badges the PIN and Child Profile give it; "Your tile will look like
-    this." 24 px under the name while there is none.
+    with the typed name (or "Your Name") and the chosen picture or initial.
+    PIN and Child Profile add the lock and KIDS badges. Until a name is
+    entered, "Your tile will look like this." appears 24 px below it.
   - 80 px to its right, the form, which scrolls to keep the highlighted
     control 60 px inside the screen. Sections 32 px apart, each under an
     uppercase caption (19 px SemiBold, letter-spaced, 50%), 10 px above it:
+    - Avatar appears when the profile list reports `farm_avatars_supported: true`.
+      If that request fails, Try again reloads the list without clearing
+      the form. A successful response without the flag hides the row.
+      Choose Animals, Farmers, Harvest, Buildings or Machines with OK, then
+      move down to the pictures. OK previews a picture and marks it with a
+      check. OK again clears it. Changing categories keeps the selection.
+      A selection sends `avatar: "preset:farm-<id>"` when creating the profile.
+      Otherwise the request omits `avatar`.
     - Name: a first-run field, "Profile name", typed with the Roku keyboard,
       at most 64 characters;
     - PIN (optional): a field, "4-digit PIN", typed with the keyboard's
@@ -1039,7 +1046,11 @@ their existing HD/FHD assets.
     server's cursor and held as Browse holds its pages. The cards are the
     row's, in its order: `GET /api/v2/catalog?source=section&section_id=
     {id}&scope=home`, or `scope=library&library_id={id}` for a library's
-    row. OK opens a card's detail page as the row does; Options (*) opens
+    row. OK opens a card's detail page as the row does; a library's row
+    page opens it with the library's `library_id`, so a server that scopes
+    version lists to a library lists only that library's versions. Home's
+    row page sends none, and neither does a library's collection row,
+    whose titles may be in other libraries. Options (*) opens
     its menu (section 5.6); once the server takes a change from that menu,
     the page reads the row again, which may have lost the card (a Watchlist
     row, or Continue Watching after Mark as Watched). Shown again after the
@@ -1563,7 +1574,19 @@ their existing HD/FHD assets.
     (5.7) has the same order and words (5.9). The readout names what Auto plays beside the audio in effect,
     by the profile's preferences (section 9.7) over the version's tracks
     ("Auto · English (Forced) · PGS", or "Auto · None"), "Off", or the track
-    chosen ("English (SDH) · SRT").
+    chosen ("English (SDH) · SRT"). Auto's audio is the track a start that
+    names none plays, as the server resolves it: the effective track, unless
+    this Roku would play it converted and a main mix in its language plays
+    as it is with at least the channels the conversion keeps (most channels,
+    then Atmos, then codec), which the map step works out from the same
+    audio probe a start sends (`playback.options.startAudio`; a TrueHD 7.1
+    default reads "Auto · English · EAC3 · 5.1" beside an E-AC-3 5.1 track).
+    A subtitle the server refused for the file this session (a `subtitle_*`
+    terminal that is not retryable, such as a bitmap track it cannot burn
+    into an HDR video) reads
+    "Auto · None", and the player's Auto does not ask for it again
+    (`playback.refusedSubtitles`); nothing in the watch projection says so
+    before the first plan.
   - Changing the version keeps an audio or subtitle choice the new version
     has at the same ordinal and otherwise goes back to Auto; Auto stays
     Auto, as tvOS re-resolves them.
@@ -1617,6 +1640,40 @@ their existing HD/FHD assets.
     or a search result), in that episode's season, then the last episode
     focused; switching season makes its first episode active, as both
     existing apps do.
+- **Multi-episode rows** (silo-server #5477). A file that holds several
+  consecutive episodes (named like `S12E15-E16`) is one row of the season's
+  episodes, its first episode's, carrying `episode_number_end` and the later
+  episodes in `spanned_episodes`, which are not rows of their own
+  (`source/catalog/episodeRange.bs`, matching silo-server's
+  `web/src/lib/episodeRange.ts`).
+  - Its card's caption reads "S01E04–E05 · Title" (`catalog.episodeRangeTag`,
+    padded as `catalog.episodeTag`) over "2 episodes"
+    (`detail.episodeRangeCount`) after a 20 px stack mark, then the air
+    date and runtime. The title is the first episode's own title, as
+    stored ("Aliens of London (1)"), never a title combined from the
+    episodes'. The audio guide reads the range as "Season 1, Episodes 4 to
+    5" (`detail.episodeRangeSpoken`).
+  - Described by the hero, its metadata line ends "Season 1 · 2 episodes",
+    its synopsis is the first episode's "Title · overview", and
+    Play reads "Play S1:E4–E5" or "Resume S1:E4–E5"
+    (`detail.playEpisodeRange`, `detail.resumeEpisodeRange`).
+  - When its episodes' descriptions differ (trimmed) and the profile shows
+    them, tabs "E4", "E5" (`detail.episodePartCode`, spoken
+    `detail.episodePartSpoken`) sit 8 px under the synopsis, which gives up
+    a line for them, so nothing below moves: compact season pills, 36 px
+    tall with 20 px labels, as tvOS's `TVHeroEpisodePartTabs`. Up from the
+    action row reaches them; moving focus onto a tab selects it, and the
+    synopsis shows that episode's "Title · overview". The first is
+    selected whenever the hero describes the row anew, after the series
+    info or playback too. Play still plays the video.
+  - An episode folded into another row's video, opened directly (a search
+    result or a Continue Watching card), keeps its own identity, as on
+    Android TV: Play plays it, the hero describes it by its own number,
+    title, and description, and the rail rests on the row that plays it. A
+    pill in the credit line's place, above the readout, reads "2 episodes ·
+    Part of S12E15–E16 · Title" (`detail.episodePartOf`) after the stack
+    mark; Up from the action row reaches it, and OK makes the row active
+    and focuses it on the rail. Focus landing on that card does the same.
 - **Cast and recommendations.**
   - After the hero on movies, or the episode rail on series, show Cast &
     Crew, then Trailers & More, then a movie's box set, then Related Movies
@@ -1913,10 +1970,11 @@ Subtitles tab (criterion 4.8).
     "Playback keeps buffering" over "Try a lower quality to keep watching",
     with Lower quality and Keep quality; the undo card reads "Quality
     lowered to stop buffering" with Restore quality. A 4 px track along its
-    bottom drains over 15 s and stands still while paused. Skip Intro, Skip
-    Recap, Up Next, Options, and the error screen hold it back with its time
-    left. With the controls hidden, OK presses the lit capsule and Left and
-    Right move between the prompt's two; with them shown, the card takes
+    bottom drains over 15 s and stands still while paused. A skip pill
+    (Skip Intro, Skip Recap, or Skip Credits, timed or back with the
+    controls), Up Next, Options, and the error screen hold it back with its
+    time left. With the controls hidden, OK presses the lit capsule and Left
+    and Right move between the prompt's two; with them shown, the card takes
     focus as it appears and Down returns to the scrubber. Back on the
     prompt keeps the quality and on the undo card only hides it, after a
     pending seek and before Skip Intro. "Quality lowered to stop buffering"
@@ -2108,45 +2166,76 @@ Subtitles tab (criterion 4.8).
     no longer plays (playback moved to another version) give way to the
     languages, so a result is only ever downloaded for the file it was
     found for.
-- **Back, first match wins:** cancel a seek or scrub; dismiss Skip Intro's
-  pill; from Up Next, Keep Watching (tvOS); step Search Subtitles back to
-  its languages, then close it; close the Quality picker, then
-  Options; hide the controls while playing; otherwise stop and exit. The
-  segment pill (Skip Recap or Skip Credits) stays through Back, as tvOS's
-  stays through Menu (assumption AG-291).
+- **Back, first match wins:** cancel a seek or scrub; dismiss the timed
+  skip pill, Skip Intro's first, then the segment pill (Skip Recap or Skip
+  Credits), and do nothing else (assumption AG-661); from Up Next, Keep
+  Watching (tvOS); step Search Subtitles back to its languages, then close
+  it; close the Quality picker, then Options; hide the controls while
+  playing; otherwise stop and exit. A pill that came back without its timer
+  takes no Back.
 - **Skip pills.**
   - The profile chooses never, ask, or always for intros (default ask).
   - Skip Intro is a 72 px pill at the bottom right: right edge 1760, bottom
     156 px from the screen's bottom, or 460 px while the controls show. Its
     label is 28 px SemiBold at 62%. At rest it is black 65% with a 2 px white
     25% border; lit, it is white with a 3 px white border, scaled 1.06. A fill
-    grows from left to right over 5 s and pauses while playback is paused.
+    grows from left to right over 10 s and pauses while playback is paused.
   - Always skips, then shows "Intro skipped" in 22 px at 72% above a Watch
-    Intro pill for 5 s.
+    Intro pill for 10 s.
   - Recaps and credits share tvOS's segment pill (76 px, compact): "Skip
     Recap" while playback is inside a recap, "Skip Credits" inside credits,
-    Skip Recap first if both apply. It shows once the title has played its
-    first frame and stays while playback is in the range. Recaps are
-    skipped automatically when the profile's `playback.auto_skip_recap` is
-    on (D10), credits when `playback.auto_skip_credits` is on (default
-    off); a range skipped automatically is not skipped again when the
-    viewer seeks back into it, or in Keep Watching's replay of the end, and
-    the pill shows there instead.
+    Skip Recap first if both apply. Recaps are skipped automatically when
+    the profile's `playback.auto_skip_recap` is on (D10), credits when
+    `playback.auto_skip_credits` is on (default off); a range skipped
+    automatically is not skipped again, and offers no pill, when the
+    viewer seeks back into it. Where ranges overlap and more than one skips
+    automatically (Always's intro among them), playback lands past every
+    one of them. Keep Watching's replay of the end is a new
+    session that carries only the credits range skipped last, which it
+    plays without a pill; an earlier range it plays through is skipped or
+    offered again.
+  - Every skip pill follows silo-server's intro-skip design (its `ask`
+    table and "Recap and credits pills"), whatever
+    `playback.intro_skip_mode` says for the segment pill: entering a range
+    once the title has played its first frame shows the pill with a 10 s
+    timer, which counts only while playing (a rebuffer keeps it running for
+    1.5 s). OK with the controls hidden, or on the focused pill, takes its
+    action in one press; Back dismisses it without seeking. Either resolves
+    the range for the title. When the timer runs out the pill goes, the
+    range keeps playing unresolved, and OK shows the controls again. A seek
+    out of the range takes the pill down; a seek back into an unresolved
+    one starts a full timer. The segment pill's timer is a white fill
+    growing from the left over its capsule, at 16% at rest, and lit, white
+    over a fill of white 70%.
+  - While the controls show, with no Options panel or seek being chosen, a
+    pill whose timer ran out comes back without one, above the scrubber. It
+    takes no focus, so the controls still open on the scrubber; Up reaches
+    it, OK on it takes its action, and it goes when the controls hide. A
+    timer that runs out with the controls already up leaves the pill there
+    in the same way, and focus moves to the scrubber.
+  - A timed pill that appears while the controls show takes focus, unless a
+    seek is being chosen or a panel is open. One pill is actionable at a
+    time, intro first: the segment pill waits while Skip Intro shows and
+    starts its full timer when it first shows, and Skip Credits waits in
+    the same way while Skip Recap shows. A segment pill that has shown
+    hides while Skip Intro's pill shows, timed or back with the controls,
+    its timer held, and comes back with the time it had left; one whose
+    timer ran out comes back only without a timer, with the controls, while
+    no Skip Intro pill shows. Up Next's panel hides every pill and holds its
+    timer. In a Watch Party only a member who may seek
+    sees a skip pill, which follows the room as that changes. A skip pill,
+    timed or returned, holds the buffering card back while it shows.
   - Skip Credits seeks to the end of the credits. Credits that run to the
     end of the file (ending within 0.5 s of the runtime, or past it) open
     Up Next instead, as tvOS does: the credits keep playing in Up Next's
     video box, its countdown is 10 seconds, and the title counts as
     finished (section 5.6) while playback stays in those credits, after
-    Keep Watching too. With nothing for Up Next to show, the skip seeks to
-    the end, and the end opens Up Next as Finished.
-  - The pills are focusable while the controls show and take focus as they
-    appear. The segment pill is not drawn while Up Next shows, as tvOS
-    hides its controls there.
-  - As on Android TV, each intro range is offered once per title: Skip Intro,
-    Watch Intro (which seeks back to the start), Back, or Watch Intro's 5
-    seconds running out settle it for good, while an Ask pill whose time ran
-    out comes back only after playback leaves the range and returns. A skip
-    is a seek like any other (local or `seek_reanchor`).
+    Keep Watching too, when no pill comes back for them. With nothing for
+    Up Next to show, the skip seeks to the end, and the end opens Up Next
+    as Finished.
+  - As on Android TV, Watch Intro (which seeks back to the start) and Watch
+    Intro's 10 seconds running out settle an intro range for good too. A
+    skip is a seek like any other (local or `seek_reanchor`).
 - **Up Next**, as tvOS's Next Up screen. It opens for movies and episodes
   alike, inside the last `playback.next_up_prompt_seconds` of the runtime
   (default 30, 0 for never), whenever it has something to show; a resume or a
@@ -2249,7 +2338,7 @@ Subtitles tab (criterion 4.8).
   "Finished" with "Nothing else in this shuffle can play." An item counts
   as played at its first frame.
   - The panel adds, above the eyebrow, a 36 px white 10% capsule reading
-    "Shuffling Movies" ("Shuffling Severance · Season 1" for a season) at
+    "Shuffling Movies" ("Shuffling Title · Season 1" for a season) at
     78%; the eyebrow reads "UP NEXT AT RANDOM" with a pick and while one
     loads ("Picking at random"); Pick Another, a 330 px pill (Keep
     Watching's resting width, as on tvOS), alone on a row 18 px under Play
@@ -2290,29 +2379,60 @@ Subtitles tab (criterion 4.8).
   by the rule the detail page's Resume shows (section 5.6), played or not,
   and sends it as `start_position`; Play on a saved position of 30 seconds or
   less starts there too, as both existing apps do. With no saved position, or
-  one within 5 seconds of the end, the start omits `start_position`. Roku
-  treats a copy remux's playlist that is still growing (`EVENT`, no
-  `ENDLIST`) as live: given a `PlayStart` near the playlist's start (0.2 to
-  1.6 s, every `seek_reanchor`'s), it opens the load 4 to 8 s in, near the
-  end of the playlist as it first reads it, and no seek in the first
-  seconds goes below that (hardware runs 8 to 10; W0-2 on the Streaming
-  Stick, 27 of 28 reanchors 4 to 8 s late). It honours a `PlayStart` of 10
-  s or more at its segment once the playlist reaches past it. So a
-  `seek_reanchor` on a copy remux asks for its stream 10 s before the
-  target, starts the load at the target, and assigns the content 1.5 s
-  after the plan's answer with the node stopped (W0-2 again: 14 of 14
-  within 1.06 s of the target, the segment's start at or before it). When
-  Roku starts a copy remux's start or reload more than 3 seconds past its
-  start, the player reanchors there that way, once; another HLS load is
-  sought back there once, and a lead-in load Roku opened more than 3
-  seconds short of its start is sought forward to it once. Each seek logs
-  whether it landed within 3 seconds of the start, from the first position
-  once the node plays again after the seek's rebuffering, or 3 seconds
-  after the seek (Roku reports position 0 while it rebuffers, run 10).
-  These seeks are not the viewer's: playback does not count as seeking
-  meanwhile, and a seek the viewer makes replaces them. A complete
-  playlist at start, or `#EXT-X-START` that Roku honours, would make this
-  unnecessary: the server's fix. A Watch Party's correction reload on a
+  one within 5 seconds of the end, the start omits `start_position`.
+- **Starts on a growing copy remux.** Roku treats a copy remux's playlist
+  that is still growing (`EVENT`, no `ENDLIST`) as live and ignores its
+  `#EXT-X-START`. It joins at the start of the segment holding the smaller
+  of two points: the listed duration less a hold-back (18 s, or three
+  target durations when that is longer), and about 10 to 12 s. It never
+  seeks below where it joined for the load's life. The server's FFmpeg
+  copies far faster than real time, so when Roku first reads the playlist
+  it already lists a minute or more, and Roku joins 8 to 10 s in. (Spike
+  A1 on a Roku Ultra, 2 s segments; spike A5, 6 s segments under target
+  durations of 6 and 10 s; hardware runs 8 to 10; W0-2 on the Streaming
+  Stick, 27 of 28 reanchors 4 to 8 s late. The hold-back and the cap are
+  fitted to those points; Roku does not document them.) So a start at 0 on
+  a growing copy remux plays from up to about 10 s in, and the viewer
+  misses those seconds. Neither a seek back nor a reanchor recovers them:
+  a reanchor restarts the stream at 0, and the new FFmpeg races ahead the
+  same way. This is interim, until the server serves copy remuxes a
+  complete playlist (`VOD`, `ENDLIST`, every segment listed), which Roku
+  starts at segment 0 (spike A5).
+
+  Roku does honour a `PlayStart` of 10 s or more at its segment once the
+  playlist reaches past it. So a `seek_reanchor` on a copy remux to a
+  target of 10 s or more asks for its stream 10 s before the target,
+  starts the load at the target, and assigns the content 1.5 s after the
+  plan's answer with the node stopped (W0-2 again: 14 of 14 within 1.06 s
+  of the target, the segment's start at or before it). The join cap holds
+  for any segment length (A5), so a lead-in load Roku joins without
+  honouring its `PlayStart` lands at most about 2 s past the target. A
+  `seek_reanchor` to a target under 10 s asks for its stream from 0 and
+  starts the load at the target, without the hold. Roku ignores that
+  `PlayStart` and joins up to about 10 s in, past the target, and holding
+  would only lengthen the playlist at its first read. The stream from 0
+  is still the lowest join available: a stream started at the target
+  would be joined up to 10 s past it. A `seek_reanchor` to 0 starts the
+  load at 0.
+
+  When Roku starts a copy remux's start or reload more than 3 seconds past
+  its start, the player reanchors there with the lead-in, once, when the
+  start is 10 s or more in. On a growing copy remux whose start is under
+  10 s, a lead-in load's included, it logs the late start and plays on,
+  with no reanchor and no seek back, since neither can land. The one
+  exception is a load whose stream starts past 0 and that plays more than
+  3 s past 10 s, such as a resume 8 s in on a stream from its 8 s keyframe
+  that Roku joined 8 s in, at 16 s: it reanchors once, and the stream from
+  0 lands about 10 s in. Another HLS
+  load is sought back there once, and a lead-in load Roku opened more
+  than 3 seconds short of its start is sought forward to it once. Each
+  seek logs whether it landed within 3 seconds of the start, from the
+  first position once the node plays again after the seek's rebuffering,
+  or 3 seconds after the seek (Roku reports position 0 while it
+  rebuffers, run 10). These seeks are not the viewer's: playback does not
+  count as seeking meanwhile, and a seek the viewer makes replaces them.
+  Roku does not honour `#EXT-X-START` on a growing playlist (A1), so the
+  complete playlist is the server's fix. A Watch Party's correction reload on a
   copy remux asks for no lead-in and checks no start: it aims ahead of the
   room and holds wherever Roku opens it (watch-party.md section 7.5),
   since on production the lead-in opened at the stream's origin (section
@@ -2428,12 +2548,13 @@ seven-row scrolling window.
 - Server: the connected server address and Change Server (section 5.4's
   saved servers when another is saved); app version is
   always visible in the rail. No server administration controls.
-- Diagnostics (section 11.1): Send Diagnostics Now under Report, whose OK
+- Diagnostics (section 11.1): Adults see Send Diagnostics Now under Report, whose OK
   asks first with the consent notice (Cancel, Send), and whose value is
   "Sending…", "Sent: SILO-XXXXXXXX", "Couldn't send", or, with nothing
   under way, "Includes the last crash" when the last launch ended in one;
   and Delete Sent Reports under Sent Reports ("2 sent" or "None"), which
-  asks before it deletes. The footer is the consent notice, or the last
+  asks before it deletes. Other viewers see only the deletion row and its
+  explanation. For adults the footer is the consent notice, or the last
   report's reference once one is sent. Android TV's destination choice,
   debug-logging switch, timed capture, and per-report review are not
   offered: Roku reports go only to Silo Diagnostics, its log always holds
@@ -2482,6 +2603,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Custom PIN keypad | Roku `DynamicPinPad` inside the same layout | Criterion 4.12 requires Roku keyboards for PINs |
 | Platform or custom text fields | Roku dynamic keyboards, with voice entry | Criterion 4.12 for credentials; Roku's standard for search |
 | tvOS's keyboard is full screen; Android TV's rises over the lower screen | A `DynamicKeyboard` panel covers the screen, with the address chips, Show/Hide, and Done below it | Roku sizes `DynamicKeyboard` itself; the panel keeps the text, voice entry, and shortcuts together |
+| Sign-in opens a text field directly | Selecting an empty Username field invokes Roku's `ChannelStore` `getUserData` Request for Information (`email`, `signin` context) once; consent pre-fills the field and moves focus to Password, while declining or any repeat selection opens `DynamicKeyboard` directly | Roku Static Analysis blocks authenticated public apps without `getUserData` (RP 2.1 / RP 4.1 / Criterion 2.2) |
 | The address keyboard has no shortcuts | Chips `https://`, `http://`, and `.com` under the keyboard (Android TV) | Typing a scheme on a Roku remote's keyboard is slow; the chips are one press each |
 | "Connect without encryption?" appears once the HTTP address has answered (Android TV) | It appears before the first plain-HTTP request | The setup check stores a server as soon as it answers, so the viewer agrees first |
 | "Connect without encryption?" is the system alert, with Connect first and highlighted (tvOS) | The app's own card (the sign-out dialog's) with Cancel and Connect side by side and Cancel highlighted; Back answers Cancel | Roku's stock dialog stacks the buttons and cannot be styled. Cancel is the safe default for a prompt about sending a password unencrypted |
@@ -2493,8 +2615,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Showing the picker this way forgets the one profile token tvOS keeps | It forgets every profile token the device keeps | Roku keeps tokens for several profiles of the login session (section 7.3), and any of them would open its profile without a PIN (AG-573) |
 | A PIN lockout shows the server's text (Android TV) | The minutes left from `Retry-After`, as tvOS words them | Section 7.3 |
 | The brand light drifts slowly | A still image of the same mesh at rest | Packaged art (section 5.4) costs no frame time on low-memory devices |
-| Preset (SVG), emoji, and DiceBear avatars are drawn | The name's initial on the profile's colour | Roku cannot draw SVG or colour emoji, and the client does not rewrite avatar URLs |
-| New Profile has Style and Avatar sections: DiceBear presets in an 18-avatar grid with Shuffle | No avatar choice; a new profile has none, so every client draws its initial | The previews are PNG URLs the clients build on api.dicebear.com: AGENTS.md allows no client-invented URLs, and the privacy policy says the app sends nothing to a third party. The server's own preset URL is SVG, which Roku cannot draw (assumption AG-520) |
+| Legacy SVG and emoji avatars | Roku shows the name’s initial when it cannot draw a legacy avatar. Farm PNGs and uploaded photos appear in the picker and menus. | Roku cannot draw SVG or colour emoji. |
 | Add profile is always the picker's last tile | It shows only when the household has a primary profile (Android TV) | Only the primary profile may create profiles (section 7.3) |
 | Create Profile is disabled until there is a name and a whole PIN | It stays enabled, and answers with tvOS's own alerts for what is missing | CapsuleButton has no disabled state, and the alerts say what to fix |
 | New Profile's section captions are 13 pt, over a soft white glow | 19 px (Settings' section captions), on plain black | 13 px is hard to read across a room; the glow would be another packaged image |
@@ -2531,7 +2652,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | A focused card scales by one factor (1.05) about its centre | Each side grows by whole px, so the two axes differ slightly: a row's poster lifts to 184×278, Browse's to 274×410, Search's to 252×378, a landscape card or detail episode still to 378×210. The card and its outline scale about its top-left corner and move back by that lift (a landscape card 9 and 5 px), so their left and top edges are whole px exactly | At a fractional edge Roku drew the art a pixel past the 9-patch frame that rounds the corners, a white line down a lifted card's right edge (hardware run 26). Scaled about its centre, a float's 1.2 put the first Continue Watching card's left edge at x 43.99998, and Roku drew its progress bar, a Rectangle, from x 43, a tick left of the frame's corner (runs 26 and 27) |
 | The focused top bar avatar scales to 1.05 inside its ring | It is redrawn at 60 px (1.034), one whole px larger on each side, and its ring art has a 2 px transparent margin | Scaled to 1.05, its 58 px circle's edges fell between pixels and Roku clipped the ring flat at its sides, where the circle met the image's edge |
 | The detail Subtitles menu leads with the profile's subtitle language; the player's list with the watch projection's effective subtitle language | Both lead with the projection's `effective_subtitle_language`, so the detail menu and Options' Subtitles list the same tracks in the same order and words. Each lists its own source, as on tvOS: the detail menu the version's tracks, Options the plan's inventory, so a sidecar only the plan names shows only in Options | The two lists disagreed on hardware run 27: Options listed the server's order and hid titles the detail menu showed. A detail pick is an ordinal into the projection's list, so the detail menu cannot offer a track the projection does not name |
-| A subtitle's title shows unless it is a release name, a format, a flag, or its language | A title that is a subtitle file's name ("Heat (1995).en.srt") is dropped too, on the detail menu and in Options | The server gives an untitled sidecar its file's name as its title and its inventory label (hardware run 6) |
+| A subtitle's title shows unless it is a release name, a format, a flag, or its language | A title that is a subtitle file's name ("Title (1995).en.srt") is dropped too, on the detail menu and in Options | The server gives an untitled sidecar its file's name as its title and its inventory label (hardware run 6) |
 | Avatar menu rows, and the detail page's More menu rows, have an icon before the label | Labels without icons; More's rows keep the Version menu's empty check column | No icon art ships for the menus; More reuses the Version menu (section 5.6) |
 | The library list marks the current library with a check mark and gives each library and section an icon; the sort menu checks the current sort | The current library has the selected tab's white 14% fill, without icons; the current sort shows only its direction and arrow | The packaged Inter subset has no check mark, and no icon art ships |
 | Switching tabs cross-fades the page over 200 ms while the top bar stays | The new page appears at once | Each root page draws its own top bar (one root page alive, plan sections 4.5 and 4.7), so fading the page would blink the bar |
@@ -2597,13 +2718,17 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The spoiler settings the server last confirmed are cached per server and profile across launches, so a cold start hides at once | Kept only for the session: a cold start hides nothing until the shell's read answers (two small requests, usually before Home's rows); returning to a profile read earlier in the session applies its answer at once | Roku's 32 KB registry is already split between the session, saved servers, and Browse's preferences (AG-465) |
 | The spoiler settings refresh on return to the foreground | They refresh when a page with the top bar starts, and when Settings reads or saves them | A Roku channel is not resumed from the background (AG-466) |
 | The series hero hides an episode's description only when both its rail row and its playback detail say it is unwatched | The rail card's watch state decides | The page reads an episode's watch detail only once focus rests on it (section 5.6); the rail card is the state on screen |
+| A multi-episode video's hero reads "S1·E4–E5 · 2 episodes" on its metadata line (`detail.episodeRangeCode`) | "Season 1 · 2 episodes" | Roku's hero names the season in words, and the catalog ships no "Episodes 4–5" wording for Roku; Play names the range |
+| A multi-episode video's episode tabs are 38 px pills (`TVHeroEpisodePartTabs`) | 36 px | Roku's nearest capsule 9-patch is 36 px (`images/firstrun/capsule_36_fill`) |
+| An episode folded into another's video, opened directly, opens that video's card (tvOS's `selectFoldedEpisodeAnchor`) | It stays itself, with a "Part of …" link above the action row (Android TV) | The approved design for the TV apps keeps the episode the viewer asked for |
+| The player's episode tag, Up Next card, and Watch Party's episode lines name a multi-episode video by its range (`EpisodeLabel` with `end`) | They name one episode, as "S1 · E4" | Those lines' strings have no range form for Roku yet, and the card and Play already name the range; adding them is follow-up work |
 | The Details table has no Genres row | Genres is a row (Android TV) | The metadata line shows only the first two genres |
 | A detail page visited lately paints at once from a cache of 20 pages and refreshes quietly | Every visit reads the page again, painting the card's seed meanwhile | Implementation plan section 4.8 bounds the metadata kept on 512 MB devices |
 | Rewind and fast-forward skip (Android TV) | Rewind and fast-forward drive the rate ladder | Roku remote convention |
 | The player has a bottom-240 px gradient ending at black 55%, with a shadow behind the title footer | A bottom-600 px gradient ending at black 94%, reaching 72–76% behind the series, title, and episode tag | Covers Roku's fixed title block and preserves muted-text contrast over bright video without additional text nodes |
 | A start or a stall shows only the centred spinner | Roku's own states also show by name in a capsule at the top right: "Stopping…", "Playback progress is pending…", and "Loading subtitles…" (until the content's first frame, section 9.7); a notice waits while the spinner or the capsule shows | The player's durable stop and sidecar downloads have no tvOS counterpart, and a notice that came during a stall expired unseen behind it (hardware run 23; assumption AG-262) |
 | The hold indicator's thumbnail has radius 20 corners and a 1 px white 18% outline; its hint names Siri Remote gestures | Square corners without the outline; the hint names Roku keys ("← → Speed, OK Play, Back Cancel") | Over video Roku can round an image only with a `MaskGroup`, which does not clip on devices without OpenGL (plan section 4.6); a square outline would cross rounded art |
-| The segment pill (Skip Recap, Skip Credits) sits 96 px up, or 156 px over the controls | It sits where Skip Intro does (156 px up, 460 px over the controls, on the safe area), and above it while both show | At tvOS's raised place it would cover the scrubber's right end and the time left; Skip Intro's place clears the controls (assumption AG-260) |
+| The segment pill (Skip Recap, Skip Credits) sits 96 px up, or 156 px over the controls | It sits where Skip Intro does (156 px up, 460 px over the controls, on the safe area); the two never show together (assumption AG-661) | At tvOS's raised place it would cover the scrubber's right end and the time left; Skip Intro's place clears the controls (assumption AG-260) |
 | Skip Credits on credits that run to the end, with nothing for Next Up to show, ends the item there | It seeks to the end, and the end follows when the Video node reaches it, a moment later (a `seek_reanchor` on a remux), then opens Up Next as Finished | The player has no end of its own: Roku's `finished` drives the session's stop and Up Next's end (section 9.5), so the skip reaches it as Skip Forward to the end does (assumption AG-321) |
 | A SiloControl seek moves the playhead under Next Up and leaves it open: over skipped credits its 10 s countdown runs on and starts the next item, and after the end the seek is refused | A phone's seek while Up Next shows is Keep Watching, then the seek; after the end it plays the title again from there, as a new session, as a spoken seek does | The viewer chose to stay with this title, and over skipped credits the countdown counts the clock, not the playhead; every viewer seek takes one path (`viewerSeek`, assumption AG-321) |
 | An item that Skip Credits finished, or that closes with Next Up open in its window, reports its runtime as the final position | The stop's final sample is the position playing (section 9.5) | The session reducer reports only the Video node's position; whether the server then counts the item watched follows its own rule, not checked here (assumption AG-321) |
@@ -2620,6 +2745,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The language list is the app's whole playback-language catalog | 43 languages, the ones the client's strings name | The client names no others (`language.*` in `locale/`); a search takes any language the server knows, so the list can grow with the strings |
 | Options' Subtitles tab has TRACKS and OPTIONS columns | Its second column is CAPTIONS: Off, On, On replay, and On mute (Roku TVs only), Roku's global caption mode; while a subtitle is burned into the video, or captions Off set one aside, only Off and On, and Off asks the server for the stream without it. On mute is checked whether Options or Roku's own menu set it, and stays checked as the TV is muted and unmuted | Criterion 4.8 (plan section 6.10); burned-in pixels cannot follow a caption mode |
 | The remote's Menu or Settings key opens the player's options (Android TV) | Options opens from the controls' Options button and from Down with the controls hidden; on a Roku TV, `*` during playback opens Roku's own menu, whose Accessibility entry holds the caption setting | Roku TVs take `*` during full-screen playback whatever has focus (hardware run 6, assumption AG-117); Roku remotes have no Menu key |
+| The detail readout names the track the server's preferences choose | Under Auto, the readout names the audio the start plays on this Roku (the server's unconverted same-language swap) and reads "Auto · None" for a subtitle the server refused for the file this session | tvOS and Android TV play TrueHD and draw bitmap subtitles themselves, so the server's choice is what they play; on Roku it was not (hardware run on the TCL, 2026-11-24) |
 | Tracks change only in the app's menus | Roku's own `*` overlay, reached with the controls hidden, can change audio and subtitles; a change that names one inventory track becomes a `track_change`, and any other is undone | Criterion 4.4 keeps the overlay; the plan owns track identity (section 9.7) |
 | Turning captions on has no effect on the playing stream | With subtitles Off, turning Roku's captions on (in Options or Roku's own menus) reloads the title at its position, without the subtitle sidecars it carried | With captions on, Roku shows a carried track in the caption language whenever none is selected (`Video.currentSubtitleTrack`) |
 | A subtitle the profile's preferences choose shows at once | It is selected, and shows while Roku's caption mode is on | Roku's caption mode governs captions (criterion 4.8), and the client does not turn it on at load |
@@ -2632,15 +2758,15 @@ Roku as it is, and the work package that builds the change deletes the row.
 | No Replay key | Replay skips back by the skip-back value clamped to 10–25 s, with "Instant replay" captions for the replayed span once its seek commits; a Replay that Back cancels, or whose merged seek lands past where it was pressed, shows none | Certification criteria 4.8 and 4.9 (implementation plan section 6.10) |
 | Scrub previews come from the server's sprite sheets or, without them, from frames the player cuts from the stream | The server's sheets only; a title without them shows the time and "Previews aren't available for this title" | Roku apps cannot read frames from the `Video` node |
 | A sheet decodes at full size, and only the latest one stays decoded | A sheet decodes within 1600 px on each side (a default 300 px thumbnail at 160 px, drawn 320 px wide on the card and 480 px held); the sheet in use and the next one in the direction of travel stay loaded, the sheet in use alone on the low tier | Texture memory on 512 MB devices and sheet changes at 32× (plan sections 4.8 and 6.9; hardware test H20); the drawn size costs no texture |
-| A shuffle's Up Next puts Pick Another between Play Next Up and the countdown ring | Pick Another has a row of its own under Play Next Up and the ring, above Keep Watching and Back, as on Android TV | With Play Next Up's label in most translations the three ran past the safe area's right edge, the ring partly off screen in ten (decision AG-662) |
-| Up Next's Keep Watching keeps a fixed width | It widens to give a longer label 40 px each side, as Play Next Up does, and Back moves with it | Its Czech and Russian labels are wider than the 330 px pill (decision AG-662) |
+| A shuffle's Up Next puts Pick Another between Play Next Up and the countdown ring | Pick Another has a row of its own under Play Next Up and the ring, above Keep Watching and Back, as on Android TV | With Play Next Up's label in most translations the three ran past the safe area's right edge, the ring partly off screen in ten (decision AG-665) |
+| Up Next's Keep Watching keeps a fixed width | It widens to give a longer label 40 px each side, as Play Next Up does, and Back moves with it | Its Czech and Russian labels are wider than the 330 px pill (decision AG-665) |
 | The next episode's still fills the screen behind Up Next, dimmed, around the video | No still: the rest of the screen is black | Roku draws video beneath the UI, so a full-screen image would cover the shrunken video |
 | A shuffle's next pick that fails to start returns to Up Next with "Couldn't start the next pick. Try again or go back." | The player's failure screen shows, with Retry and Go Back, as for any next item | Roku starts the next item as a new session of the same player (assumption AG-100), whose failure screen serves every start (assumption AG-381) |
 | A shuffle plays every part of a multi-part item before moving on | A multi-part pick plays as its start plans it, from its beginning | The Roku player chains no parts on any start (assumption AG-381) |
 | The auto-play toggle shows with any pick | It is hidden, and nothing counts down, while Roku's autoplay setting is off | Plan section 6.10 (certification) |
 | The Menu button on Finished (nothing to play) replays the end, as Keep Watching does | The remote's Back key leaves the player, except after an early end (section 5.7), when it resumes where the video stopped | Roku's Back leaves playback; replaying would keep the viewer on a screen whose only button replays |
 | Keep Watching after the end replays the last 10 s in the same session | It starts the item again 10 s before its end, as a new session | Roku's session has stopped by the time its video ends |
-| Siri (tvOS) and the Google Assistant (Android TV) drive the system player's transport | Roku voice transport commands (`roInput.EnableTransportEvents`) take the remote's paths: "play" and "pause", "fast forward" and "rewind" start the speed ladder, "replay" is Replay, "rewind 30 seconds" or "forward 10 minutes" seeks, "start over" seeks to the start, "skip intro" presses Skip Intro, or else the Skip Recap or Skip Credits pill, "next" is Up Next's Play Next Up, and "stop" leaves the player. A seek or scan while Up Next shows closes it as Keep Watching does; after the end, "start over" and a seek replay the title as a new session. "Turn on captions" changes Roku's global caption mode, which the player already follows (spec 9.7) | Roku delivers voice commands to the app as transport events and expects an answer for each within 5 s (`source/playback/voice.bs`); criterion 4.11 does not require them below its threshold |
+| Siri (tvOS) and the Google Assistant (Android TV) drive the system player's transport | Roku voice transport commands (`roInput.EnableTransportEvents`) take the remote's paths: "play" and "pause", "fast forward" and "rewind" start the speed ladder, "replay" is Replay, "rewind 30 seconds" or "forward 10 minutes" seeks, "start over" seeks to the start, "skip intro" presses Skip Intro, or else the Skip Recap or Skip Credits pill, while one shows (timed, or returned with the controls up), and with none is "next", which is Up Next's Play Next Up, and "stop" leaves the player. A seek or scan while Up Next shows closes it as Keep Watching does; after the end, "start over" and a seek replay the title as a new session. "Turn on captions" changes Roku's global caption mode, which the player already follows (spec 9.7) | Roku delivers voice commands to the app as transport events and expects an answer for each within 5 s (`source/playback/voice.bs`); criterion 4.11 does not require them below its threshold |
 | An On Deck item without a backdrop or still reads its detail for one, and is left out without | It shows as Home's Continue Watching card does, its poster standing in | A detail read per card is avoided; Home's cards make the same choice |
 | A screen-level error puts a headline for its cause ("Something went wrong", "Not found") over its message, with Try Again | Home, the libraries, detail, and the profile picker show their one-sentence message as the error's title, without a second line, and Search its own title over a line; the button reads Retry (Try again on the picker) | The client's error copy is one sentence per screen (`locale/`); a copy change of its own adds headlines by cause (assumption AG-285) |
 | The person page scrolls as one view: the header scrolls away as focus moves down the filmography grid | The page moves up once as focus enters the grid, so the grid sits at Browse's place (y 332) with the pills above it; the grid then keeps its focused row at the top (fixed focus), as Browse does | `MarkupGrid` has no header item; one move keeps the pills and the grid's two rows on screen (assumption AG-340) |
@@ -2667,7 +2793,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Watchlist and Favorites always show (neither tvOS nor Android TV reads a capability) | They show only when `GET /api/v2/capabilities/personal-lists` answers `available` and `allowed`: the avatar rows, the Watchlist button, and More's Favorites row | The phase gates them on the server's capability (assumption AG-323); an older server without the document hides them |
 | A refused change shows the alert "Couldn't Update Item" / "Your change wasn't saved. Please try again."; an unanswered one is held until the viewer discards it | The change goes back and "Couldn't update item. Your change wasn't saved." shows top centre for four seconds; an unanswered write counts as refused and nothing is held | Roku's passive notice line needs no focus; no held-change list is kept (assumption AG-326) |
 | The connection speed test times one streamed download in 500 ms windows, following the probe's redirect without credentials | Back-to-back chunks, each timed whole and spread over the windows, which reads low by the gaps; only against a server with `bandwidth_probe_location_v1`, whose credential-free URL is fetched without the redirect | Roku shows no bytes inside a transfer, and forwards profile headers across a redirect (assumptions AG-391 and A-14) |
-| Buffering is told from a slow device by the buffered duration, and plan summaries survive the app's exit | No renderer waits; a progressive plan measures no throughput, so it lowers before its first frame only on its 20 s deadline's failure path; a plan the Home button ends sends no summary; no foreground check | Roku reports only a fill percentage and segment downloads, and gives a channel no exit callback or background state (AG-390, AG-391; Android TV keeps no exit journal either) |
+| Buffering is told from a slow device by the buffered duration, and plan summaries survive the app's exit | No renderer waits; a progressive plan measures no throughput, so it lowers before its first frame only on its 20 s deadline's failure path and omits `headroom_kbps` in `plan_summary` (while still reporting `clean_played_ms`); an HLS plan's `headroom_kbps` sums segment download durations where the others take the union of receiving spans; a plan the Home button ends sends no summary; no foreground check | Roku reports only a fill percentage and segment downloads, and gives a channel no exit callback or background state (AG-390, AG-391; Android TV keeps no exit journal either) |
 | Search lists "Available to request" under the library's results: the first 12 titles of the first page, while the query is longer than one character | A fourth segment, Request, searches titles to request page by page into the same grid | Search's results are an endless grid, so nothing below them would ever show; a segment is one press from the query (assumption AG-406) |
 | The Requests hub has no See all for Discover rows (`.requestDiscoverRow` draws nothing on tvOS; Android TV has it on phones only) | A trimmed Discover row ends in See all, which opens the whole row page by page | The server pages any row since #3193, and a trimmed row otherwise hides titles the admin chose (assumption AG-402) |
 | tvOS and Android TV skip the studio, network, and genre rows | They show as rows of brand cards, and a brand opens its titles (a genre's movies) | The contract has a client draw a brand row from its brand list; the web does (assumption AG-403) |
@@ -3012,35 +3138,37 @@ bypass for certificate validation.
 
 ### 7.2 Account sign-in
 
-Sign-in leads with a code, as tvOS's does, and offers the password as the
-alternative (section 5.4). Sign-in first reads
-`GET /api/v2/system/setup`; a server that still needs its first
-administrator (`needs_setup`) gets the "This server isn't ready" screen
-(section 5.4) instead of the form. Any other answer, including an older
-server's 404, goes on:
+Sign-in leads with on-device username and password whenever the server takes
+passwords, and offers "Use your phone instead" as the alternative while
+running the device-code loop in the background for companion phone pairing
+(section 5.4). Sign-in first reads `GET /api/v2/system/setup`; a server that
+still needs its first administrator (`needs_setup`) gets the "This server
+isn't ready" screen (section 5.4) instead of the form. Any other answer,
+including an older server's 404, goes on:
 
-1. `GET /api/v2/auth/providers` lists sign-in modes, and
-   `GET /api/v2/auth/device/capability` says whether the server offers
-   sign-in with a code (`state` "available"). With a code, the screen
-   starts a device login (`POST /api/v2/auth/device/start`) and polls it
-   (`/poll`) as tvOS's `QRLoginViewModel` does: at once, then after each
-   answer's `poll_after`, or the start's `interval` when an answer gives
-   none, at least a second apart; an expired code is replaced in place for up to an hour,
-   then the screen pauses until Show a new code; failures back off from the
-   interval to 30 s, and a streak of 10 s (getting a code) or 30 s
-   (polling) shows "Can't reach", 60 s of 429s "Too many sign-in attempts",
-   while retrying goes on. The code goes on under the Companion screen,
-   whose phone confirms this code ([`companion-pairing.md`](companion-pairing.md)
-   section 5). A password sign-in stops the polling while it
-   runs and withdraws the code when it succeeds; leaving the screen, Change
-   server, or a new code withdraws the one before (`/cancel`). Back that
-   closes the app from this screen withdraws the code too, and the app
-   closes once the withdrawal answers or after 2 seconds: Roku tells an
-   app nothing as it closes. An approval
-   installs the session as a password sign-in does. When `password_login`
-   is false and there is no code, the server offers only browser sign-in,
-   which Roku does not allow: the client explains that the server
-   administrator must enable password sign-in, and stops there.
+1. `GET /api/v2/auth/providers` and `GET /api/v2/auth/device/capability` run
+   in parallel so the screen settles in one round trip and immediately reports
+   a terminal code status to companion pairing when device sign-in is
+   unavailable. When the server offers sign-in with a code (`state`
+   "available"), the screen starts a device login (`POST /api/v2/auth/device/start`)
+   and polls it (`/poll`) in the background (or in the foreground when password
+   login is disabled): at once, then after each answer's `poll_after`, or the
+   start's `interval` when an answer gives none, at least a second apart; an
+   expired code is replaced in place for up to an hour, then the screen pauses
+   until Show a new code; failures back off from the interval to 30 s, and a
+   streak of 10 s (getting a code) or 30 s (polling) shows "Can't reach", 60 s
+   of 429s "Too many sign-in attempts", while retrying goes on. The code goes
+   on under the Companion screen, whose phone confirms this code
+   ([`companion-pairing.md`](companion-pairing.md) section 5). A password
+   sign-in stops the polling while it runs and withdraws the code when it
+   succeeds; leaving the screen, Change server, or a new code withdraws the
+   one before (`/cancel`). Back that closes the app from this screen withdraws
+   the code too, and the app closes once the withdrawal answers or after 2
+   seconds: Roku tells an app nothing as it closes. An approval installs the
+   session as a password sign-in does. When `password_login` is false and
+   there is no code, the server offers only browser sign-in, which Roku does
+   not allow: the client explains that the server administrator must enable
+   password sign-in, and stops there.
 2. The username and password are entered with the Roku voice keyboard and
    posted to `POST /api/v2/auth/login`.
 3. Access and refresh tokens are written to an app-specific registry section
@@ -3309,7 +3437,20 @@ The first release consumes:
 - `GET /api/v2/catalog` with `q` for search, using `type=video_with_episodes`
   when `GET /api/v2/catalog/search/capabilities` advertises it, and `video`
   otherwise;
-- `GET /api/v2/catalog/items/{id}` for detail;
+- `GET /api/v2/catalog/items/{id}` for detail, with `library_id` when the
+  title was opened from a library page's rows or grid (that library) or
+  from a Home row whose section carries `library_id` (a row filtered to one
+  library, silo-server #5758), so the server's
+  `catalog.scope_versions_to_library` setting applies; its season and
+  episode reads send the same `library_id`. `getWatchState` is never
+  narrowed, so the page's Edition and Version menus, and Auto, offer only
+  the watch state's files that the item read (a movie) or the episode list
+  (an episode) listed, and every file when none of those can start
+  (`catalog.selection.scoped`), as the web offers its scoped item read's
+  versions. The player reads the watch state again for itself, so its own
+  Options menu, Up Next, and a Play pressed before the page's read arrives
+  (`playback.intent.chooseVersion`) still choose from every file. Titles
+  opened from a row's Explore all page or a collection page send none;
 - `GET /api/v2/catalog/box-sets?q=`, `GET /api/v2/catalog/box-sets/{id}?library_id=`,
   and `GET /api/v2/catalog/items/{id}/box-set` for movie box sets in
   Search, the box set page, and a movie page's row, when the search
@@ -3405,7 +3546,7 @@ playback keys the existing TV apps honor:
 | Setting key | Roku behavior |
 | --- | --- |
 | `player.video_skip_back_seconds`, `player.video_skip_forward_seconds` | Left/Right and Replay skip step |
-| `playback.audio_language` | Under Auto, against a server with per-codec channel ceilings, the start names no audio track, and the server resolves this setting and the track the profile chose for the series or movie, preferring a track in that language the device plays unconverted; against another server it names the version's `effective_audio_track_index`, else the track in this language the device plays best (section 9.7); a track chosen on the detail page is sent as `audio_track_index`, its position, since the watch projection gives audio tracks no ID (below) |
+| `playback.audio_language` | Before settings manifest revision 34, No preference and Original language (`x-silo-original`) are distinct. From revision 34, Original language writes null. Stored `x-silo-original` and legacy `original` select that same row. Use Profile Setting removes the device override. Under Auto, a server with per-codec channel ceilings chooses the track. Otherwise Roku uses the version's `effective_audio_track_index`, then the preferred language's best mix (section 9.7). With no matching language or an original language preference, the watch projection lacks the item's original language, so Roku ranks playable defaults, playable mixes, defaults, then other mixes without favoring English. An explicit detail pick sends `audio_track_index` because the watch projection provides no track ID. |
 | `playback.subtitle_mode`, `playback.subtitle_language`, `playback.show_forced_subtitles` | The client picks the initial subtitle track from the first plan's subtitle inventory (section 9.7) |
 | `playback.preferred_quality`, `playback.max_bitrate_kbps` | `quality_preference` and `bandwidth_cap_kbps` sent with start; the cap goes with every later start and replan too, and a quality chosen in Options replaces the preference for that title |
 | `playback.intro_skip_mode` | Skip button versus automatic skip (`playback.auto_skip_intro` is deprecated) |
@@ -3473,6 +3614,22 @@ pick, not the older answer, carries to the series' later episodes
 (assumption AG-287). The version is not
 remembered beyond the page, as on tvOS; the server's `last_file_id` makes
 the version played Auto's next time.
+
+A track the viewer picks in the player (Options, a phone's Options
+choice, or a track Roku's `*` overlay changes to, section 9.7) is
+remembered the same way, with the same bodies and key, as tvOS's and
+Android TV's players remember theirs, so the series' next episode and the
+next start of the title play it (`playback.trackPrefs`). The player sends
+the write only once a plan plays the pick, as Android TV holds its writes
+until the server commits the switch: a `track_change` the server refuses,
+or answers with another track, is not remembered, and neither is any track
+the player chose by itself (the preferences' subtitle after the first plan,
+a caption-mode follow, a recovery). A subtitle downloaded during playback,
+which the version does not list, is not remembered. Writes go under
+Detail's owner, in the same lines, so a write outlives the player; a phone's
+borrowed profile keeps them under the player's owner, fenced to that
+profile. The page the player leaves to then starts its Audio and Subtitles
+choices again from what the server remembers, keeping the version.
 
 ## 9. Playback protocol v3 over `/api/v2`
 
@@ -3556,8 +3713,9 @@ no per-build or per-cohort switches (decision D-7 of
   `client_dv8_base_layer_fallback_v1` with `dv8_base_layer_compatibility_ids:
   [1]`, so a P8.1 original plays as its HDR10 base layer, and only when the
   capabilities document's `features` lists
-  `dv8_base_layer_compatibility_ids_v1`: a server without it ignores the list
-  and would also admit ID 2 (SDR) and ID 4 (HLG) sources, neither tested.
+  `dv8_base_layer_compatibility_ids_v1`: a server without it rejects the list
+  as an unknown member, and the claim alone would also admit ID 2 (SDR) and
+  ID 4 (HLG) sources, neither tested.
 
 Hardware run 30 played one example of each claim the Ultra makes, not every
 format and bound: Dolby Vision P8.1 as a TS copy remux decoded, but its colour
@@ -3814,10 +3972,13 @@ ignored `PlayStart`. The seek forward to the start then landed 4.4 and
 6.9 s in ("the seek to the start did not land"). Once, after a rebuffer,
 the node also jumped back about 9 s by itself. A Watch Party's correction
 reload no longer uses the lead-in (watch-party.md section 7.5). Ordinary
-seeks on a copy remux, a party's late join and barrier, and a resume keep
-it, unchanged, until device runs on that remux show what to do there: a
-longer hold before assignment, a forward seek retried, or the server's
-`#EXT-X-START` or complete playlist.
+seeks on a copy remux to 10 s or more, a party's late join and barrier
+there, and a resume's recovery keep it, until device runs on that remux
+show what to do there. Under 10 s, section 5.7 drops the hold and plays a
+late start on, since Roku joins a stream from 0 up to about 10 s in
+(spike A1). The options are a longer hold before assignment, a forward
+seek retried, or the server's complete playlist (Roku ignores
+`#EXT-X-START` on a growing playlist, spike A1; section 5.7).
 
 A media failure that arrives while a replan is in flight waits for that
 replan's answer, which may retire the failed transport. A new plan replaces
@@ -3920,12 +4081,54 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   otherwise, and on a second 20 s, the failure path runs.
 - `buffering_quality_v1` and its fields go only to a server that
   advertises it, and `plan_summary` only to one with
-  `playback_plan_summary_v1`.
+  `playback_plan_summary_v1`. When the server also advertises
+  `connection_recovery_v1` (in `/api/v2/playback/capabilities` `features` or
+  a playback decision's `server_features`), `plan_summary.diagnostics` adds
+  `clean_played_ms` and, once it reaches `120000`, `headroom_kbps`.
+  `clean_played_ms` is continuous playing time since the latest of plan
+  adoption, a counted `>= 1000 ms` stall, a pause (playing again opens a new
+  window; finishing the content is not one), and an outage's start (`0` if a counted stall is in progress when
+  the plan ends). `headroom_kbps` comes from HLS `downloadedSegment` reports
+  in that window, whose tallies start again at the same points: the higher
+  of the sustained rate over `>= 1000 ms` segments (when at least `1000 ms`
+  accumulated) and `floor(0.4 * bytes * 8 / ms)` over the segments of
+  `>= 256 KiB` whose own `DownloadDuration` is `>= 10 ms`, once at least 8
+  of them took `>= 100 ms` in total (summed, where other clients take the
+  union of receiving spans; the total is required, never raised to it).
+  Each is clamped to `100..1,000,000` kbps and omitted below `100` kbps;
+  progressive plans have no segment reports and omit `headroom_kbps`
+  (`docs/buffering-quality.md` section 4.5).
+- The ending plan's `plan_summary` is sent before the next start. ApiTask
+  holds every `POST /api/v2/playback/start` and
+  `GET /api/v2/playback/connection` while a `plan_summary` sent before it is
+  in flight, at most `1000 ms`, then sends it whatever the summary's fate;
+  nothing else waits. When the player sends a `plan_summary` carrying
+  `headroom_kbps` for the Roku's own identity, `connectionRecovery()`
+  replaces a held settled probe or unsent result that predates the clean
+  window, sits below `bandwidth_probe_target_kbps` when known, and is
+  outgrown by `headroom_kbps >= ceil(probe.kbps * 1.25)` with the reading
+  the server records for it (a lower bound at `headroom_kbps` measured now),
+  so the next start never sends the slow one. Later
+  connection reads are adopted as the server answers them. Connection
+  checks also run when playback exits after a constrained session (the
+  adopted connection carries `learned_limit` or `retest_after`, or any
+  loaded plan carried `playback_plan.bandwidth_limit`, tracked in
+  `m.conn.planConstrained` separately from server reads until playback exit
+  consumes it) and when a `retest_after` wakeup timer fires. `retest_after`
+  overrides `provesLink` in both directions (suppressing automatic probes
+  before `retest_after` and making a quick probe due at or after
+  `retest_after` even while a settled probe is still current). The wakeup
+  timer (`m.connWakeTimer`) is gated on `connection_speed_v1` (with
+  `bandwidth_probe_url`), `bandwidth_probe_location_v1`, and
+  `bandwidth_probe_automatic`, defers across the 60 s post-playback-start
+  cooldown (`CONNECTION_AFTER_PLAYBACK_MS`) to the later of `retest_after`
+  and cooldown expiry, and re-arms after reads or finished tests whenever
+  `retest_after` remains pending (`docs/buffering-quality.md` section 5.4).
 - Audio and subtitle selection send `selected_tracks.audio` or
   `selected_tracks.subtitle` as `{id, index}` in a `track_change` replan. `id`
   is the inventory's track identity and is required; `index` is sent only when
-  the inventory provides one. The client never derives combined subtitle
-  ordinals.
+  the inventory provides one. A `track_change` never derives a combined
+  subtitle ordinal; only a start does, from the watch projection (below).
 - Neither the watch projection nor the plan gives audio tracks an `id`, so an
   audio change names the track by the server's address for it,
   `file:{effective_media_file_id}:audio:{index}` (playback protocol section
@@ -3950,6 +4153,16 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   subtitle means subtitles off, or, while another `track_change` is in
   flight or waiting, the member that one asks for: an audio and a subtitle
   chosen before either's plan arrives are both requested.
+- On an original (`original_http`, an MKV or MP4 the server sends as it
+  is), Roku plays the audio track in the device's preferred audio
+  language, not the container's default track, while the server plans an
+  original only when the plan's track is that default (the client does not
+  claim `client_selected_audio_track_v1`). At the content's first frame the
+  player selects the plan's track in `Video.availableAudioTracks`. Roku's
+  `Track` is the container's track number, which the watch projection does
+  not give, so the track is found by language, and only when no other track
+  on either list has that language; otherwise Roku's pick stands
+  (assumption AG-663).
 - A track or quality change the viewer asked for that the server refuses
   leaves the plan playing as it was, and a notice says so ("Can't switch to
   that track.", "Can't switch to that quality."). A `track_change` the
@@ -3971,15 +4184,46 @@ original 0.6 s before its first frame, to `decoder_no_output`.
 - The first release does not claim client-side audio selection within an
   original file; the server may choose a remux that makes selection
   deterministic.
-- The watch projection gives subtitles no combined ordinal, so a start names
-  a subtitle only when Detail picked one, or started on the one the profile
-  chose on the item (section 5.6). Otherwise, Detail's Auto included, the
-  client applies the subtitle preferences (section 8.5) to the first plan's
-  inventory against the audio that plan plays, as Android TV's player does,
-  and sends a `track_change` when the result differs from the plan's.
-  Detail's Off starts with no subtitle. Detail's readout predicts that
-  choice with the same rules over the version's tracks, which can differ
-  from the plan's inventory when the server adds or leaves out a track.
+- A start names Auto's subtitle, as the web app, Apple's players (iOS,
+  tvOS, macOS), and Android TV's launches from the detail screen do (web
+  `watchRouteHelpers.ts`, Apple `PlaybackSessionBridge`
+  `initialProtocolV3SubtitleIntent`, Android TV
+  `TvPlaybackFormatting.subtitleLaunchSelection`). This reverses the
+  earlier decision to name none and let the first plan choose (assumptions
+  AG-69 and AG-105, revised by AG-662). Under Detail's Auto, or a start
+  without picks (a deep link or a phone's launch), the client
+  applies the subtitle preferences (section 8.5) to the watch projection's
+  `subtitle_tracks`, against the audio the start expects to play, and
+  sends the result as `subtitle_track_index` on `POST
+  /api/v2/playback/start`, so the first plan already carries it. On a copy
+  remux that saves the reload a `track_change` after the first plan used
+  to cost (section 5.7). The index is the server's combined ordinal:
+  external files first, then embedded tracks, each in the projection's
+  order (silo-server `classifySubtitleIndexV3`); downloaded subtitles come
+  after both and are not in the projection. The start names only a text
+  track, in a codec the server shows as text (silo-server
+  `isTextSubtitleV3`): any other, teletext included, the server can only
+  burn in or refuse, and the first plan decides it, so that captions Off
+  can set it aside. It never names a track the server refused for that
+  file this session. If the server answers the start with a terminal
+  whose reason starts with `subtitle_`, the client starts again once
+  without it, and notes the track as refused unless the terminal is
+  retryable. Detail's pick still names its own ordinal, and Detail's
+  Off names none. The first plan's inventory still decides: the client
+  applies the preferences to it, against the audio that plan plays, and
+  sends a `track_change` only when the result differs from the plan's (a
+  burn-in, a downloaded subtitle, another version, or preferences that
+  changed meanwhile). Detail's readout predicts that choice with the same
+  rules over the version's tracks, which can differ from the plan's
+  inventory when the server adds or leaves out a track.
+  The ordinal reads each row's `external` flag. silo-server builds the
+  projection's rows from the file record (`buildVersionSubtitleTracks`):
+  the embedded tracks, each copying the flag stored on it, then the
+  external files with `external: true`. Its scanner never sets that flag
+  on an embedded track, so every embedded row reads `false`. If one ever
+  read `true`, the start would name another track, and the first plan's
+  check would move it to Auto's choice with one `track_change`, as every
+  start did before.
 - Options' Captions rows write Roku's `Video.globalCaptionMode`: Off, On, On
   replay (`"Instant replay"`), and, on Roku TVs (`GetModelType()` is `"TV"`),
   On mute (`"When mute"`). Choosing a subtitle track turns captions On when
@@ -4082,8 +4326,12 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   first in the content's `SubtitleTracks`, so Roku's own pick by the
   caption language, before it lists the tracks, matches it. Content waits
   for its selected sidecar (the viewer's pick or Auto's) while it
-  downloads or converts, up to 10 seconds, and 1 second for the others;
-  meanwhile the `Video` node plays nothing and the busy capsule says
+  downloads or converts, up to 10 seconds, and 1 second for the others,
+  except on a growing copy remux, which waits for none of the others: the
+  playlist grows while the content waits, and the longer it is at Roku's
+  first read, the further in Roku joins it, up to about 10 s (section
+  5.7). While content waits, the `Video` node plays nothing and the busy
+  capsule says
   "Loading subtitles…". Played on, the content before it would play again
   from where the new plan starts, and stopped seconds later it may be
   stopping while Roku opens it: on hardware run 24 the late reload below
@@ -4092,7 +4340,11 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   ASS sidecar was ready 7.8–8.3 seconds after the plan. Past the 10
   seconds, as for a first extraction of embedded text (21.8 to about 65
   seconds), the content plays without the sidecar while it downloads
-  (assumption AG-219). The selected sidecar downloads in a lane of its
+  (assumption AG-219). Options lists the plan's inventory, not the
+  content's sidecars, so another sidecar that is ready only after the
+  content was built still appears there, with no reload; choosing it
+  reloads at the position, as for any sidecar the content does not carry
+  (above). The selected sidecar downloads in a lane of its
   own, and the others take turns in a second one, so a selected track the
   server is still extracting holds none of them up, and at most two of
   ApiTask's transfers go to sidecars. Each download has 120 seconds. The
@@ -4494,10 +4746,20 @@ Android TV and tvOS send diagnostics reports to Silo Diagnostics
 collector) under the client-diagnostics v1 contract. Roku does the same,
 with `platform` `roku` (section 14), hosted only:
 
+- **Profiles.** Only a signed in profile with an explicit `is_child: false`
+  in the latest profile list fetched for this account session can record
+  logs, receive a crash prompt or send a report. A saved list alone cannot
+  enable diagnostics. Borrowed SiloControl sessions suspend all three.
+  Main consumes the previous
+  launch's adult marker in both the registry and `cachefs:` before the
+  scene starts. ApiTask updates both before publishing a profile change.
+  If either is missing, reports exclude the previous exit and logs. Roku's
+  console can span profiles, so reports omit its text.
 - **The log.** Every `log.*` call, at every level and in release builds
   too, is posted from its thread to the render thread on an
   `roRenderThreadQueue`, without a rendezvous (`source/util/log.bs`).
-  AppScene hands the calls to `DiagnosticsTask` every half second, at once
+  AppScene discards calls outside adult sessions and hands the rest to
+  `DiagnosticsTask` every half second, at once
   for a warning or an error (`components/AppSceneDiagnostics.bs`). The Task
   writes them as contract lines (`source/diagnostics/line.bs`): the
   category follows the tag, registered fields become `attrs` with their
@@ -4523,7 +4785,8 @@ with `platform` `roku` (section 14), hosted only:
   request with its method, path, status, duration, and outcome; each screen
   shown and its route; the player's `Video` states, downloaded segments
   (timing, size, bitrate; never the URL), and buffering start and end; how
-  the last launch ended (`roAppManager.GetLastExitInfo`, Roku OS 13); the
+  the last launch ended when an adult was active at exit
+  (`roAppManager.GetLastExitInfo`, Roku OS 13); the
   launch's app, OS, and model; platform events; and a heartbeat with memory
   use every minute.
 - **Reports.** Settings > Diagnostics (section 5.8.1) sends a report after
@@ -4536,8 +4799,8 @@ with `platform` `roku` (section 14), hosted only:
   `exit_info`, `provenance` `post_restart`). Each report holds
   `manifest.json`, `device.json` (model, display, HDR, codec and audio
   support, memory, locale, network type; no serial, advertising ID, device
-  name, or network name), and `logs.jsonl` with this launch's and the last
-  launch's lines.
+  name, or network name), and `logs.jsonl` with this launch's adult lines
+  and the previous launch's adult lines when both markers were present.
 - **Transport.** `DiagnosticsTask` checks the collector's capabilities
   (`collector_id` and notice version), registers a pseudonymous installation
   once (`POST /v1/installations`; no Silo credential or header goes to the
@@ -4546,8 +4809,10 @@ with `platform` `roku` (section 14), hosted only:
   member of stored deflate blocks, since Roku has no compressor
   (`source/diagnostics/bundle.bs`); the collector inflates it like any
   other. Its own registry section (`silo.diagnostics`, 1 KB) keeps the
-  installation credential, the last five reports for Delete Sent Reports,
-  and the last exit already reported or declined. Development builds take
+  installation credential, up to five report IDs for Delete Sent Reports
+  (including requests that started but lost the reply), and the last exit already
+  reported or declined. Deletion uses the installation credential and
+  works without an adult profile. Development builds take
   `diagnosticsCollector`, `diagnosticsSend`, and `diagnosticsCrash` ECP
   parameters ([`development.md`](development.md)).
 - **Hardware, 2026-10-31 (TCL 55R625, Roku OS 15.3.4).** Reports from

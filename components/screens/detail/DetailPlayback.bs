@@ -1,6 +1,8 @@
 import "pkg:/source/api/client.bs"
+import "pkg:/source/api/session.bs"
 import "pkg:/source/catalog/actions.bs"
 import "pkg:/source/catalog/choice.bs"
+import "pkg:/source/catalog/episodeRange.bs"
 import "pkg:/source/catalog/requests.bs"
 import "pkg:/source/catalog/series.bs"
 import "pkg:/source/nav/client.bs"
@@ -18,6 +20,20 @@ import "pkg:/source/util/log.bs"
 ' AppScene's router (catalog.request.savePreference).
 const PREFERENCE_OWNER = "trackPreferences"
 
+' The subtitles a server refused this session (playback.refusedSubtitles),
+' which the player notes.
+function refusedSubtitles() as Dynamic
+    if m.global.hasField("refusedSubtitles") then return m.global.refusedSubtitles
+    return invalid
+end function
+
+' The signed-in server's origin, which refusedSubtitles' keys name.
+function sessionOrigin() as String
+    session = api.session.current()
+    if not util.isObject(session) then return ""
+    return util.text(session.origin)
+end function
+
 ' Rebuilds the row and the readout for the target and the selection read for
 ' it. Play keeps one width on movies and series alike, so the buttons after
 ' it stay put as the episode changes (spec section 5.6). The selectors say
@@ -25,7 +41,7 @@ const PREFERENCE_OWNER = "trackPreferences"
 sub updateActions()
     selection = currentSelection()
     values = {}
-    if selection <> invalid then values = catalog.choice.readout(selection, m.choice, m.copy)
+    if selection <> invalid then values = catalog.choice.readout(selection, m.choice, m.copy, refusedSubtitles(), sessionOrigin())
     items = catalog.actions.row(m.target, catalog.choice.enabled(selection, m.choice), m.copy, personalButtons())
     for each item in items
         if values.DoesExist(item.key) then item.speech = item.label + ", " + values[item.key]
@@ -90,6 +106,7 @@ sub seedChoice(selection as Object)
     if m.quality = invalid then return
     m.choice = catalog.choice.initial(selection, m.quality)
     m.seeded = true
+    m.reseedTracks = invalid
     seedAudio()
     readAudioPreference(selection.key)
 end sub
@@ -106,13 +123,29 @@ sub loadWatch(id as String, afterPlayback as Boolean)
         cancelKind(kind)
     end if
     finished = afterPlayback and m.playing <> invalid and util.isTrue(m.playing.finished)
-    send(catalog.request.watch(id), { kind: kind, id: id, afterPlayback: afterPlayback, finished: finished, tag: readTag("watch|" + id) })
+    send(catalog.request.watch(id, versionScope(id)), { kind: kind, id: id, afterPlayback: afterPlayback, finished: finished, tag: readTag("watch|" + id) })
 end sub
+
+' The files a page opened in a library offers for id, from reads sent with
+' that library_id: a movie's own item read (catalog.detail.fromItem), or an
+' episode's card on the rail (catalog.cards.fromEpisode), or for an episode
+' folded into a card's video, that card's. invalid without a library, or
+' for an item the page has not read that way, such as an episode Up Next
+' reached in a season the page does not list, whose menus offer every file.
+function versionScope(id as String) as Dynamic
+    if m.libraryId = "" then return invalid
+    if m.detail <> invalid and not m.series and (m.detail.id = id or m.detail.playId = id) then return m.detail.fileIds
+    at = catalog.episodeRange.cardIndex(m.railItems, id)
+    if at >= 0 then return m.railItems[at].fileIds
+    return invalid
+end function
 
 ' A first read starts the target's choice (seedChoice), once the quality
 ' preference is read too. A read after the player closed keeps
 ' what the viewer chose, as tvOS's selectors outlive its player, where the
-' item still has it (catalog.choice.withVersion).
+' item still has it (catalog.choice.withVersion); after a player that
+' remembered a track the viewer picked in it, the Audio and Subtitles
+' choices start again from what the server now remembers (reseedTracks).
 sub onWatch(entry as Object, result as Object)
     if result.ok <> true then return
     if entry.afterPlayback and advanceAfterPlayback(entry.id, entry.finished) then return
@@ -120,16 +153,38 @@ sub onWatch(entry as Object, result as Object)
     kept = currentSelection() <> invalid
     m.watch = result.body
     keepPendingWatched(m.watch)
+    ' A folded episode's watched flag follows its own watch state.
+    if m.folded <> invalid and m.folded.id = entry.id then describeShown()
     m.target.resumeSeconds = m.watch.resumeSeconds
     selection = m.watch.selection
     if selection <> invalid
         if kept
             m.choice = catalog.choice.withVersion(selection, m.choice, catalog.choice.versionValue(selection, m.choice))
+            if entry.afterPlayback and util.isObject(m.reseedTracks) then reseedTracks(selection)
         else
             seedChoice(selection)
         end if
     end if
     updateActions()
+end sub
+
+' The player remembered a track the viewer picked in it, newer than the
+' page's choices: Audio and Subtitles start again as a first read starts
+' them, keeping the version, on the subtitle the read projection names and
+' the audio track read again (readAudioPreference). A track the viewer
+' picked on the page since the player closed is newer still, and stays
+' (onPicked clears its member of m.reseedTracks).
+sub reseedTracks(selection as Object)
+    wanted = m.reseedTracks
+    m.reseedTracks = invalid
+    if util.isTrue(wanted.subtitle)
+        m.choice.subtitle = catalog.choice.versionOf(selection, m.choice).subtitleSeed
+        m.choice.cleared = false
+    end if
+    if util.isTrue(wanted.audio)
+        m.choice.audio = playback.tracks.AUTO
+        readAudioPreference(selection.key)
+    end if
 end sub
 
 ' The audio track the profile chose for this series or movie, read once per
@@ -277,12 +332,14 @@ sub onPicked()
     else if m.pickerKey = catalog.action.AUDIO
         if picked = m.choice.audio then return
         m.choice.audio = picked
+        if util.isObject(m.reseedTracks) then m.reseedTracks.audio = false
         cancelKind("audioPreference")
         m.audioPreference = catalog.choice.rememberedAudio(selection, m.choice)
         sendPreference("audio", catalog.choice.preferenceWrite(selection, m.choice, "audio"), picked = playback.tracks.AUTO)
     else
         if picked = m.choice.subtitle then return
         m.choice.subtitle = picked
+        if util.isObject(m.reseedTracks) then m.reseedTracks.subtitle = false
         m.choice.cleared = picked = playback.tracks.AUTO
         sendPreference("subtitle", catalog.choice.preferenceWrite(selection, m.choice, "subtitle"), m.choice.cleared)
     end if
@@ -352,6 +409,15 @@ end sub
 ' episode this playback finished, so a rewatch stopped partway keeps its
 ' episode although the server already counts it watched (spec section 5.6).
 sub returnFromPlayer(played as Dynamic)
+    ' The audio track is read again behind the player's write to its key
+    ' (catalog.request.audioPreference); the subtitle comes with the
+    ' projection read after playback.
+    if util.isObject(played) and util.isTrue(played.tracksSaved)
+        m.reseedTracks = { audio: true, subtitle: true }
+        m.preferenceKey = ""
+        m.audioPreference = invalid
+    end if
+    if m.series then resetEpisodeTab()
     last = playedItemId(played)
     if m.playing <> invalid and last <> ""
         chained = last <> m.playing.contentId
@@ -368,11 +434,12 @@ function playedItemId(played as Dynamic) as String
     return util.text(played.contentId)
 end function
 
-' Makes the chain's last episode active: at once when its season's episodes
+' Makes the chain's last episode active (the card whose video folds it,
+' for a folded episode): at once when its season's episodes
 ' are read, else once they arrive, which the refresh waits for
 ' (refreshOnLoad). True when the refresh can go now.
 function selectPlayed(id as String, season as Integer) as Boolean
-    at = catalog.series.indexOf(m.railItems, id)
+    at = catalog.episodeRange.cardIndex(m.railItems, id)
     if at >= 0
         setActive(at, true, false)
         if m.railAttached then m.rail.callFunc("jumpTo", at, false)
@@ -431,11 +498,15 @@ end sub
 ' viewer who has moved along the rail. True when the active episode moved.
 function advanceAfterPlayback(id as String, finished as Boolean) as Boolean
     if not finished or not m.series then return false
-    at = catalog.series.indexOf(m.railItems, id)
+    ' A folded episode opened directly (showFolded) hands it on from the
+    ' card whose video played it, as that card would.
+    at = catalog.episodeRange.cardIndex(m.railItems, id)
     if at < 0 or at <> m.activeIndex then return false
     nextIndex = catalog.series.successor(m.railItems, at, m.seasonRollups)
     if nextIndex < 0
-        findSuccessor(id, m.railItems[at].seasonNumber)
+        ' Keyed by what Play plays now (onSuccessor): the card, when the
+        ' player chained into an episode folded into it (selectPlayed).
+        findSuccessor(m.target.contentId, m.railItems[at].seasonNumber)
         return false
     end if
     setActive(nextIndex, true, false)

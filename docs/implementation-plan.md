@@ -972,11 +972,11 @@ only from Settings or the prompt after a crash.
 | `brighterscript-formatter` | 1.8.4 | Format check |
 | `rooibos-roku` | 5.17.0 | Unit tests |
 | `brs-node`, `brs-scenegraph` | 2.6.1, 0.6.1, Node 22 | Headless runner (not release evidence) |
-| `sca-cmd` | 15.0.3, sha256-pinned | Static Analysis |
+| `sca-cmd` | 16.1.0, sha256-pinned, Java 25 | Static Analysis |
 | `roku-test-automation` | 2.2.x | On-device journeys from Milestone 2 |
 | Roku Resource Monitor, Perfetto, port 8080/ECP queries | — | Memory, texture, rendezvous, frame-rate, latency |
 
-**Per-PR CI** (GitHub Actions, Ubuntu, Node 22, Java 21): `npm ci`; `bsc` with
+**Per-PR CI** (GitHub Actions, Ubuntu, Node 22, Java 25): `npm ci`; `bsc` with
 bslint; `bsfmt --check`; the production zip and the 3.5 MB budget;
 `scripts/sca.sh` on `out/staging`, failing on errors and on any
 `monitoring`-category warning; `scripts/test-headless.sh`, which fails unless
@@ -991,8 +991,8 @@ number.
 **`sca-cmd` supply:** the pinned zip comes from a mirror the maintainers choose
 before M0-3 merges (it is Apache-2.0), cached in CI. On a cache miss with a changed
 upstream hash the job fails with a "bump the pin" instruction; it never falls back
-to the live tool silently. A weekly job runs the live `sca-cmd` and flags a hash
-change.
+to the live tool silently. A weekly job downloads the live `sca-cmd` and flags a
+hash change; it does not run the tool.
 
 **Headless limits:** under brs-node async `roUrlTransfer` is synchronous, memory
 events and `roRenderThreadQueue` are absent or unverified, and `@SGNode` suites can
@@ -1202,7 +1202,7 @@ behaviour behind each was traced on `origin/main` on 2026-10-21.
 | S-8 | Variant-aware DTS matching (core, HD MA, DTS:X) with a channel ceiling | Prerequisite for G9 | Medium |
 | S-5 | Pin the HEVC transcode output level so level-bounded clients can receive HEVC | HEVC rather than H.264 transcodes | Medium |
 | S-2 | Server-side Dolby Vision P7 → P8.1 conversion | P7 titles in DV instead of HDR10 | Medium |
-| S-19 | Scope `client_dv8_base_layer_fallback_v1` to the compatibility IDs the client names | P8.4 as its HLG base layer on a DV output without giving up the P8.1 DV remux | Medium if H3 fails for ID 4 |
+| S-19 | Scope `client_dv8_base_layer_fallback_v1` to the compatibility IDs the client names | P8.4 as its HLG base layer on a DV output without giving up the P8.1 DV remux | In review (Silo-Server/silo-server#5760); the client sends ID 1 only (AG-171) |
 | S-16 | A narrower trickplay sheet variant (fewer columns or 160–200 px tiles) | Needed if H20 fails on low-end devices | Medium if H20 fails |
 | S-17 | Trickplay on by default for new libraries, or clear setup guidance | Criterion 4.7 on real installs | Low (decision D-5) |
 | S-14 | HLS-remux and transcode playback-plan fixtures in `contracts/api/v2/fixtures/` | Client contract tests | Low |
@@ -1247,7 +1247,7 @@ records the answers and the assumptions made since.
 | --- | --- |
 | Media authentication | **Decided (D-1):** support proxy nodes through signed-URL mode (section 6.4) |
 | Resolution bound | **Decided (D-2):** decoder limit where possible, so 4K SDR originals play on 1080p outputs |
-| Dolby Vision | **Decided (D-3):** HLS copy remux under G5 with device-side DV evidence; P8.4 and P8.2 transcode to SDR until H3 passes their compatibility IDs; the base-layer claim only on outputs without DV |
+| Dolby Vision | **Decided (D-3):** HLS copy remux under G5 with device-side DV evidence; P8.4 and P8.2 transcode to SDR until H3 passes their compatibility IDs; the base-layer claim for ID 1 on every HDR10 output, with or without DV (P8 itself is never claimed), and only when the server advertises `dv8_base_layer_compatibility_ids_v1` |
 | Deep link when the last profile is a child | **Decided (D-4):** use the most recent non-child profile and play, as Roku's text reads; skip PIN-locked profiles until Roku rules on PIN prompts. The trade-off: a household whose adult profile has no PIN can reach adult titles through Roku search |
 | Trickplay when a server has none | **Decided (D-5):** the server provides trickplay; files without sheets show time only with an explanation; Roku is asked, but release does not wait |
 | App-rendered captions if native subtitle paths fail H14 | Open: do not adopt silently; decide with the H14 results, since it gives up Roku's caption styles |

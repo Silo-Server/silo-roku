@@ -45,6 +45,9 @@ import "pkg:/source/playback/options.bs"
 ' A start adds decision, bodyText, and context; a replan decision and
 ' bodyText; outputContext outputContextId. Requests built here run on the
 ' playback lane with no owner, so the player's teardown never cancels them.
+' A start waits for the plan_summary route events sent before it, at most a
+' second (api.scheduler's afterSummary), so the server reads the ended
+' plan's headroom before it plans the next one.
 '
 ' Bodies: a command with bodyText is sent byte for byte under the same
 ' identifiers. Otherwise the body is built here once, from this start's probe
@@ -116,7 +119,7 @@ namespace playback.worker
         if op = "start" then return startPlayback(state, input, env)
         if op = "replan" then return replan(state, input, env)
         if op = "progress" then return postProgress(state, input, env)
-        if op = "routeEvent" then return [submit(build(state, { method: "POST", path: ROUTE_EVENTS_PATH, bodyText: FormatJson(command.body), fence: command.fence }, { kind: "routeEvent", input: input }))]
+        if op = "routeEvent" then return [submit(build(state, { method: "POST", path: ROUTE_EVENTS_PATH, bodyText: FormatJson(command.body), fence: command.fence, summary: isSummary(command) }, { kind: "routeEvent", input: input }))]
         return [reply(answer(input, "rejected", 0))]
     end function
 
@@ -342,6 +345,7 @@ namespace playback.worker
         if util.isNumber(command.bandwidth_cap_kbps) then body.bandwidth_cap_kbps = command.bandwidth_cap_kbps
         playback.capabilities.gateBuffering(body, caps.features)
         context = { installationId: caps.installationId, features: caps.features, multichannelAac: probe.audio.multichannelAac, outputContextId: probe.outputContextId }
+        if util.isNumber(tracks.autoSubtitleIndex) then context.autoSubtitleIndex = tracks.autoSubtitleIndex
         remember(state, request.playbackAttemptId, context)
         return [logged("debug", "start body", startFields(body)), submit(startRequest(state, input, FormatJson(body), context))]
     end function
@@ -360,11 +364,14 @@ namespace playback.worker
         return { present: names.Join(","), absent: absent.Join(",") }
     end function
 
-    ' The tracks a start names, as { audio, subtitle } for the serializer. A
-    ' new attempt for the same viewing (a restart) names the server's
-    ' selected_tracks. A first start names the detail page's choices (the
-    ' intent's audioIndex and subtitleIndex, server ordinals,
-    ' playback.options.initialTracks). Without Detail's audio (Auto), a server
+    ' The tracks a start names, as { audio, subtitle, autoSubtitleIndex } for
+    ' the serializer. A new attempt for the same viewing (a restart) names the
+    ' server's selected_tracks. A first start names the detail page's choices
+    ' (the intent's audioIndex and subtitleIndex, server ordinals,
+    ' playback.options.initialTracks); when Auto subtitle specs are carried
+    ' (intent.autoSubtitle), resolves non-burn-in text tracks up front against
+    ' the expected audio (playback.options.startSubtitle) and notes the ordinal
+    ' in autoSubtitleIndex so a subtitle_* refusal on start retries cleanly. Without Detail's audio (Auto), a server
     ' with per-codec channel ceilings gets none: it resolves the profile's
     ' audio preference and the series' remembered track, then prefers a
     ' same-language track this start's capabilities play unconverted (an
@@ -404,12 +411,23 @@ namespace playback.worker
             end if
         end if
         if chosen <> invalid then out.audio = { index: chosen.index, codec: chosen.codec, channels: chosen.channels }
-        if util.isNumber(intent.subtitleIndex) and intent.subtitleIndex >= 0 then out.subtitle = { index: Int(intent.subtitleIndex) }
+        if util.isNumber(intent.subtitleIndex) and intent.subtitleIndex >= 0
+            out.subtitle = { index: Int(intent.subtitleIndex) }
+        else if util.isObject(intent.autoSubtitle)
+            audioIndex = -1
+            if chosen <> invalid then audioIndex = chosen.index
+            expectedAudio = playback.options.expectedAudioIndex(intent.audioTracks, intent.effectiveAudioIndex, audioIndex, { codecs: codecs, multichannelAac: multichannelAac })
+            subIndex = playback.options.startSubtitle(intent.autoSubtitle, intent.audioTracks, expectedAudio)
+            if subIndex >= 0
+                out.subtitle = { index: subIndex }
+                out.autoSubtitleIndex = subIndex
+            end if
+        end if
         return out
     end function
 
     function startRequest(state as Object, input as Object, bodyText as String, context as Dynamic) as Object
-        request = build(state, { method: "POST", path: START_PATH, bodyText: bodyText, fence: input.command.fence }, { kind: "start", input: input, bodyText: bodyText, context: context })
+        request = build(state, { method: "POST", path: START_PATH, bodyText: bodyText, fence: input.command.fence, afterSummary: true }, { kind: "start", input: input, bodyText: bodyText, context: context })
         trackStart(state, input, bodyText, context, request.requestId)
         return request
     end function
@@ -499,7 +517,7 @@ namespace playback.worker
         for each entry in state.starts
             if awaitsReplay(entry) and env.now >= entry.retryAt
                 input = { requestId: "", owner: "", command: { fence: entry.fence, playback_attempt_id: entry.attemptId } }
-                request = build(state, { method: "POST", path: START_PATH, bodyText: entry.bodyText, fence: entry.fence }, { kind: "start", input: input, bodyText: entry.bodyText, context: invalid, orphan: true })
+                request = build(state, { method: "POST", path: START_PATH, bodyText: entry.bodyText, fence: entry.fence, afterSummary: true }, { kind: "start", input: input, bodyText: entry.bodyText, context: invalid, orphan: true })
                 entry.requestId = request.requestId
                 entry.retryAt = invalid
                 decisions.Push(submit(request))
@@ -906,6 +924,12 @@ namespace playback.worker
 
     function submit(request as Object) as Object
         return { kind: "submit", request: request }
+    end function
+
+    ' Whether a routeEvent command is a plan_summary, which starts and
+    ' connection reads wait for (api.scheduler's summary).
+    function isSummary(command as Object) as Boolean
+        return util.isObject(command.body) and util.text(command.body.event) = "plan_summary"
     end function
 
     function reply(result as Object) as Object

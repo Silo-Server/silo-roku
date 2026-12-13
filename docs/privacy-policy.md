@@ -18,12 +18,20 @@ server. Silo is self-hosted: you, or someone you trust, run the server, and
 you type its address into the app.
 
 - The app sends your sign-in details, what you browse and search for, and
-  what you watch **only to the Silo server you entered**, and to the media and
-  image hosts that server tells it to use.
+  what you watch **only to the Silo server you entered** (or the public Silo
+  demo server at `https://demo.siloserver.org` if you choose **Try the demo**),
+  and to the media and image hosts that server tells it to use.
+- While the server setup screen is open, the app listens for Silo servers
+  advertised on your local Wi‑Fi network (`_silo._tcp.local`) and makes
+  unauthenticated identity and server-name checks only to private/link-local
+  IPv4 addresses on your LAN before you pick a server; it sends no account
+  credentials during discovery.
 - The app sends nothing to the Silo project, to [the publisher], or to any
-  other company, except a diagnostics report when you choose to send one
-  (see "To Silo Diagnostics" below). It contains no analytics, advertising,
-  or tracking software, and it never sends a report on its own.
+  other company, except when you choose **Try the demo** (which signs in to the
+  shared demo account on `https://demo.siloserver.org` with an ordinary session
+  that lasts until you sign out or it expires) or choose to send a diagnostics
+  report (see "To Silo Diagnostics" below). It contains no analytics,
+  advertising, or tracking software, and it never sends a report on its own.
 - On the Roku device the app keeps the addresses of the servers you saved, a
   random installation ID, and the sign-in tokens each server issued. It never stores your
   password or PIN. Signing out removes the tokens at once, even when the
@@ -179,8 +187,11 @@ contains. Choosing Don't Send, or Back, sends nothing.
 - It contains no analytics, advertising, or tracking software, and sends
   nothing to the publisher or any third party except a diagnostics report
   you choose to send.
-- It does not read the Roku advertising ID, the device serial number, or your
-  Roku account details, and it uses no Roku billing.
+- It does not read the Roku advertising ID or the device serial number, and it
+  uses no Roku billing. During on-device sign-in, Roku's Request for Information
+  prompt may ask whether to pre-fill your Roku account email into the sign-in
+  form; if you approve it, the address is kept only in memory in the form and
+  sent only to the Silo server you choose to sign in to.
 - It attaches your sign-in token and profile details only to requests
   addressed to the server you entered, never to a proxy node or image host.
   Roku follows a server's redirects on its own, so a server set up to

@@ -19,11 +19,14 @@ import "pkg:/source/playback/options.bs"
 import "pkg:/source/playback/chapters.bs"
 import "pkg:/source/playback/player.bs"
 import "pkg:/source/playback/preferences.bs"
+import "pkg:/source/playback/preferencesCache.bs"
+import "pkg:/source/playback/refusedSubtitles.bs"
 import "pkg:/source/playback/session.bs"
 import "pkg:/source/playback/sidecarCache.bs"
 import "pkg:/source/playback/sidecars.bs"
 import "pkg:/source/playback/skipIntro.bs"
 import "pkg:/source/playback/slot.bs"
+import "pkg:/source/playback/trackPrefs.bs"
 import "pkg:/source/playback/trickplay.bs"
 import "pkg:/source/playback/trickplayFetch.bs"
 import "pkg:/source/playback/upNext.bs"
@@ -64,10 +67,18 @@ import "pkg:/source/watchparty/app.bs"
 ' playback.options.initialTracks); Detail's Auto, and a start without picks,
 ' name the version's effective audio track, else the audio the worker
 ' chooses for the profile's language and the device
-' (playback.options.initialAudio), and no subtitle; the session's
-' first plan then gets the subtitle the preferences choose from its
-' inventory (playback.options.afterStart), with at most one track_change. Nothing at load changes Roku's caption mode (assumption
+' (playback.options.initialAudio), and the subtitle the preferences choose
+' from the version's tracks by its combined ordinal (intent.autoSubtitle,
+' playback.options.startSubtitle); the session's first plan then gets the
+' subtitle the preferences choose from its inventory
+' (playback.options.afterStart), with at most one track_change when the
+' two differ. Nothing at load changes Roku's caption mode (assumption
 ' AG-75): a subtitle the preferences choose shows while captions are on.
+' A track the viewer picks in Options, from a phone, or in Roku's *
+' overlay is remembered in the server's track preferences for the series
+' or movie, as Detail's picks are, once a plan plays it (playback.trackPrefs,
+' settleTrackPicks), as tvOS's and Android TV's players remember theirs; the
+' page the player leaves to reads them again (nav.notePlayed's tracksSaved).
 ' A burned-in subtitle cannot follow the mode, so the plan follows it
 ' instead (followCaptions): captions Off asks for a plan without it and sets
 ' it aside, and any other mode asks for it again. The Video node draws only
@@ -147,15 +158,19 @@ import "pkg:/source/watchparty/app.bs"
 ' Skip intro (playback.skipIntro, components/player/skip/SkipIntroButton):
 ' positions and the Video state drive it, and the panelTimer its fill. The
 ' button places itself at the bottom right, raised while the controls show.
-' While it shows (the controls reducer's skipButton flag), OK with the
-' controls hidden, or on the pill when it has the controls' focus, arrives
-' as activateSkip() and Back as dismissSkip(). Skip Recap
-' (playback.skipRecap) and Skip Credits (playback.skipCredits) take the
-' same positions, Video state, and markers, and share the segment pill
-' (SkipSegmentButton), Skip Recap first: each shows while playback is inside
-' its range and skips it itself under the profile's
-' playback.auto_skip_recap or playback.auto_skip_credits; the pill's OK
-' arrives as activateSegment. Their seeks, Watch Intro's back to the
+' Skip Recap (playback.skipRecap) and Skip Credits (playback.skipCredits)
+' take the same positions, Video state, markers, and ticks, and share the
+' segment pill (SkipSegmentButton), Skip Recap first; each skips its range
+' itself under the profile's playback.auto_skip_recap or
+' playback.auto_skip_credits. All three are playback.skipOffer's timed
+' offer. While a timed pill shows (the controls reducer's skipButton or
+' segmentButton flag), OK with the controls hidden, or on the pill when it
+' has the controls' focus, arrives as activateSkip() or activateSegment(),
+' and Back as dismissSkip() or dismissSegment(). Once its timer has run
+' out, a pill comes back without one while the controls are up
+' (noteSkipContext; the skipReturned and segmentReturned flags), and only
+' Up reaches it. Up Next's panel covers every pill, Skip Intro's the
+' segment pill, and Skip Recap's Skip Credits' (coverSkipPills). Their seeks, Watch Intro's back to the
 ' intro's start too, go through the session reducer as every seek does
 ' (commitSeek: local or seek_reanchor). Credits that run to the end of the
 ' file open Up Next instead (creditsToEnd).
@@ -199,7 +214,8 @@ import "pkg:/source/watchparty/app.bs"
 ' file and moves only on the room's commands. Its seeks (commitSeek) and
 ' play and pause (togglePause) become transport requests, its exits open
 ' the room panel (exitPlayer), and Up Next, auto-skips, and the buffering
-' card are off (begin).
+' card are off (begin). The skip pills show only to a member who may seek
+' (partySkipOffers).
 
 const LOG_TAG = "player"
 const NOTICE_MS = 4000
@@ -220,6 +236,10 @@ const ERROR_BUTTON_HEIGHT = 62
 ' How long the start waits for the profile's preferences once the watch
 ' projection has answered; both are read at once.
 const PREFERENCES_WAIT_MS = 2000
+' How long cached profile preferences satisfy a fresh player open without
+' stalling start behind /settings/effective: seconds of the wall clock,
+' which every player reads alike (m.env.now restarts with each player).
+const PREFERENCES_CACHE_TTL_SECONDS = 300
 ' How long after an in-place subtitle switch, or the player's selection
 ' once content settles, Roku may still report the track before it as the
 ' one it plays (checkSubtitle, confirmSubtitle).
@@ -238,6 +258,10 @@ const WRITE_STOPS_QUIET = 2
 const STALE_CAPTION_MS = 3000
 ' The hold indicator's chip stands this far under the preview's tile.
 const HOLD_GAP = 16
+' The owner of the track preference writes the player sends as the Roku's
+' own profile: Detail's (DetailPlayback.bs), never released, so a write
+' outlives the player and waits in its key's line behind Detail's.
+const TRACK_PREFS_OWNER = "trackPreferences"
 
 sub init()
     m.video = m.top.findNode("video")
@@ -350,6 +374,10 @@ sub init()
     m.waiting = invalid
     m.firstPlan = true
     m.identity = invalid
+    ' The viewer's track picks waiting for a plan that plays them, by kind
+    ' (playback.trackPrefs), and whether this player remembered any.
+    m.trackPicks = {}
+    m.tracksSaved = false
     ' The last load number of the sessions before, for the next one's
     ' (playback.session.create).
     m.loads = 0
@@ -400,6 +428,11 @@ sub init()
     ' finished right after the player changed it, and how many times in a
     ' row that happened with it selected; a viewer's track choice clears it.
     m.writeStops = { trackId: "", count: 0 }
+    ' How many times content finished right after the player selected the
+    ' plan's audio track (selectPlanAudio), and when the player last
+    ' selected it (m.wroteAt at that write).
+    m.audioStops = 0
+    m.audioWroteAt = invalid
     ' The plan's subtitle (its track ID) Roku does not draw once the player
     ' checked it, or "", and the one the viewer was told of since their last
     ' track choice (subtitleShows).
@@ -429,6 +462,7 @@ sub init()
     ' in Options or on the panel, which writes it for this device.
     m.autoplayNext = m.preferences.autoPlayNext
     m.autoplayChosen = false
+    m.autoplayWritten = false
     ' The Options panel while it is open, its copy, and the model it was
     ' last given, as JSON.
     m.optionsPanel = invalid
@@ -442,6 +476,10 @@ sub init()
     ' The seek previews' latest manifest read, and the file they are for.
     m.previewFetch = invalid
     m.previewFileId = ""
+    ' Deferred startup reads flushed on first frame so they do not contend with
+    ' initial media fetches.
+    m.pendingPreviewFileId = ""
+    m.pendingResolveNext = false
     ' Replay forced captions on over "Instant replay" (replayCaptions).
     m.replayForced = false
     ' The mode before Silo's last caption-mode write and until when Roku's
@@ -463,6 +501,14 @@ sub init()
     m.skip = invalid
     m.recap = invalid
     m.credits = invalid
+    ' The skip pills' flags the controls reducer was last given
+    ' (flagSkipPill), the timed offer the segment pill shows (showSegment),
+    ' how deep runSkip runs (coverSkipPills), and the furthest skip seek
+    ' sent for its event (skipSeek).
+    m.pillFlags = {}
+    m.segmentOffer = ""
+    m.skipDepth = 0
+    m.eventSeek = invalid
     m.upNext = invalid
     m.upNextPanel = invalid
     m.resolution = invalid
@@ -553,7 +599,6 @@ end sub
 sub onRelease()
     m.released = true
     partyRelease()
-    m.top.getScene().callFunc("connectionMedia", false)
     if m.state <> invalid and not m.done
         if identityChanged()
             dispatch({ type: "identityChange" })
@@ -561,6 +606,7 @@ sub onRelease()
             dispatch({ type: "back" })
         end if
     end if
+    m.top.getScene().callFunc("connectionMedia", false)
     m.closed = true
     m.progressTimer.control = "stop"
     m.wakeTimer.control = "stop"
@@ -593,6 +639,13 @@ function identityChanged() as Boolean
     return view.origin <> m.identity.server or view.accountId <> m.identity.account or view.profile.id <> m.identity.profile
 end function
 
+' Whether this player belongs to the Roku's own active server/account/profile
+' (never a phone's borrowed identity), so it may update the local connection cache.
+function isOwnConnectionIdentity() as Boolean
+    if not util.isObject(m.top.entry) or nav.player.identityOf(m.top.entry.params) <> invalid then return false
+    return m.identity <> invalid and not identityChanged()
+end function
+
 ' --- Starting -------------------------------------------------------------------
 
 ' GET /api/v2/watch/{id}: the file, its audio tracks, and the saved position.
@@ -611,13 +664,70 @@ sub loadWatch()
 end sub
 
 ' The profile's playback preferences, once per session and in parallel with
-' the watch projection: the start never waits for them, and the defaults
-' apply until they answer or when the read fails.
+' the watch projection: a recent cache entry satisfies start immediately while
+' a background refresh still runs.
 sub loadPreferences()
     if m.preferencesRequested then return
     m.preferencesRequested = true
+    entry = preferencesCacheEntry()
+    if entry <> invalid
+        if preferencesCacheFresh(entry.preferencesAt) and util.isObject(entry.preferences)
+            m.preferences = entry.preferences
+            m.preferencesRead = true
+            if not m.autoplayChosen then setAutoplay(m.preferences.autoPlayNext)
+            applySkipSeconds()
+        end if
+        if preferencesCacheFresh(entry.bufferingAt) and util.isString(entry.bufferingMode) and entry.bufferingMode <> "" and not inParty() then m.bufferingMode = entry.bufferingMode
+    end if
     m.requests[api.send(playback.preferences.request(), handleFor("onPreferences"))] = "preferences"
     m.requests[api.send(playback.preferences.bufferingRequest(), handleFor("onBufferingMode"))] = "bufferingMode"
+end sub
+
+' The cache entry's key: the server, account, and profile the player reads
+' as, or "" for a phone's borrowed identity, which is never cached.
+function preferencesCacheKey() as String
+    if util.isObject(m.top.entry) and nav.player.identityOf(m.top.entry.params) <> invalid then return ""
+    view = api.session.current()
+    if view = invalid or not util.isObject(view.profile) then return ""
+    origin = util.text(view.origin)
+    accountId = util.text(view.accountId)
+    profileId = util.text(view.profile.id)
+    if origin = "" or accountId = "" or profileId = "" then return ""
+    return origin + "|" + accountId + "|" + profileId
+end function
+
+' This profile's entry, { key, preferences, preferencesAt, bufferingMode,
+' bufferingAt }, each part with the wall-clock second its own answer came;
+' invalid when there is none. Settings' writes and a sign-out clear it.
+function preferencesCacheEntry() as Dynamic
+    cacheKey = preferencesCacheKey()
+    if cacheKey = "" or m.global = invalid or not m.global.hasField("playbackPreferencesCache") then return invalid
+    entry = m.global.playbackPreferencesCache
+    if not util.isObject(entry) or util.text(entry.key) <> cacheKey then return invalid
+    return entry
+end function
+
+' Whether a part stamped at (wall-clock seconds) is recent enough; one from
+' a clock that has since gone back is not.
+function preferencesCacheFresh(at as Dynamic) as Boolean
+    if not util.isNumber(at) then return false
+    age = m.env.epoch() - at
+    return age >= 0 and age < PREFERENCES_CACHE_TTL_SECONDS
+end function
+
+' Keeps part, the preferences or the buffering mode as its own answer gave
+' it, in this profile's entry beside the other part.
+sub savePreferencesCache(part as Object)
+    cacheKey = preferencesCacheKey()
+    if cacheKey = "" or m.global = invalid then return
+    entry = preferencesCacheEntry()
+    if entry = invalid then entry = { key: cacheKey }
+    entry.Append(part)
+    if not m.global.hasField("playbackPreferencesCache")
+        m.global.addFields({ playbackPreferencesCache: entry })
+    else
+        m.global.playbackPreferencesCache = entry
+    end if
 end sub
 
 ' The profile's playback.buffering_quality_mode, which may answer after the
@@ -630,6 +740,9 @@ sub onBufferingMode(event as Object)
     if result = invalid or result.ok <> true then return
     mode = playback.preferences.bufferingMode(result.body)
     if mode = invalid then return
+    ' The profile's mode, which a party's player caches too: a party
+    ' ignores the cached mode as it ignores this answer.
+    savePreferencesCache({ bufferingMode: mode, bufferingAt: m.env.epoch() })
     ' A party never shows the buffering card or steps quality down
     ' (docs/watch-party.md section 4.10): it keeps "never".
     if inParty() then return
@@ -647,10 +760,21 @@ sub onPreferences(event as Object)
     else
         status = 0
         if result <> invalid then status = result.status
+        ' Preferences already read come from the cache (loadPreferences),
+        ' and the session keeps them over a failed refresh.
+        if m.preferencesRead
+            log.warn(LOG_TAG, "the playback preferences could not be refreshed; keeping the cached ones", { status: status })
+            return
+        end if
         log.warn(LOG_TAG, "the playback preferences could not be read; using the defaults", { status: status })
     end if
     m.preferences = playback.preferences.parse(body)
+    ' An autoplay toggle made before this answer arrived is newer than it:
+    ' keep it, and leave the cache empty, as the write left it, so the next
+    ' player reads the server again.
+    if m.autoplayWritten then m.preferences.autoPlayNext = m.autoplayNext
     m.preferencesRead = true
+    if body <> invalid and not m.autoplayWritten then savePreferencesCache({ preferences: m.preferences, preferencesAt: m.env.epoch() })
     if not m.autoplayChosen then setAutoplay(m.preferences.autoPlayNext)
     runUpNext({ type: "prompt", seconds: m.preferences.nextUpPromptSeconds })
     ' An answer after begin keeps a party skipping nothing by itself, as
@@ -666,10 +790,15 @@ sub onPreferences(event as Object)
     if m.skip <> invalid and playback.skipIntro.modeOf(introMode) <> m.skip.mode then runSkip({ type: "mode", mode: introMode })
     runRecap({ type: "autoSkip", value: autoSkipRecap })
     runCredits({ type: "autoSkip", value: autoSkipCredits })
+    applySkipSeconds()
+    if m.waiting <> invalid then beginWaiting()
+end sub
+
+' The profile's skip intervals, for the controls' back and forward steps.
+sub applySkipSeconds()
     m.overlay.skipBackSeconds = m.preferences.skipBackSeconds
     m.overlay.skipForwardSeconds = m.preferences.skipForwardSeconds
     dispatchControls({ type: "preferences", skipBackSeconds: m.preferences.skipBackSeconds, skipForwardSeconds: m.preferences.skipForwardSeconds })
-    if m.waiting <> invalid then beginWaiting()
 end sub
 
 ' The preferences are late: the start goes ahead with the defaults.
@@ -761,6 +890,7 @@ sub begin(intent as Object)
     m.skip = playback.skipIntro.create(introMode, m.markers)
     m.recap = playback.skipRecap.create(m.preferences.autoSkipRecap and not party, m.markers)
     m.credits = playback.skipCredits.create(m.preferences.autoSkipCredits and not party, m.markers, intent.runtime, playback.skipCredits.carriedKey(carry))
+    if party then partySkipOffers()
     if not chained then carry = playback.upNext.newCarry()
     m.upNext = invalid
     if not party then m.upNext = playback.upNext.create({ promptSeconds: m.preferences.nextUpPromptSeconds, runtime: intent.runtime, lookup: intent.kind = "episode" or isShuffling(), autoPlayNext: m.autoplayNext, deviceAutoplay: CreateObject("roDeviceInfo").IsAutoplayEnabled(), carry: carry, shuffle: isShuffling() })
@@ -803,6 +933,16 @@ sub begin(intent as Object)
     m.picks = nav.player.tracksFor(m.wanted, intent.fileId)
     initial = playback.options.initialTracks(m.watch, m.preferences, m.picks)
     playIntent = { contentId: m.itemId, fileId: intent.fileId, pinsVersion: intent.pinned, audioTracks: intent.audioTracks, effectiveAudioIndex: intent.effectiveAudioIndex, versions: intent.versions, audioIndex: initial.audioIndex, subtitleIndex: initial.subtitleIndex, audioLanguage: util.text(m.preferences.audioLanguage) }
+    if initial.subtitleRule = playback.options.RULE_AUTO
+        entries = playback.options.versionSubtitleEntries(m.version)
+        if entries.Count() > 0
+            playIntent.autoSubtitle = {
+                entries: entries,
+                prefs: initial.subtitlePrefs,
+                refused: playback.refusedSubtitles.forFile(refusedSubtitles(), util.text(m.identity.server), intent.fileId)
+            }
+        end if
+    end if
     ' The profile's quality and bitrate cap, as read before the start or the
     ' defaults (Auto, no cap); an Options choice replaces the quality for
     ' this title's session.
@@ -845,19 +985,25 @@ sub execute(command as Object)
         m.requests[api.playback.progress(command, handleFor("onCommandAnswer"))] = command
     else if t = "routeEvent"
         api.playback.routeEvent(command, api.newHandle(m.top.owner))
+        if util.isObject(command.body) and command.body.event = "plan_summary" and util.isObject(command.body.diagnostics) and util.isString(command.body.diagnostics.headroom_kbps) and util.isString(command.body.diagnostics.clean_played_ms) and isOwnConnectionIdentity()
+            m.top.getScene().callFunc("connectionRecovery", Val(command.body.diagnostics.headroom_kbps), Val(command.body.diagnostics.clean_played_ms))
+        end if
     else if t = "job"
         api.playback.job(command, api.newHandle(m.top.owner))
     else if t = "load"
         m.flags.starting = false
         if partyRefusesPlan(command.plan) then return
+        if util.isObject(command.plan) and util.isObject(command.plan.bandwidth_limit) and isOwnConnectionIdentity() then m.top.getScene().callFunc("connectionConstrained")
         item = { load: command.load, plan: command.plan, playStart: command.playerStart, autoplay: command.autoplay, reopen: false, refresh: util.isTrue(command.refresh) }
         if util.isNumber(command.holdMs) then item.holdUntil = m.env.now() + command.holdMs
         prepare(item)
         planLoaded(command.plan)
+        settleTrackPicks(command.plan)
     else if t = "reopen"
         if m.current <> invalid then prepare({ load: command.load, plan: m.current.plan, playStart: command.playerPosition, autoplay: command.autoplay, reopen: true, refresh: util.isTrue(command.refresh), sidecars: m.current.sidecars, sidecarsAt: m.current.sidecarsAt })
     else if t = "retrack"
         retrack(command)
+        settleTrackPicks(command.plan)
     else if t = "seek"
         seekLoad(command.load, command.playerPosition)
     else if t = "refuseAudioCodec"
@@ -890,6 +1036,12 @@ sub execute(command as Object)
             log.warn(LOG_TAG, command.message, command.fields)
         end if
     else if t = "refused"
+        if command.operation = "track_change"
+            dropRefusedPicks(command.tracks)
+            noteRefusedSubtitle(command)
+        else if command.operation = "start"
+            noteRefusedSubtitle(command)
+        end if
         refused(command.operation, util.text(command.reason))
     else if t = "bufferingPill"
         showBufferingPill(command.pill)
@@ -929,7 +1081,13 @@ sub onCommandAnswer(event as Object)
     body = invalid
     if result <> invalid and result.ok = true then body = result.body
     if command.type = "start" and util.isObject(body) and util.text(body.reason) <> "" then log.warn(LOG_TAG, "start refused", { reason: body.reason })
-    if command.type = "start" then partyStartRefused(watchparty.player.refusalReason(body))
+    if command.type = "start"
+        ' A refused Auto subtitle starts again without it (playback.session),
+        ' so the start is not the party's refusal.
+        reason = watchparty.player.refusalReason(body)
+        refusedAuto = Left(reason, 9) = "subtitle_" and util.isObject(body) and util.isObject(body.context) and util.isNumber(body.context.autoSubtitleIndex)
+        if not refusedAuto then partyStartRefused(reason)
+    end if
     reducerEvent = playback.player.answerEvent(command, body)
     if reducerEvent <> invalid then dispatch(reducerEvent)
 end sub
@@ -955,7 +1113,7 @@ sub scheduleWake()
     wake = playback.session.nextWake(m.state, now, m.env.epoch())
     wake = sooner(wake, playback.slot.wakeAt(m.slot))
     item = m.current
-    if item <> invalid and not item.assigned then wake = sooner(wake, playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt))
+    if item <> invalid and not item.assigned then wake = sooner(wake, sidecarWaitEnds(item))
     if item <> invalid and not m.leaving then wake = sooner(wake, playback.sidecars.nextRetryAt(item.sidecars))
     m.wakeTimer.control = "stop"
     if wake = invalid then return
@@ -984,13 +1142,21 @@ end function
 sub planLoaded(plan as Object)
     fileId = playback.intent.playingFile(plan, m.intent.fileId)
     m.version = playback.intent.versionOf(m.watch, fileId)
-    followPreviews(fileId)
+    if m.titlePlayed
+        followPreviews(fileId)
+    else
+        m.pendingPreviewFileId = fileId
+    end if
     followMarkers(fileId)
     change = invalid
     if m.firstPlan
         m.firstPlan = false
-        resolveNext()
-        change = playback.options.afterStart(plan, m.version, playback.options.initialTracks(m.watch, m.preferences, m.picks))
+        if m.titlePlayed
+            resolveNext()
+        else
+            m.pendingResolveNext = true
+        end if
+        change = playback.options.afterStart(plan, m.version, playback.options.initialTracks(m.watch, m.preferences, m.picks), refusedSubtitles(), util.text(m.identity.server))
         if change <> invalid and m.captionMode = playback.options.CAPTION_OFF and playback.options.burnsIn(plan, change.tracks)
             m.burnWanted = change.tracks.subtitle
             change = invalid
@@ -1068,7 +1234,7 @@ end sub
 ' (2026-10-29 native embedded spike; assumption AG-652).
 sub tryAssign(item as Object)
     if item.assigned or not item.headersReady then return
-    waitEnds = playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt)
+    waitEnds = sidecarWaitEnds(item)
     if waitEnds <> invalid and m.env.now() < waitEnds
         if playback.sidecars.selectedPending(item.sidecars) then stopForSubtitle()
         return
@@ -1110,6 +1276,13 @@ sub tryAssign(item as Object)
     runSlot(playback.slot.assign(m.slot, m.video.state, item, m.env.now()))
     if playback.slot.wakeAt(m.slot) <> invalid then scheduleWake()
 end sub
+
+' Until when item's content waits for its sidecars (playback.sidecars.waitUntil):
+' on a growing copy remux, for its selected one alone, since the playlist
+' grows meanwhile and Roku joins it further in (docs/spec.md section 9.7).
+function sidecarWaitEnds(item as Object) as Dynamic
+    return playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt, not playback.session.isGrowingCopyRemux(item.plan))
+end function
 
 ' While new content waits for its selected sidecar, the Video node plays
 ' nothing: the content before it, played on, would be played again from
@@ -1215,6 +1388,7 @@ sub playItem(item as Object, waitedMs as Dynamic)
     m.subtitleConfirmed = false
     m.recheckAt = invalid
     m.wroteAt = invalid
+    m.audioWroteAt = invalid
     m.subtitleSuppressed = playback.sidecars.suppressed(item.plan, item.track)
     m.activePreselect = ""
     if playback.sidecars.listsRenditions(item.plan) then m.activePreselect = util.text(item.preselect)
@@ -1295,12 +1469,22 @@ sub onVideoState()
         m.titlePlayed = true
         m.settleUntil = m.env.now() + SUBTITLE_SETTLE_MS
         logRokuSubtitle("first frame")
+        selectPlanAudio(load)
         subtitleStarted()
         firstFrame = true
         logFormats("first frame")
         ' Playback accepts remote keys: a deep-link launch fires AppLaunchComplete.
         m.top.ready = true
         shuffleFirstFrame()
+        if m.pendingPreviewFileId <> ""
+            pendingFile = m.pendingPreviewFileId
+            m.pendingPreviewFileId = ""
+            followPreviews(pendingFile)
+        end if
+        if m.pendingResolveNext
+            m.pendingResolveNext = false
+            resolveNext()
+        end if
     end if
     if videoState = "playing" and m.pauseLoad <> invalid and m.pauseLoad = load
         ' A plan adopted while the viewer had paused opens paused.
@@ -1314,11 +1498,19 @@ sub onVideoState()
     if afterWrite
         ' Roku stopped content right after the player changed it; the
         ' session reloads it unless it ended, and the reload's content
-        ' carries the plan's selection (confirmSubtitle counts the stops).
-        log.warn(LOG_TAG, "the Video node finished right after the player changed it", { played: m.activePlayed, ms: m.env.now() - m.wroteAt })
-        trackId = playback.media.selectedSubtitle(m.state.plan.data)
-        if trackId <> m.writeStops.trackId then m.writeStops = { trackId: trackId, count: 0 }
-        m.writeStops.count = m.writeStops.count + 1
+        ' carries the plan's selection. The stop counts against the audio
+        ' selection when that came within the window (m.audioStops,
+        ' selectPlanAudio), and against the subtitle's writes when no audio
+        ' selection came within the window or another write came after it
+        ' (m.writeStops, quietWrites).
+        audio = m.audioWroteAt <> invalid and m.env.now() - m.audioWroteAt <= WRITE_STOP_MS
+        log.warn(LOG_TAG, "the Video node finished right after the player changed it", { played: m.activePlayed, ms: m.env.now() - m.wroteAt, audio: audio })
+        if audio then m.audioStops = m.audioStops + 1
+        if not audio or m.wroteAt <> m.audioWroteAt
+            trackId = playback.media.selectedSubtitle(m.state.plan.data)
+            if trackId <> m.writeStops.trackId then m.writeStops = { trackId: trackId, count: 0 }
+            m.writeStops.count = m.writeStops.count + 1
+        end if
     end if
     reducerEvent = playback.video.stateEvent(videoState, load, m.activePlayed, afterWrite)
     if reducerEvent <> invalid
@@ -1361,7 +1553,13 @@ sub onVideoPosition()
     confirmSubtitle()
     checkSubtitle()
     position = m.state.player.position
-    runSkip({ type: "position", seconds: position })
+    ' Until a seek lands, a party's request among them (partyPosition), the
+    ' node reports where playback is leaving: the skip pills already took
+    ' the viewer's target (viewerSeek), and a skip's own seek resolved its
+    ' range, so such a position would only offer a pill again for a range
+    ' the seek left.
+    seeking = util.isNumber(m.state.seekTarget) or m.state.player.seeking or util.isNumber(partyPosition(invalid))
+    if not seeking then runSkip({ type: "position", seconds: position })
     runUpNext({ type: "position", seconds: position })
 end sub
 
@@ -1434,6 +1632,7 @@ sub onVideoTracks()
     else if outcome.kind = playback.options.OUTCOME_TRACKS
         log.info(LOG_TAG, "a track chosen in Roku's overlay", { inPlace: outcome.event.inPlace })
         trackChosen(subtitle)
+        stageTrackPick(outcome.event)
         dispatch(outcome.event)
     else if outcome.kind = playback.options.OUTCOME_REVERT
         log.info(LOG_TAG, "a track chosen in Roku's overlay is not the plan's; it is put back", invalid)
@@ -1824,6 +2023,35 @@ end sub
 sub setSubtitleTrack(name as String)
     log.debug(LOG_TAG, "subtitleTrack written", { value: trackLabel(name) })
     m.video.subtitleTrack = name
+end sub
+
+' At an original's first frame, selects the plan's audio track in Roku's
+' list (playback.options.rokuAudioTrack): Roku picks an original's track
+' by the device's preferred audio language, so a file whose default track
+' is in another language played that other track while the plan, Options,
+' and the server named the default (silo-roku#127). Roku reports no
+' selection at the first frame, and selecting the track it already plays
+' does not interrupt it (hardware, 2026-12-05; assumption AG-663). The
+' version must be the playing file's, which versionOf does not promise.
+' Written once per content, unless Roku already reports the track, and no
+' more once Roku has twice stopped content right after it (m.audioStops)
+' until the viewer chooses a track (trackChosen).
+sub selectPlanAudio(load as Integer)
+    if not isCurrent(load) or m.state = invalid or m.state.plan = invalid or m.state.plan.load <> load then return
+    plan = m.state.plan.data
+    if not util.isObject(m.version) or util.text(m.version.file_id) <> playback.intent.playingFile(plan, m.intent.fileId) then return
+    name = playback.options.rokuAudioTrack(plan, m.version, m.video.availableAudioTracks)
+    if name = "" or name = util.text(m.video.audioTrack) then return
+    if m.audioStops >= WRITE_STOPS_QUIET
+        log.warn(LOG_TAG, "the plan's audio track is not selected again after Roku stopped its content twice", { track: name, playing: util.text(m.video.audioTrack) })
+        return
+    end if
+    noteWrite()
+    m.audioWroteAt = m.wroteAt
+    m.overlayWatch.audio = name
+    m.video.audioTrack = name
+    m.overlayWatch.audio = util.text(m.video.audioTrack)
+    log.info(LOG_TAG, "the plan's audio track is selected", { track: name, reported: m.overlayWatch.audio })
 end sub
 
 ' What Roku reports about the active content's subtitle at debug level: the
@@ -2295,7 +2523,7 @@ end sub
 ' moved on to another title (advanceWhenDone told it then).
 sub notePlayedLast()
     if m.itemId = "" or m.leftSeries then return
-    nav.notePlayed(m.itemId, playingSeason(), playback.upNext.leftFinished(m.upNext, m.videoEnded))
+    nav.notePlayed(m.itemId, playingSeason(), playback.upNext.leftFinished(m.upNext, m.videoEnded), m.tracksSaved)
 end sub
 
 ' The playing item's season number: its watch projection's, else, for a
@@ -2533,6 +2761,7 @@ sub dispatchControls(event as Object)
     m.controlEvents = []
     m.controlsBusy = false
     if m.closed then return
+    noteSkipContext()
     ' Once every queued flag is reduced: a panel a controls command opened
     ' covers the buffering card too.
     noteBufferingCover()
@@ -2583,6 +2812,8 @@ sub executeControl(command as Object)
         activateSegment()
     else if t = "dismissSkip"
         dismissSkip()
+    else if t = "dismissSegment"
+        dismissSegment()
     else if t = "closeOptions"
         closeOptionsPanel()
     else if t = "exit"
@@ -2616,11 +2847,12 @@ sub showBufferingPill(pill as Dynamic)
     setOverlayFlags({ bufferingPill: kind })
 end sub
 
-' The buffering card waits, its timer held, while a skip pill, Up Next,
-' Options, or the error screen covers it (the controller's pill_obscured).
+' The buffering card waits, its timer held, while a skip pill (timed or
+' returned), Up Next, Options, or the error screen covers it (the
+' controller's pill_obscured).
 sub noteBufferingCover()
     c = m.controls
-    covered = c.skipButton or c.segmentButton or c.upNext or c.options or c.picker or m.errorVisible
+    covered = playback.controls.hasSkip(c) or playback.controls.hasSegment(c) or c.upNext or c.options or c.picker or m.errorVisible
     if covered = m.bufferingCovered then return
     m.bufferingCovered = covered
     dispatch({ type: "bufferingObscured", obscured: covered })
@@ -2774,6 +3006,7 @@ sub applyChoice(choice as Object)
         return
     else if kind = playback.options.OUTCOME_TRACKS
         if outcome.captionMode <> invalid then setCaptionMode(outcome.captionMode)
+        stageTrackPick(outcome.event)
         dispatch(outcome.event)
     else if kind = playback.options.OUTCOME_QUALITY
         dispatch(outcome.event)
@@ -2818,14 +3051,94 @@ sub setCaptionMode(mode as String)
     log.info(LOG_TAG, "caption mode chosen", { mode: mode })
 end sub
 
+' The subtitles the server refused this session (playback.refusedSubtitles),
+' or invalid before the first.
+function refusedSubtitles() as Dynamic
+    if m.global.hasField("refusedSubtitles") then return m.global.refusedSubtitles
+    return invalid
+end function
+
+' A refused track_change or start: when the server refused its subtitle (a
+' subtitle_* reason), that track of the playing file is noted, so neither
+' this player's next start nor the detail page's readout counts on it.
+sub noteRefusedSubtitle(command as Object)
+    if util.isTrue(command.retryable) or Left(util.text(command.reason), 9) <> "subtitle_" or not util.isObject(command.tracks) or not util.isObject(command.tracks.subtitle) or m.state = invalid then return
+    fileId = util.text(command.fileId)
+    if m.state.plan <> invalid
+        fileId = playback.intent.playingFile(m.state.plan.data, m.intent.fileId)
+    else if fileId = "" and m.intent <> invalid
+        fileId = util.text(m.intent.fileId)
+    end if
+    if fileId = "" then return
+    store = playback.refusedSubtitles.note(refusedSubtitles(), util.text(m.identity.server), fileId, command.tracks.subtitle.index)
+    if not m.global.hasField("refusedSubtitles") then m.global.addFields({ refusedSubtitles: store })
+    m.global.refusedSubtitles = store
+end sub
+
+' Holds the viewer's pick in a trackChange event until a plan plays it
+' (settleTrackPicks); a newer pick of the same kind replaces it.
+sub stageTrackPick(event as Object)
+    pick = playback.trackPrefs.pick(event)
+    if pick <> invalid then m.trackPicks[pick.kind] = pick
+end sub
+
+' A refused track_change drops the picks it asked for
+' (playback.trackPrefs.refusedBy); a pick of the other kind, or a newer
+' one, waits for the plan the reducer asks for next.
+sub dropRefusedPicks(tracks as Dynamic)
+    for each kind in m.trackPicks.Keys()
+        if playback.trackPrefs.refusedBy(m.trackPicks[kind], tracks) then m.trackPicks.Delete(kind)
+    end for
+end sub
+
+' A plan arrived: each pick it plays is remembered for the series or
+' movie (playback.trackPrefs.write), as the profile playing it. A pick
+' the plan does not play yet waits for the next plan; a refused
+' track_change drops the picks it asked for (dropRefusedPicks).
+sub settleTrackPicks(plan as Dynamic)
+    if m.trackPicks.Count() = 0 or m.intent = invalid then return
+    for each kind in m.trackPicks.Keys()
+        pick = m.trackPicks[kind]
+        if playback.trackPrefs.plays(pick, plan)
+            m.trackPicks.Delete(kind)
+            request = playback.trackPrefs.write(pick, plan, m.watch, m.intent.fileId)
+            if request = invalid
+                log.info(LOG_TAG, "a track pick is not remembered: the version does not describe it", { kind: kind })
+            else
+                m.tracksSaved = true
+                ' A phone's borrowed profile keeps its requests under the
+                ' player's owner, which AppScene fences to it.
+                owner = TRACK_PREFS_OWNER
+                if nav.player.identityOf(m.top.entry.params) <> invalid then owner = m.top.owner
+                handle = api.newHandle(owner)
+                handle.addFields({ preferenceKind: kind })
+                handle.observeField("status", "onTrackPreferenceWritten")
+                api.send(request, handle)
+            end if
+        end if
+    end for
+end sub
+
+' A track preference write landed. A failure costs the remembered track,
+' never playback; a write a newer one replaced is not a failure.
+sub onTrackPreferenceWritten(event as Object)
+    handle = event.getRoSGNode()
+    result = api.resultOf(handle)
+    if result = invalid or result.ok = true then return
+    if util.isObject(result.error) and result.error.reason = "superseded" then return
+    log.warn(LOG_TAG, "a track preference was not saved", { kind: handle.preferenceKind, status: result.status })
+end sub
+
 ' The viewer chose a track; a subtitle replaces one captions Off set aside,
 ' and the player selects its sidecar on its own again (confirmSubtitle),
 ' telling the viewer again if Roku still does not draw it (subtitleShows)
-' and dropping a notice about the track before.
+' and dropping a notice about the track before. It selects an original's
+' audio track on its own again too (selectPlanAudio).
 sub trackChosen(subtitle as Boolean)
     if subtitle then m.burnWanted = invalid
     m.followedMode = invalid
     m.writeStops = { trackId: "", count: 0 }
+    m.audioStops = 0
     m.subtitleNoticed = ""
     dropSubtitleNotice()
 end sub
@@ -2970,49 +3283,87 @@ end sub
 
 ' Reduces a Skip Intro event at the clock's now and carries out what it
 ' returns; Skip Recap and Skip Credits take the positions, the Video state,
-' and the markers too.
+' the markers, the ticks, and the controls too.
 sub runSkip(event as Object)
-    if m.skip = invalid or m.leaving then return
-    t = event.type
-    if t = "position" or t = "player" or t = "markers"
-        runRecap(event)
-        runCredits(event)
-    end if
+    if m.leaving then return
     event.now = m.env.now()
-    for each command in playback.skipIntro.reduce(m.skip, event)
+    if m.skipDepth = 0 then m.eventSeek = invalid
+    m.skipDepth = m.skipDepth + 1
+    commands = []
+    if m.skip <> invalid then commands = playback.skipIntro.reduce(m.skip, event)
+    for each command in commands
         if command.type = "seek"
-            commitSeek(command.seconds)
+            skipSeek(command.seconds)
         else if command.type = "show"
             m.skipButton.mode = command.mode
             m.skipButton.progress = command.progress
-            if not m.skipButton.visible
-                m.skipButton.visible = true
-                setOverlayFlags({ skipButton: true })
-            end if
+            m.skipButton.visible = true
+            flagSkipPill("skipButton", "skipReturned", true, command.timed)
         else if command.type = "hide"
             hideSkip()
         end if
     end for
+    t = event.type
+    if t = "position" or t = "seek" or t = "player" or t = "markers" or t = "tick" or t = "controls"
+        ' A Skip Intro pill that just showed covers the segment pill first.
+        coverSkipPills()
+        runRecap(event)
+        runCredits(event)
+    end if
+    m.skipDepth = m.skipDepth - 1
+    coverSkipPills()
     schedulePanels()
+end sub
+
+' A skip pill's seek, a press or an automatic skip. While runSkip gives one
+' event to every reducer, only a seek past the one already sent for it goes
+' out: playback in an intro and a recap together, say, both skip
+' automatically from the position it is leaving, and it lands past both.
+' The reducer whose seek stays home still resolved its range, so positions
+' reported before playback lands do not skip it again.
+sub skipSeek(seconds as Dynamic)
+    if m.skipDepth > 0
+        if util.isNumber(m.eventSeek) and seconds <= m.eventSeek then return
+        m.eventSeek = seconds
+    end if
+    commitSeek(seconds)
 end sub
 
 sub hideSkip()
     if not m.skipButton.visible then return
     m.skipButton.visible = false
-    setOverlayFlags({ skipButton: false })
+    flagSkipPill("skipButton", "skipReturned", false, false)
+end sub
+
+' Tells the controls reducer which of a skip pill's flags holds: timed,
+' returned without a timer, or neither while it is hidden. What was sent
+' last decides, not the reducer's state, which lags a flags event queued
+' behind a controls command.
+sub flagSkipPill(timedFlag as String, returnedFlag as String, shown as Boolean, timed as Boolean)
+    flags = {}
+    flags[timedFlag] = shown and timed
+    flags[returnedFlag] = shown and not timed
+    sent = m.pillFlags
+    if util.isTrue(sent[timedFlag]) = flags[timedFlag] and util.isTrue(sent[returnedFlag]) = flags[returnedFlag] then return
+    sent.Append(flags)
+    setOverlayFlags(flags)
 end sub
 
 ' Reduces a Skip Recap event (playback.skipRecap): its seeks, a skip or the
 ' profile's auto-skip, go through the session reducer as every seek does.
 sub runRecap(event as Object)
     if m.recap = invalid or m.leaving then return
+    if event.now = invalid then event.now = m.env.now()
     for each command in playback.skipRecap.reduce(m.recap, event)
         if command.type = "seek"
-            commitSeek(command.seconds)
+            skipSeek(command.seconds)
         else
             showSegment()
         end if
     end for
+    ' Skip Recap's pill covers Skip Credits' (coverSkipPills).
+    coverSkipPills()
+    schedulePanels()
 end sub
 
 ' Reduces a Skip Credits event (playback.skipCredits): a skip seeks past
@@ -3020,15 +3371,51 @@ end sub
 ' them (creditsToEnd).
 sub runCredits(event as Object)
     if m.credits = invalid or m.leaving then return
+    if event.now = invalid then event.now = m.env.now()
     for each command in playback.skipCredits.reduce(m.credits, event)
         if command.type = "seek"
-            commitSeek(command.seconds)
+            skipSeek(command.seconds)
         else if command.type = "toEnd"
             creditsToEnd(command)
         else
             showSegment()
         end if
     end for
+    schedulePanels()
+end sub
+
+' What the skip pills take from the controls: whether they are up for a
+' pill whose timer ran out to come back, shown with no Options, Up Next,
+' or seek being chosen (silo-server's intro-skip design, "When the
+' controls are up"; scrub mode is Roku's pending seek); and what covers
+' the pills.
+sub noteSkipContext()
+    c = m.controls
+    up = c.shown and not c.options and not c.upNext and not playback.controls.isScrubbing(c)
+    for each reducer in [m.skip, m.recap, m.credits]
+        if reducer <> invalid and reducer.controls <> up
+            runSkip({ type: "controls", shown: up })
+            exit for
+        end if
+    end for
+    coverSkipPills()
+end sub
+
+' One actionable pill at a time: Up Next's panel covers every skip pill,
+' and keeps them covered once Up Next has moved on to another item; Skip
+' Intro's covers the segment pill, and in the segment pill Skip Recap's
+' covers Skip Credits'. A covered pill waits with its timer held (a new one
+' starts full once it shows). While runSkip runs, a pill is covered at once
+' but uncovered only when it ends, once every reducer has its event: one
+' uncovered sooner would decide on a position playback has left.
+sub coverSkipPills()
+    uncover = m.skipDepth = 0
+    panel = m.upNextPanel <> invalid or (m.upNext <> invalid and m.upNext.finished)
+    if m.skip <> invalid and m.skip.covered <> panel and (panel or uncover) then runSkip({ type: "covered", covered: panel })
+    segment = panel or m.skipButton.visible
+    if m.recap <> invalid and m.recap.covered <> segment and (segment or uncover) then runRecap({ type: "covered", covered: segment })
+    credits = segment or (m.recap <> invalid and playback.skipRecap.visible(m.recap))
+    if m.credits <> invalid and m.credits.covered <> credits and (credits or uncover) then runCredits({ type: "covered", covered: credits })
 end sub
 
 ' tvOS's performCreditsSkip at the end of the file: Up Next opens while the
@@ -3044,17 +3431,32 @@ sub creditsToEnd(command as Object)
 end sub
 
 ' The segment pill shows Skip Recap, else Skip Credits, while either
-' reducer shows its pill (tvOS's segmentSkipLabel), except under Up Next,
-' which takes the controls' place as on tvOS, and once Up Next has moved
-' on to another item.
+' reducer shows its pill (tvOS's segmentSkipLabel), with that pill's fill,
+' except once Up Next has moved on to another item. Up Next's panel hides
+' it through its reducer (coverSkipPills), as tvOS hides its controls there.
 sub showSegment()
     kind = segmentKind()
-    if kind <> "" then m.segmentButton.kind = kind
+    pill = invalid
+    if kind = "recap" then pill = playback.skipOffer.pill(m.recap)
+    if kind = "credits" then pill = playback.skipOffer.pill(m.credits)
     movedOn = m.upNext <> invalid and m.upNext.finished
-    shown = kind <> "" and m.upNextPanel = invalid and not movedOn
-    if m.segmentButton.visible = shown then return
+    shown = pill <> invalid and not movedOn
+    timed = false
+    offer = ""
+    if shown
+        timed = pill.timed
+        if timed then offer = kind + ":" + pill.key
+        m.segmentButton.kind = kind
+        m.segmentButton.timed = timed
+        m.segmentButton.progress = pill.progress
+    end if
+    ' A timed offer that takes the place of another, Skip Recap over Skip
+    ' Credits or another range, is a pill appearing: the controls take
+    ' focus to it as to any (playback.controls onFlags).
+    if offer <> "" and m.segmentOffer <> "" and offer <> m.segmentOffer then flagSkipPill("segmentButton", "segmentReturned", false, false)
+    m.segmentOffer = offer
     m.segmentButton.visible = shown
-    setOverlayFlags({ segmentButton: shown })
+    flagSkipPill("segmentButton", "segmentReturned", shown, timed)
 end sub
 
 ' "recap", "credits", or "" for neither.
@@ -3064,13 +3466,23 @@ function segmentKind() as String
     return ""
 end function
 
-' OK on the segment pill, for the reducer whose pill it shows.
+' OK on the segment pill.
 sub activateSegment()
+    runSegment({ type: "press" })
+end sub
+
+' Back with the timed segment pill showing.
+sub dismissSegment()
+    runSegment({ type: "back" })
+end sub
+
+' Reduces event in the reducer whose pill the segment pill shows.
+sub runSegment(event as Object)
     kind = segmentKind()
     if kind = "recap"
-        runRecap({ type: "press" })
+        runRecap(event)
     else if kind = "credits"
-        runCredits({ type: "press" })
+        runCredits(event)
     end if
 end sub
 
@@ -3091,9 +3503,10 @@ end sub
 ' whatever the playhead does). After the end the session has stopped, so
 ' the seek replays the title from there, as Keep Watching replays the end;
 ' once Up Next has started another item, the seek has nothing to move.
-' Skip Credits shows again for credits it lands in, even before an earlier
-' skip has landed. The seek goes out first, so an automatic skip of those
-' credits wins over it.
+' The skip pills take its target at once, before playback lands there: a
+' pill for a range it leaves goes, and one for a range it lands in shows.
+' The seek goes out first, so an automatic skip of a range it lands in
+' wins over it.
 sub viewerSeek(position as Dynamic, resume = false as Boolean)
     ' A seek stays with this item, as Keep Watching does: a shuffle's
     ' advance still out is given up first (upNextStay), which opens the
@@ -3106,7 +3519,7 @@ sub viewerSeek(position as Dynamic, resume = false as Boolean)
     end if
     if m.upNext <> invalid and playback.upNext.isOpen(m.upNext) then upNextStay("keepWatching")
     commitSeek(position, resume)
-    runCredits({ type: "seek", seconds: position })
+    runSkip({ type: "seek", seconds: position })
 end sub
 
 ' The video ended or the session is done, and only Up Next holds the
@@ -3129,11 +3542,13 @@ sub commitSeek(position as Dynamic, resume = false as Boolean)
     dispatch({ type: "seekTo", position: position, resume: resume })
 end sub
 
-' Skip Intro's fill and Up Next's end countdown.
+' The skip pills' fills and Up Next's end countdown.
 sub schedulePanels()
     now = m.env.now()
     wake = invalid
     if m.skip <> invalid then wake = playback.skipIntro.nextWake(m.skip, now)
+    if m.recap <> invalid then wake = sooner(wake, playback.skipRecap.nextWake(m.recap, now))
+    if m.credits <> invalid then wake = sooner(wake, playback.skipCredits.nextWake(m.credits, now))
     if m.upNext <> invalid then wake = sooner(wake, playback.upNext.nextWake(m.upNext, now))
     m.panelTimer.control = "stop"
     if wake = invalid or m.leaving then return
@@ -3297,7 +3712,7 @@ sub showUpNext(command as Object)
     panel.observeField("videoBox", "onUpNextBox")
     setVideoBox(panel.videoBox)
     panel.visible = true
-    showSegment()
+    coverSkipPills()
     setOverlayFlags({ upNext: true })
     dispatchControls({ type: "hide" })
     panel.setFocus(true)
@@ -3331,7 +3746,7 @@ sub closeUpNext()
     m.upNextLayer.removeChild(panel)
     setVideoBox(invalid)
     setOverlayFlags({ upNext: false })
-    showSegment()
+    coverSkipPills()
 end sub
 
 ' Play Now, Keep Watching, or Back on the panel, or OK on an On Deck card.
@@ -3392,6 +3807,8 @@ end sub
 ' leaves the profile as it was, and the toggle holds for this player.
 sub writeAutoplay(value as Boolean)
     m.preferences.autoPlayNext = value
+    m.autoplayWritten = true
+    playback.preferencesCache.forget(m.global)
     request = playback.preferences.autoPlayWrite(value)
     m.requests[api.send(request, handleFor("onAutoplayWritten"))] = "autoplayWrite"
 end sub
@@ -3513,6 +3930,7 @@ sub clearSession()
     m.version = invalid
     m.picks = invalid
     m.firstPlan = true
+    m.trackPicks = {}
     m.current = invalid
     m.activeLoad = invalid
     m.activeProxy = false
@@ -3523,6 +3941,8 @@ sub clearSession()
     m.recheckAt = invalid
     m.wroteAt = invalid
     m.writeStops = { trackId: "", count: 0 }
+    m.audioStops = 0
+    m.audioWroteAt = invalid
     m.unshownSubtitle = ""
     m.subtitleNoticed = ""
     m.pauseLoad = invalid
@@ -3560,7 +3980,8 @@ sub dropRequests()
 end sub
 
 ' The overlays above report themselves: flags has any of skipButton,
-' picker, upNext, and options.
+' segmentButton, skipReturned, segmentReturned, bufferingPill, picker,
+' upNext, and options.
 sub setOverlayFlags(flags as Object)
     event = { type: "flags" }
     event.Append(flags)

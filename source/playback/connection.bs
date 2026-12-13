@@ -38,11 +38,72 @@ namespace playback.connection
     ' 100..1,000,000 kbps is not one a start could send, so it proves nothing.
     function provesLink(connection as Dynamic, targetKbps as Dynamic, maxAgeSeconds as Dynamic, nowSeconds as Dynamic) as Boolean
         if not util.isObject(connection) then return false
+        retestAt = retestAfterSeconds(connection)
+        if retestAt > 0 then return nowSeconds < retestAt
         hasTarget = util.isNumber(targetKbps) and targetKbps > 0
         probe = currentReading(connection.probe, maxAgeSeconds, nowSeconds)
         if probe <> invalid and (not util.isTrue(probe.lower_bound) or not hasTarget or probe.kbps >= targetKbps) then return true
         sample = currentReading(connection.playback_sample, maxAgeSeconds, nowSeconds)
         return sample <> invalid and (not hasTarget or sample.kbps >= targetKbps)
+    end function
+
+    ' Earliest epoch seconds for an automatic recovery quick probe while constrained, or 0 when absent.
+    function retestAfterSeconds(connection as Dynamic) as Dynamic
+        if not util.isObject(connection) then return 0
+        return seconds(connection.retest_after)
+    end function
+
+    ' Seconds to wait before waking for a retest_after recovery check, or 0 when
+    ' no wake timer should be armed. Respects both the server's retest_after
+    ' deadline and the post-playback-start media cooldown: when retest_after is
+    ' already due during the cooldown, waits for the remaining cooldown (at least
+    ' 1 second); when retest_after is earlier than the cooldown end, waits for
+    ' the later of the two.
+    function retestWakeupSeconds(connection as Dynamic, nowSeconds as Dynamic, mediaStartedAt as Dynamic, clockMs as Dynamic, afterPlaybackMs as Integer) as Integer
+        retestAt = retestAfterSeconds(connection)
+        if retestAt <= 0 then return 0
+        waitSeconds = Int(retestAt - nowSeconds)
+        cooldownSeconds = 0
+        if util.isNumber(mediaStartedAt) and util.isNumber(clockMs) and afterPlaybackMs > 0
+            elapsedMs = clockMs - mediaStartedAt
+            if elapsedMs < 0 then elapsedMs = 0
+            remainingMs = afterPlaybackMs - elapsedMs
+            if remainingMs > 0 then cooldownSeconds = Int((remainingMs + 999) / 1000)
+        end if
+        delaySeconds = waitSeconds
+        if cooldownSeconds > delaySeconds then delaySeconds = cooldownSeconds
+        if delaySeconds <= 0 then return 0
+        return delaySeconds
+    end function
+
+    ' Whether the connection currently holds a learned limit or pending retest_after deadline.
+    function isConstrained(connection as Dynamic) as Boolean
+        if not util.isObject(connection) then return false
+        if util.isObject(connection.learned_limit) then return true
+        return retestAfterSeconds(connection) > 0
+    end function
+
+    ' The reading that replaces probe, a settled reading held on this device
+    ' (the server's probe, or a result it never answered for), once clean
+    ' playback's headroom outgrew it by the server's recovery rule: probe was
+    ' measured before the clean window began, is below targetKbps when that
+    ' is known, and headroomKbps is at least ceil(probe * 1.25). The
+    ' replacement is what the server records then, a lower bound at
+    ' headroomKbps measured at nowSeconds on probe's transport. invalid when
+    ' probe is not outgrown; a lower bound never is. headroom_kbps exists
+    ' only after playback.buffering.MIN_HEADROOM_CLEAN_PLAYED_MS of clean
+    ' playback, so that minimum is not checked again here.
+    function recoveredReading(probe as Dynamic, targetKbps as Dynamic, headroomKbps as Dynamic, cleanPlayedMs as Dynamic, nowSeconds as Dynamic) as Dynamic
+        if not util.isObject(probe) or not util.isNumber(headroomKbps) or not util.isNumber(cleanPlayedMs) then return invalid
+        if headroomKbps < playback.speedTest.MIN_KBPS or headroomKbps > playback.speedTest.MAX_KBPS then return invalid
+        if util.isTrue(probe.lower_bound) or not util.isNumber(probe.kbps) then return invalid
+        probeAt = seconds(probe.measured_at)
+        if probeAt <= 0 or probeAt > nowSeconds - Int(cleanPlayedMs / 1000) then return invalid
+        if util.isNumber(targetKbps) and targetKbps > 0 and probe.kbps >= targetKbps then return invalid
+        if headroomKbps < Int((probe.kbps * 5 + 3) / 4) then return invalid
+        reading = { kbps: Int(headroomKbps), lower_bound: true, measured_at: nowSeconds }
+        if util.isString(probe.transport) then reading.transport = probe.transport
+        return reading
     end function
 
     ' The reading a playback start sends as bandwidth_estimate_kbps: the

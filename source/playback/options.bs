@@ -3,6 +3,7 @@ import "pkg:/source/util/i18n.bs"
 import "pkg:/source/playback/values.bs"
 import "pkg:/source/playback/media.bs"
 import "pkg:/source/playback/sidecars.bs"
+import "pkg:/source/playback/refusedSubtitles.bs"
 import "pkg:/source/playback/tracks.bs"
 import "pkg:/source/playback/chapters.bs"
 import "pkg:/source/catalog/pickers.bs"
@@ -101,6 +102,10 @@ namespace playback.options
     ' Subtitle codecs Roku can only show burned in (no bitmap capability is
     ' claimed, spec section 9.7).
     const BITMAP_CODECS = "|pgs|pgssub|hdmv_pgs_subtitle|dvd_subtitle|dvdsub|vobsub|dvb_subtitle|dvbsub|xsub|"
+    ' The codecs silo-server shows as text (isTextSubtitleV3): a start names
+    ' only these for Auto, since any other codec, teletext included, the
+    ' server can only burn in or refuse (startSubtitle).
+    const TEXT_CODECS = "|srt|subrip|vtt|webvtt|ass|ssa|mov_text|tx3g|eia_608|eia608|cea_608|cea608|"
 
     ' Search Subtitles… on the Subtitles tab (playback.subtitleSearch): its
     ' row kind, and the outcome that opens the search.
@@ -864,6 +869,38 @@ namespace playback.options
         return trackOutcome(selection, false, invalid, KIND_AUDIO)
     end function
 
+    ' The Track in Roku's list (Video.availableAudioTracks) to select for the
+    ' plan's audio on an original (an MKV or MP4 the server sends as it is),
+    ' or "" to leave Roku's own pick. Roku plays an original's track by the
+    ' device's preferred audio language, not by the container's default
+    ' track that the server plans an original with (silo-roku#127). Roku's
+    ' Track is the container's track number, which the version's tracks do
+    ' not carry, so the plan's track maps by language, and only when no
+    ' other track on either list has that language. An HLS stream carries
+    ' the plan's audio alone.
+    function rokuAudioTrack(plan as Dynamic, version as Dynamic, rokuAudio as Dynamic) as String
+        if not util.isObject(plan) or not playback.values.isArray(rokuAudio) or rokuAudio.Count() < 2 then return ""
+        format = playback.media.streamFormat(plan.stream)
+        if format <> "mkv" and format <> "mp4" then return ""
+        tracks = trackList(version)
+        index = currentAudio(plan, version)
+        if index < 0 then return ""
+        language = languageKey(util.text(tracks[index].language))
+        if language = "" then return ""
+        for i = 0 to tracks.Count() - 1
+            if i <> index and languageKey(util.text(tracks[i].language)) = language then return ""
+        end for
+        found = invalid
+        for each entry in rokuAudio
+            if util.isObject(entry) and languageKey(util.text(entry.Language)) = language
+                if found <> invalid then return ""
+                found = entry
+            end if
+        end for
+        if found = invalid then return ""
+        return util.text(found.Track)
+    end function
+
     ' Roku names a sidecar by the TrackName it lists for the path the player
     ' gave it, or by that path (playback.sidecars.isTrack), and an MKV's own
     ' track by "mkv/<container_track_id>": one of the content's tracks, its
@@ -963,11 +1000,11 @@ namespace playback.options
     ' subtitlePrefs for afterStart. A picked audio track wins; otherwise the
     ' worker names the version's effective track, else chooses it with
     ' initialAudio, where the probe's codecs are known. A picked subtitle,
-    ' or Off, wins too. An Auto subtitle, like a
-    ' start without picks, names none, and the preferences choose among the
-    ' first plan's inventory for the audio that plan plays, as Android TV's
-    ' player does, because the watch projection has no combined subtitle
-    ' ordinal and only the plan says which audio the worker chose.
+    ' or Off, wins too. An Auto subtitle, like a start without picks, leaves
+    ' subtitleIndex at -1 here so the worker can resolve non-burn-in text
+    ' tracks up front against the expected audio (startSubtitle), while
+    ' afterStart still reconciles the first plan's inventory against the audio
+    ' that plan actually plays.
     function initialTracks(detail as Dynamic, prefs as Dynamic, picks as Dynamic) as Object
         if not util.isObject(prefs) then prefs = {}
         out = { audioIndex: -1, subtitleIndex: -1, subtitleRule: RULE_AUTO, subtitlePrefs: subtitlePreferences(detail, prefs) }
@@ -1005,23 +1042,161 @@ namespace playback.options
         return out
     end function
 
-    ' Android TV's selectBestCompatibleAudioTrackOrdinal: the preferred
-    ' language, then English, each tier taking its best main mix the device
-    ' plays as is, else its best main mix; with neither language present, a
-    ' playable default, a playable track, a default, then any track. "Best"
-    ' ranks codec quality, then channels, bitrate, and the default flag; the
-    ' earlier track wins a tie. -1 when there is no track.
+    ' The watch projection's subtitle_tracks in the server's combined order
+    ' (external tracks first, then embedded), in the shape autoSubtitle reads.
+    ' combined_index is the ordinal POST /api/v2/playback/start accepts.
+    function versionSubtitleEntries(version as Dynamic) as Object
+        out = []
+        if not util.isObject(version) then return out
+        for each track in playback.tracks.subtitleTracks(version.subtitle_tracks)
+            label = track.title
+            if label = "" then label = track.embeddedTitle
+            source = "embedded"
+            if track.external then source = "external"
+            out.Push({
+                combined_index: track.index,
+                language: track.language,
+                codec: track.codec,
+                forced: track.forced,
+                hearing_impaired: track.hearingImpaired,
+                label: label,
+                source: source,
+                unplayable: track.unplayable
+            })
+        end for
+        return out
+    end function
+
+    ' The audio ordinal a start is expected to play: chosenIndex when the
+    ' start names one, else the version's effective track (or default, else
+    ' first), refined by startAudio for this device's codecs; -1 without audio.
+    function expectedAudioIndex(audioTracks as Dynamic, effectiveAudioIndex as Dynamic, chosenIndex as Integer, device as Dynamic) as Integer
+        if not playback.values.isArray(audioTracks) or audioTracks.Count() = 0 then return -1
+        count = audioTracks.Count()
+        if chosenIndex >= 0 and chosenIndex < count then return chosenIndex
+        preferred = -1
+        if util.isNumber(effectiveAudioIndex) and effectiveAudioIndex >= 0 and effectiveAudioIndex < count
+            preferred = Int(effectiveAudioIndex)
+        else
+            for i = 0 to count - 1
+                if util.isObject(audioTracks[i]) and util.isTrue(audioTracks[i].default)
+                    preferred = i
+                    exit for
+                end if
+            end for
+            if preferred < 0 then preferred = 0
+        end if
+        return startAudio(audioTracks, preferred, device)
+    end function
+
+    ' The combined subtitle ordinal Auto asks for on POST /api/v2/playback/start,
+    ' or -1 to omit it and leave the decision to afterStart. Only a text track
+    ' (TEXT_CODECS): anything else the server burns in, which the first plan
+    ' sets aside while captions are Off (burnWanted), or refuses. Never an
+    ' ordinal the server already refused for this file this session.
+    function startSubtitle(autoSpec as Dynamic, audioTracks as Dynamic, audioIndex as Integer) as Integer
+        if not util.isObject(autoSpec) or not playback.values.isArray(autoSpec.entries) or not util.isObject(autoSpec.prefs) then return -1
+        audioLang = ""
+        if playback.values.isArray(audioTracks) and audioIndex >= 0 and audioIndex < audioTracks.Count() and util.isObject(audioTracks[audioIndex])
+            audioLang = util.text(audioTracks[audioIndex].language)
+        end if
+        found = autoSubtitle(autoSpec.entries, autoSpec.prefs, audioLang)
+        if found = invalid or not util.isNumber(found.combined_index) or burnOnly(found) then return -1
+        if Instr(1, TEXT_CODECS, "|" + LCase(util.text(found.codec).Trim()) + "|") = 0 then return -1
+        ordinal = Int(found.combined_index)
+        if playback.values.isArray(autoSpec.refused) and util.contains(autoSpec.refused, ordinal) then return -1
+        return ordinal
+    end function
+
+    ' The audio a start that names none plays, as silo-server resolves it
+    ' (playableStartAudioV3 over PreferUnconvertedAudioTrackV3): preferred,
+    ' the version's effective track, when the device plays it as it is
+    ' (playable); else the main mix in its language the device plays as it
+    ' is with at least the channels the conversion keeps (convertedChannels),
+    ' the most channels first, then Atmos, then the codec (serverCodecRank);
+    ' else preferred, converted. tracks are a version's audio tracks as the
+    ' server sends them, or playback.intent's; device is { codecs,
+    ' multichannelAac }, or invalid to take preferred as it is. A saved
+    ' series track is never refined; the detail page names that one itself.
+    function startAudio(tracks as Object, preferred as Integer, device as Dynamic) as Integer
+        if preferred < 0 or preferred >= tracks.Count() or not util.isObject(device) then return preferred
+        if playsAsIs(tracks, preferred, device) then return preferred
+        language = languageKey(util.text(tracks[preferred].language))
+        floor = convertedChannels(tracks[preferred], device)
+        found = -1
+        for i = 0 to tracks.Count() - 1
+            track = tracks[i]
+            if i <> preferred and not isCommentary(track) and languageKey(util.text(track.language)) = language and playsAsIs(tracks, i, device) and playback.values.number(track.channels, 0) >= floor
+                if found < 0 or betterStartAudio(track, tracks[found]) then found = i
+            end if
+        end for
+        if found < 0 then return preferred
+        return found
+    end function
+
+    ' Whether the device plays the track at position i as it is (playable).
+    function playsAsIs(tracks as Object, i as Integer, device as Object) as Boolean
+        return playable(tracks, [i], device).Count() > 0
+    end function
+
+    ' The channels a converted track keeps on this device: up to six where
+    ' it plays AC-3, E-AC-3, or multichannel AAC, else two.
+    function convertedChannels(track as Object, device as Object) as Integer
+        channels = playback.values.number(track.channels, 2)
+        ceiling = 2
+        if util.contains(device.codecs, "ac3") or util.contains(device.codecs, "eac3") or util.isTrue(device.multichannelAac) then ceiling = 6
+        if channels > ceiling then return ceiling
+        return channels
+    end function
+
+    ' silo-server's betterUnconvertedAudioTrack: more channels, then Atmos,
+    ' then the codec's rank.
+    function betterStartAudio(a as Object, b as Object) as Boolean
+        channelsA = playback.values.number(a.channels, 0)
+        channelsB = playback.values.number(b.channels, 0)
+        if channelsA <> channelsB then return channelsA > channelsB
+        if isAtmos(a) <> isAtmos(b) then return isAtmos(a)
+        return serverCodecRank(util.text(a.codec)) > serverCodecRank(util.text(b.codec))
+    end function
+
+    ' Atmos as silo-server reads it: its profile or layout says Atmos or
+    ' JOC; playback.intent's tracks carry the answer as atmos.
+    function isAtmos(track as Object) as Boolean
+        if util.isBoolean(track.atmos) then return track.atmos
+        detail = LCase(util.text(track.profile) + " " + util.text(track.layout))
+        return Instr(1, detail, "atmos") > 0 or Instr(1, detail, "joc") > 0
+    end function
+
+    ' silo-server's audioCodecQualityRanks: lossless, then DTS, E-AC-3,
+    ' AC-3, and AAC.
+    function serverCodecRank(codec as String) as Integer
+        family = codecFamily(codec)
+        if family = "truehd" or family = "flac" or family = "alac" or Left(LCase(codec), 3) = "pcm" then return 5
+        if family = "dts" or family = "dts_hd" then return 4
+        if family = "eac3" or family = "eac3_joc" then return 3
+        if family = "ac3" then return 2
+        if family = "aac" then return 1
+        return 0
+    end function
+
+    ' Android TV's selectBestCompatibleAudioTrackOrdinal, without its
+    ' English tier (silo-roku#159): the preferred language's best main mix
+    ' the device plays as is, else its best main mix; without that language,
+    ' a playable default, a playable track, a default, then any track.
+    ' "Best" ranks codec quality, then channels, bitrate, and the default
+    ' flag; the earlier track wins a tie. No language, or the original
+    ' language (tracks.isOriginalLanguage), has no language tier: the watch
+    ' projection gives no original_language, so this follows the server's
+    ' rule for an item whose original language is unknown (silo-server#6281).
+    ' -1 when there is no track.
     function initialAudio(tracks as Object, language as String, device as Dynamic) as Integer
         if tracks.Count() = 0 then return -1
         all = []
         for i = 0 to tracks.Count() - 1
             all.Push(i)
         end for
-        tiers = []
-        for each code in [languageKey(language), "en"]
-            if code <> "" and not util.contains(tiers, code) then tiers.Push(code)
-        end for
-        for each tier in tiers
+        tier = languageKey(language)
+        if tier <> "" and not playback.tracks.isOriginalLanguage(language)
             pool = []
             for each i in all
                 if languageKey(util.text(tracks[i].language)) = tier then pool.Push(i)
@@ -1032,7 +1207,7 @@ namespace playback.options
                 if found < 0 then found = bestAudio(tracks, mixes)
                 return found
             end if
-        end for
+        end if
         mixes = mainMixes(tracks, all)
         usable = playable(tracks, mixes, device)
         for each pool in [defaults(tracks, usable), usable, defaults(tracks, mixes), mixes]
@@ -1047,9 +1222,11 @@ namespace playback.options
     ' agrees. A picked track the server could not honour stays as the plan
     ' has it (subtitle_track_unavailable). Under the preferences, Android TV's
     ' resolveAutoSubtitle chooses from the plan's inventory against the
-    ' language of the plan's audio, and no choice means off. The content has
-    ' not played, so it reloads.
-    function afterStart(plan as Dynamic, version as Dynamic, initial as Object) as Dynamic
+    ' language of the plan's audio, and no choice means off; refusedStore
+    ' (playback.refusedSubtitles' store) names tracks the server at origin
+    ' refused for a file this session, which Auto does not ask for again. The
+    ' content has not played, so it reloads.
+    function afterStart(plan as Dynamic, version as Dynamic, initial as Object, refusedStore = invalid as Dynamic, origin = "" as String) as Dynamic
         if not util.isObject(plan) or initial.subtitleRule = RULE_PICK then return invalid
         current = playback.media.selectedSubtitle(plan)
         target = ""
@@ -1059,7 +1236,10 @@ namespace playback.options
             audioLanguage = ""
             if index >= 0 then audioLanguage = util.text(tracks[index].language)
             entry = autoSubtitle(subtitleEntries(plan), initial.subtitlePrefs, audioLanguage)
-            if entry <> invalid then target = entry.track_id
+            ' A track the server already refused for this file this
+            ' session (playback.refusedSubtitles) is not asked for again:
+            ' Auto plays none, as the readout says.
+            if entry <> invalid and not playback.refusedSubtitles.noted(refusedStore, origin, util.text(plan.effective_media_file_id), entry.combined_index) then target = entry.track_id
         end if
         if target = current then return invalid
         selection = keepAudio(plan)
@@ -1396,7 +1576,8 @@ namespace playback.options
     end function
 
     ' A codec as one family name: Android TV's audioPreferenceCodec, which
-    ' also reads Roku's Format names ("EAC3", "DD+", "AC3").
+    ' also reads Roku's Format names ("EAC3", "DD+", "AC3", and Roku OS 16's
+    ' "Dolby Digital Plus" and "Dolby Digital").
     function codecFamily(codec as String) as String
         lowered = LCase(codec)
         if Instr(1, lowered, "dd+") > 0 or Instr(1, lowered, "e-ac") > 0 then return "eac3"
@@ -1408,8 +1589,8 @@ namespace playback.options
         if Instr(1, token, "truehd") > 0 or token = "mlp" then return "truehd"
         if Instr(1, token, "eac3joc") > 0 or Instr(1, token, "ec3joc") > 0 then return "eac3_joc"
         if Instr(1, token, "dtshd") > 0 or Instr(1, token, "dtsma") > 0 then return "dts_hd"
-        if Left(token, 3) = "ec3" or token = "eac3" or token = "ddp" then return "eac3"
-        if Left(token, 3) = "ac3" or token = "dd" then return "ac3"
+        if Left(token, 3) = "ec3" or token = "eac3" or token = "ddp" or token = "dolbydigitalplus" then return "eac3"
+        if Left(token, 3) = "ac3" or token = "dd" or token = "dolbydigital" then return "ac3"
         if Left(token, 3) = "aac" then return "aac"
         if Left(token, 3) = "pcm" or Left(token, 4) = "lpcm" then return "pcm"
         return token
@@ -1482,8 +1663,32 @@ namespace playback.options
         return primary
     end function
 
+    ' ISO 639-2 codes (bibliographic and terminology), which Roku reports
+    ' for a stream's language, to the tag the server writes for the same
+    ' language (lang.CompatibleTag): ISO 639-1 where one exists, "fil"
+    ' for Tagalog. Macedonian's "mac" stays quoted: Roku's static channel
+    ' analysis reads a bare mac: key as the deprecated MAC address field
+    ' of roDeviceInfo.GetConnectionInfo() and fails the package.
     function languageAliases() as Object
-        return { ara: "ar", bul: "bg", cat: "ca", chi: "zh", zho: "zh", cze: "cs", ces: "cs", dan: "da", ger: "de", deu: "de", gre: "el", ell: "el", eng: "en", spa: "es", est: "et", per: "fa", fas: "fa", fin: "fi", fre: "fr", fra: "fr", heb: "he", hin: "hi", hrv: "hr", hun: "hu", ind: "id", ice: "is", isl: "is", ita: "it", jpn: "ja", kor: "ko", lit: "lt", lav: "lv", may: "ms", msa: "ms", nob: "nb", dut: "nl", nld: "nl", nor: "no", pol: "pl", por: "pt", rum: "ro", ron: "ro", rus: "ru", slo: "sk", slk: "sk", slv: "sl", srp: "sr", swe: "sv", tam: "ta", tel: "te", tha: "th", tur: "tr", ukr: "uk", vie: "vi" }
+        return {
+            aar: "aa", abk: "ab", ave: "ae", afr: "af", aka: "ak", amh: "am", arg: "an", ara: "ar", asm: "as", ava: "av", aym: "ay", aze: "az",
+            bak: "ba", bel: "be", bul: "bg", bih: "bh", bis: "bi", bam: "bm", ben: "bn", bod: "bo", tib: "bo", bre: "br", bos: "bs", cat: "ca",
+            che: "ce", cha: "ch", cos: "co", cre: "cr", ces: "cs", cze: "cs", chu: "cu", chv: "cv", cym: "cy", wel: "cy", dan: "da", deu: "de",
+            ger: "de", div: "dv", dzo: "dz", ewe: "ee", ell: "el", gre: "el", eng: "en", epo: "eo", spa: "es", est: "et", baq: "eu", eus: "eu",
+            fas: "fa", per: "fa", ful: "ff", fin: "fi", tgl: "fil", fij: "fj", fao: "fo", fra: "fr", fre: "fr", fry: "fy", gle: "ga", gla: "gd",
+            glg: "gl", grn: "gn", guj: "gu", glv: "gv", hau: "ha", heb: "he", hin: "hi", hmo: "ho", hrv: "hr", hat: "ht", hun: "hu", arm: "hy",
+            hye: "hy", her: "hz", ina: "ia", ind: "id", ile: "ie", ibo: "ig", iii: "ii", ipk: "ik", ido: "io", ice: "is", isl: "is", ita: "it",
+            iku: "iu", jpn: "ja", jav: "jv", geo: "ka", kat: "ka", kon: "kg", kik: "ki", kua: "kj", kaz: "kk", kal: "kl", khm: "km", kan: "kn",
+            kor: "ko", kau: "kr", kas: "ks", kur: "ku", kom: "kv", cor: "kw", kir: "ky", lat: "la", ltz: "lb", lug: "lg", lim: "li", lin: "ln",
+            lao: "lo", lit: "lt", lub: "lu", lav: "lv", mlg: "mg", mah: "mh", mao: "mi", mri: "mi", "mac": "mk", mkd: "mk", mal: "ml", mon: "mn",
+            mar: "mr", may: "ms", msa: "ms", mlt: "mt", bur: "my", mya: "my", nau: "na", nob: "nb", nde: "nd", nep: "ne", ndo: "ng", dut: "nl",
+            nld: "nl", nno: "nn", nor: "no", nbl: "nr", nav: "nv", nya: "ny", oci: "oc", oji: "oj", orm: "om", ori: "or", oss: "os", pan: "pa",
+            pli: "pi", pol: "pl", pus: "ps", por: "pt", que: "qu", roh: "rm", run: "rn", ron: "ro", rum: "ro", rus: "ru", kin: "rw", san: "sa",
+            srd: "sc", snd: "sd", sme: "se", sag: "sg", sin: "si", slk: "sk", slo: "sk", slv: "sl", smo: "sm", sna: "sn", som: "so", alb: "sq",
+            sqi: "sq", srp: "sr", ssw: "ss", sot: "st", sun: "su", swe: "sv", swa: "sw", tam: "ta", tel: "te", tgk: "tg", tha: "th", tir: "ti",
+            tuk: "tk", tsn: "tn", ton: "to", tur: "tr", tso: "ts", tat: "tt", twi: "tw", tah: "ty", uig: "ug", ukr: "uk", urd: "ur", uzb: "uz",
+            ven: "ve", vie: "vi", vol: "vo", wln: "wa", wol: "wo", xho: "xh", yid: "yi", yor: "yo", zha: "za", chi: "zh", zho: "zh", zul: "zu"
+        }
     end function
 
     function firstText(values as Object) as String

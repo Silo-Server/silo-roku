@@ -70,7 +70,7 @@ Source for every row: Roku certification criteria,
 | --- | --- | --- | --- | --- |
 | 1.1 | Video ads follow Roku's ad requirements | No ads | — | N/A |
 | 2.1 | Transactional apps use Roku Pay | Free, nothing for sale | — | N/A |
-| 2.2 | On-device authentication only; no off-device sign-up, sign-in, or activation | Sign-in leads with a QR code and a code approved at the server's /activate page, as on tvOS, with password sign-in (Roku's `DynamicKeyboard`) as the alternative, by the owner's decision of 2026-10-29 (spec 7.2). Companion sign-in (a phone approves a device login) and profile handoff (D-7) ship in every build too, all before Roku confirms them. A server with neither a code nor password sign-in gets an explanation and stops | Hardware runs 4 and 5, onboarding rows | At risk, owner-accepted |
+| 2.2 | On-device authentication only; no off-device sign-up, sign-in, or activation | Server setup opens directly on on-device address entry (with LAN discovery and Try the demo), and sign-in opens directly on on-device username and password (Roku's `DynamicKeyboard`) whenever offered (spec 5.4, 7.2). Companion sign-in (`_silopair-roku._tcp`) and "Use your phone instead" (device code / QR) remain optional secondary paths. **Release gate:** confirm Roku's ruling on whether optional secondary phone approval / QR code is accepted under Criterion 2.2 (flip `companion=false` if Roku requires it). Before submission, also verify `https://demo.siloserver.org` never redirects `POST /api/v2/auth/demo` and holds only store-safe public demo content (6.3). A server with neither password nor code sign-in gets an explanation and stops | Hardware runs 4 and 5, onboarding rows | Release gate open: Roku ruling on optional phone approval + demo server content/redirect check |
 | 2.3 | Instant Signup for SVOD above 10M hours a month | Not SVOD | — | N/A |
 | 2.4 | No nested apps, browsers, embedded screens, or cross-app features | None. The typed server address is a separate question (section 1, item 5) | Code | Met, pending Roku's answer on the typed address |
 | 2.5 | Disclose any payment SDK | None | — | N/A |
@@ -117,7 +117,7 @@ Source: [Static Analysis](https://developer.roku.com/dev/docs/static-analysis-to
 and the [`sca-cmd` changelog](https://devtools.web.roku.com/static-channel-analysis/CHANGELOG.md).
 Errors block publishing; warnings do not, today.
 
-- [x] Local `sca-cmd` 15.0.3 in CI, sha256-pinned (`scripts/sca.sh`,
+- [x] Local `sca-cmd` 16.1.0 in CI, sha256-pinned (`scripts/sca.sh`,
   assumption AG-7); CI fails on errors and on Monitoring warnings. The weekly
   job flags a new upstream build (`.github/workflows/sca-weekly.yml`).
 - [ ] Dashboard Static Analysis on a signed package. Never run: there is no
@@ -139,10 +139,11 @@ Errors block publishing; warnings do not, today.
 - [ ] "Customer Account Requirement": the dashboard reports an error when it
   finds on-device authentication and the app record does not select "A
   customer account is required". Select it.
-- [ ] `getUserData`: Static Analysis reports an error unless "all
-  authenticated channels" call Roku's Request for Information API, citing the
-  Roku Pay rules for subscription and ad-monetized apps. Whether it fires for
-  a free app with its own accounts is **unconfirmed** (Q4).
+- [x] `getUserData`: Confirmed blocking on the public app record (`888877`)
+  when "Can users sign in to your app?" is Yes (`RP 2.1`, `RP 4.1`).
+  `SignInScreen` now invokes `ChannelStore` `getUserData` (`email`,
+  `context: "signin"`) once on an empty Username field and falls back directly
+  to `DynamicKeyboard` on decline or error.
 
 ## 4. Deep Linking Tester
 

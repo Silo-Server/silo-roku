@@ -225,6 +225,44 @@ namespace tests
             m.assertEqual(cmds[1], { type: "error", reason: "transcoding_disabled", message: "Cannot play", retryable: false, serverUnreachable: false })
         end sub
 
+        @it("restarts without autoSubtitle and emits refused when the server refuses the auto subtitle at start")
+        sub _()
+            env = tests.fakeEnv()
+            state = m.newSession()
+            intent = { fileId: "3488950", autoSubtitle: { entries: [{ combined_index: 2, language: "eng", codec: "subrip", source: "embedded" }], prefs: { language: "en", mode: "always", showForced: true }, refused: [] } }
+            m.send(state, env, { type: "play", intent: intent, quality: "auto", autoplay: false, catalogRuntime: 2000 })
+            cmds = m.send(state, env, {
+                type: "startResult",
+                playback_attempt_id: state.mutation.command.playback_attempt_id,
+                kind: "ok",
+                decision: tests.terminalDecision("subtitle_conversion_unsupported", false),
+                context: { installationId: "inst-1", features: ["sequenced_progress_v1"], multichannelAac: false, outputContextId: "out-1", autoSubtitleIndex: 2 }
+            })
+            m.assertEqual(m.types(cmds), ["log", "refused", "start"])
+            m.assertEqual([cmds[0].level, cmds[0].message], ["warn", "the auto subtitle was refused at start; starting without it"])
+            m.assertEqual(cmds[1], { type: "refused", operation: "start", reason: "subtitle_conversion_unsupported", fileId: "3488950", tracks: { subtitle: { index: 2 } } })
+            m.assertFalse(cmds[2].intent.DoesExist("autoSubtitle"), "the retry drops autoSubtitle without mutating the original intent")
+            m.assertTrue(intent.DoesExist("autoSubtitle"))
+            ' A refusal the server may lift is not noted, but the start still
+            ' goes again without the subtitle.
+            state = m.newSession()
+            m.send(state, env, { type: "play", intent: intent, quality: "auto", autoplay: false, catalogRuntime: 2000 })
+            cmds = m.send(state, env, {
+                type: "startResult",
+                playback_attempt_id: state.mutation.command.playback_attempt_id,
+                kind: "ok",
+                decision: tests.terminalDecision("subtitle_artifact_unavailable", true),
+                context: { installationId: "inst-1", features: ["sequenced_progress_v1"], multichannelAac: false, outputContextId: "out-1", autoSubtitleIndex: 2 }
+            })
+            m.assertEqual(m.types(cmds), ["log", "start"])
+            m.assertFalse(cmds[1].intent.DoesExist("autoSubtitle"))
+            ' A start without autoSubtitleIndex still terminates normally.
+            state = m.newSession()
+            m.play(state, env, false)
+            cmds = m.startResult(state, env, "ok", tests.terminalDecision("subtitle_conversion_unsupported", false))
+            m.assertEqual(m.types(cmds), ["routeEvent", "error"])
+        end sub
+
         @it("mints a new attempt for a retryable session_expired")
         sub _()
             env = tests.fakeEnv()
@@ -770,13 +808,36 @@ namespace tests
             m.assertEqual(ParseJson(m.send(state, env, { type: "tick" })[0].bodyText).position, 1805, "progress reports source positions")
         end sub
 
-        @it("reanchors at 0 for a target in the first 10 s, and only a copy remux early")
+        @it("reanchors at 0 for a target in the first 10 s without the hold, and only a copy remux early")
         sub _()
             env = tests.fakeEnv()
             state = m.playing(env, tests.remuxPlan("plan-1", "v3:k1", 1195, 1200))
             m.assertEqual(m.cmd(m.send(state, env, { type: "seekTo", position: 4 }), "replan").members.position_seconds, tests.dbl(0))
             cmds = m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
-            m.assertEqual(m.cmd(cmds, "load").playerStart, tests.dbl(4))
+            load = m.cmd(cmds, "load")
+            m.assertEqual(load.playerStart, tests.dbl(4))
+            m.assertTrue(state.plan.leadIn)
+            ' Roku joins up to about 10 s in and ignores a PlayStart below
+            ' that: holding only makes the playlist longer at its first read.
+            m.assertFalse(load.DoesExist("holdMs"), "no hold under 10 s")
+            m.player(state, env, "playing")
+            cmds = m.position(state, env, tests.dbl(10.033))
+            m.assertEqual(m.types(cmds), ["log"], "no seek back below where Roku joined")
+            m.assertEqual(cmds[0].message, "the load started past its start; no lead-in before it")
+
+            ' A target of exactly 10 s holds.
+            state = m.playing(env, tests.remuxPlan("plan-1", "v3:k1", 1195, 1200))
+            m.assertEqual(m.cmd(m.send(state, env, { type: "seekTo", position: 10 }), "replan").members.position_seconds, tests.dbl(0))
+            m.assertEqual(m.cmd(m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0))), "load").holdMs, 1500)
+
+            ' Seeking to 0 has no lead-in before it and opens without holding 1.5 s.
+            state = m.playing(env, tests.remuxPlan("plan-1", "v3:k1", 1195, 1200))
+            m.assertEqual(m.cmd(m.send(state, env, { type: "seekTo", position: 0 }), "replan").members.position_seconds, tests.dbl(0))
+            cmds = m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
+            zeroLoad = m.cmd(cmds, "load")
+            m.assertEqual(zeroLoad.playerStart, tests.dbl(0))
+            m.assertFalse(zeroLoad.DoesExist("holdMs"))
+            m.assertFalse(state.plan.leadIn)
 
             ' A plan with a seek window that ends reanchors outside it at the
             ' target, as it always has.
@@ -831,7 +892,7 @@ namespace tests
             m.send(state, env, { type: "trackChange", tracks: { audio: { id: "file:42:audio:1", index: 1 } } })
             cmds = m.replanResult(state, env, "rejected", invalid)
             m.assertEqual(m.types(cmds), ["log", "refused"])
-            m.assertEqual(cmds[1], { type: "refused", operation: "track_change" })
+            m.assertEqual(cmds[1], { type: "refused", operation: "track_change", tracks: { audio: { id: "file:42:audio:1", index: 1 } } }, "with what it asked for")
             m.assertEqual(state.plan.data.plan_id, "plan-1", "the plan playing stays")
             m.send(state, env, { type: "qualityChange", quality: "720p-medium" })
             m.assertEqual(m.cmd(m.replanResult(state, env, "rejected", invalid), "refused"), { type: "refused", operation: "quality_change" })
@@ -2025,6 +2086,79 @@ namespace tests
             m.assertEqual(cmds[0].message, "the load started past its start; seeking back")
         end sub
 
+        @it("does not reanchor or seek back a growing copy remux that starts late with less than 10 s before its start")
+        sub _()
+            env = tests.fakeEnv()
+            for each startAt in [0, 4]
+                state = m.newSession()
+                m.play(state, env, false)
+                m.startResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, startAt)))
+                m.player(state, env, "playing")
+                cmds = m.position(state, env, tests.dbl(startAt + 6.4))
+                m.assertEqual(m.types(cmds), ["log"])
+                m.assertEqual([cmds[0].level, cmds[0].message], ["warn", "the load started past its start; no lead-in before it"])
+            end for
+
+            ' A stream that starts past 0 but that Roku plays within 3 s of
+            ' where it would join a stream from 0 plays on too.
+            state = m.newSession()
+            m.play(state, env, false)
+            m.startResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 2, 4)))
+            m.player(state, env, "playing")
+            m.assertEqual(m.types(m.position(state, env, tests.dbl(8.041))), ["log"], "at 10 s: a stream from 0 lands no nearer")
+
+            ' A complete VOD copy remux (can_seek_anywhere) still seeks back to 0.
+            vod = tests.remuxPlan("plan-1", "v3:k1", 0, 0)
+            vod.timeline.can_seek_anywhere = true
+            state = m.newSession()
+            m.play(state, env, false)
+            m.startResult(state, env, "ok", tests.playable("s-1", vod))
+            m.player(state, env, "playing")
+            cmds = m.position(state, env, tests.dbl(6.4))
+            m.assertEqual(m.types(cmds), ["log", "seek"])
+            m.assertEqual(cmds[0].message, "the load started past its start; seeking back")
+            m.assertEqual(tests.viaJson(cmds[1].playerPosition), 0)
+
+            ' isGrowingCopyRemux distinguishes growing copy remuxes from VOD, transcode, and direct plans.
+            m.assertTrue(playback.session.isGrowingCopyRemux(tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
+            m.assertFalse(playback.session.isGrowingCopyRemux(vod))
+            m.assertFalse(playback.session.isGrowingCopyRemux(tests.directPlan("plan-1", "v3:k1")))
+            m.assertFalse(playback.session.isGrowingCopyRemux(tests.transcodePlan("plan-1", "v3:k1", 8000)))
+            m.assertFalse(playback.session.isGrowingCopyRemux(invalid))
+        end sub
+
+        @it("reanchors an early resume whose stream starts past 0 when Roku plays it past where it would join a stream from 0")
+        sub _()
+            env = tests.fakeEnv()
+            ' A resume at 8 s on a stream from its 8 s keyframe, which Roku
+            ' joined 8 s in: 16 s, where a stream from 0 joins about 10 s in.
+            state = m.newSession()
+            m.play(state, env, false)
+            m.startResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 8, 8)))
+            m.player(state, env, "playing")
+            cmds = m.position(state, env, tests.dbl(8.041))
+            m.assertEqual(m.types(cmds), ["log", "replan"])
+            m.assertEqual(cmds[0].message, "the load started past its start; reanchoring there")
+            m.assertEqual(cmds[1].members.position_seconds, tests.dbl(0), "the stream from 0")
+            load = m.cmd(m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0))), "load")
+            m.assertEqual(load.playerStart, tests.dbl(8))
+            m.assertFalse(load.DoesExist("holdMs"))
+            ' Roku joins the new stream 10 s in, within 3 s of the target.
+            m.player(state, env, "playing")
+            m.assertEqual(m.position(state, env, tests.dbl(10.033)), [])
+            ' Joined 12 s in (6 s segments), it plays on: no second reanchor.
+            state = m.newSession()
+            m.play(state, env, false)
+            m.startResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 8, 8)))
+            m.player(state, env, "playing")
+            m.position(state, env, tests.dbl(8.041))
+            m.replanResult(state, env, "ok", tests.playable("s-1", tests.remuxPlan("plan-1", "v3:k1", 0, 0)))
+            m.player(state, env, "playing")
+            cmds = m.position(state, env, tests.dbl(12.033))
+            m.assertEqual(m.types(cmds), ["log"])
+            m.assertEqual(cmds[0].message, "the load started past its start; no lead-in before it")
+        end sub
+
         @it("seeks a lead-in load Roku opened short of its start forward to it once, and judges the landing")
         sub _()
             env = tests.fakeEnv()
@@ -2845,7 +2979,7 @@ namespace tests
             ' The viewer changes the audio; the server refuses it.
             replan = m.cmd(m.send(state, env, { type: "trackChange", tracks: { audio: { id: "audio-2", index: 2 } }, inPlace: false }), "replan")
             m.assertEqual(replan.members.operation, "track_change")
-            m.assertEqual(m.cmdsOf(m.replanResult(state, env, "rejected", invalid), "refused"), [{ type: "refused", operation: "track_change" }])
+            m.assertEqual(m.cmdsOf(m.replanResult(state, env, "rejected", invalid), "refused"), [{ type: "refused", operation: "track_change", tracks: { audio: { id: "audio-2", index: 2 } } }])
             ' Then seeks: the content has not played, so the seek moves its start.
             env.t = env.t + 10000
             m.send(state, env, { type: "seekTo", position: 420 })
@@ -3206,7 +3340,8 @@ namespace tests
             m.choose(state, env, "audio", 2)
             m.choose(state, env, "subtitle", "file:42:subtitle:0")
             cmds = m.replanResult(state, env, "rejected", invalid)
-            m.assertEqual(m.cmd(cmds, "refused"), { type: "refused", operation: "track_change" })
+            refusal = m.cmd(cmds, "refused")
+            m.assertEqual([refusal.type, refusal.operation, refusal.tracks.audio.index], ["refused", "track_change", 2], "the audio change it refused")
             m.assertEqual(m.cmd(cmds, "replan").members.selected_tracks, { audio: { id: "file:42:audio:0", index: 0 }, subtitle: { id: "file:42:subtitle:0", index: 0 } })
         end sub
 
@@ -3235,13 +3370,25 @@ namespace tests
             m.choose(state, env, "audio", 2)
             cmds = m.replanResult(state, env, "ok", tests.terminalDecision("subtitle_burn_in_source_unsupported", false))
             m.assertEqual(m.types(cmds), ["log", "refused", "replan"], "no route event, stop job, or error")
-            m.assertEqual(cmds[1], { type: "refused", operation: "track_change", reason: "subtitle_burn_in_source_unsupported" })
+            m.assertEqual([cmds[1].type, cmds[1].operation, cmds[1].reason, cmds[1].tracks.subtitle.id], ["refused", "track_change", "subtitle_burn_in_source_unsupported", "file:42:subtitle:3"], "naming the subtitle it refused")
+            m.assertInvalid(cmds[1].retryable, "the player notes it for the session")
             m.assertEqual(state.plan.data.plan_id, "plan-1", "the plan playing stays")
             m.assertEqual(state.phase, "active")
             m.assertEqual(cmds[2].members.selected_tracks, { audio: { id: "file:42:audio:2", index: 2 } }, "the audio behind it asks for the plan's own subtitle, none")
             ' Any other terminal still ends playback.
             cmds = m.replanResult(state, env, "ok", tests.terminalDecision("audio_conversion_unsupported", false))
             m.assertEqual(m.types(cmds), ["routeEvent", "job", "error"])
+        end sub
+
+        @it("marks a retryable subtitle_* refusal of a subtitle change, so the player does not note the track")
+        sub _()
+            env = tests.fakeEnv()
+            state = m.playing(env, m.recordedPlan("plan-1", invalid, invalid))
+            m.choose(state, env, "subtitle", "file:42:subtitle:3")
+            cmds = m.replanResult(state, env, "ok", tests.terminalDecision("subtitle_artifact_unavailable", true))
+            m.assertEqual(m.types(cmds), ["log", "refused"])
+            m.assertEqual([cmds[1].reason, cmds[1].retryable, cmds[1].tracks.subtitle.id], ["subtitle_artifact_unavailable", true, "file:42:subtitle:3"])
+            m.assertEqual(state.plan.data.plan_id, "plan-1", "the plan playing stays")
         end sub
 
         @it("switches a subtitle chosen behind another change in place only when that change keeps the content")

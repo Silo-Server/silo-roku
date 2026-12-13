@@ -2186,7 +2186,7 @@ formatting for changed BrightScript, package size, and whitespace checks.
 sideloaded, signed in to the lab server. The package from `main` was played
 first for comparison.
 
-- `main`: Dark Matter S2E2 (58 min, a credits range about 60 s before the
+- `main`: a library series' S2E2 (58 min, a credits range about 60 s before the
   end) opened Up Next at the credits counting down the runtime left (43 at
   the capture, from about 60), with no On Deck row and no runtime line
   under the episode title.
@@ -2199,9 +2199,9 @@ first for comparison.
   countdown. Down three times reached the first On Deck card (lifted,
   captioned); Right four times scrolled the strip past the fourth card; Up
   went to the toggle; Back closed the panel and playback went on.
-- OK on The Commuter (Continue Watching, 37 min in) played it from 37:19,
+- OK on a library film (Continue Watching, 37 min in) played it from 37:19,
   with the Up Next button showing for a movie. 30 s before its end Up Next
-  offered the first On Deck item (Dark Matter S2E3, at the top of Continue
+  offered the first On Deck item (that series' S2E3, at the top of Continue
   Watching) with the row's other items, counting from 30; it advanced to
   S2E3, which resumed at its saved position.
 - On S2E3, Keep Watching 30 s before the end closed the panel; the end
@@ -2377,12 +2377,74 @@ folder. Assumption AG-654.
 
 | Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 Roku's numbering of renditions (AG-654) | 2026-11-01 | 55R625 / 15.3.4 | TV | Bewitched (2005), copy remux and transcode, 32 SRT renditions | Spanish SRT selected (no rendition `DEFAULT`), then Chinese (Simplified), the 4th rendition, selected and the quality changed | PASS | Each listed track's `Description` was its `NAME`. With no rendition `DEFAULT`, Roku's `webvtt/<n>` was the n-th rendition. With Chinese `DEFAULT=YES` on a new transport, Roku named Chinese `webvtt/1`, English `webvtt/2`, English (SDH) `webvtt/3`, Arabic `webvtt/4`, and the 5th onwards by their place. |
+| P1 Roku's numbering of renditions (AG-654) | 2026-11-01 | 55R625 / 15.3.4 | TV | a 2005 film, copy remux and transcode, 32 SRT renditions | Spanish SRT selected (no rendition `DEFAULT`), then Chinese (Simplified), the 4th rendition, selected and the quality changed | PASS | Each listed track's `Description` was its `NAME`. With no rendition `DEFAULT`, Roku's `webvtt/<n>` was the n-th rendition. With Chinese `DEFAULT=YES` on a new transport, Roku named Chinese `webvtt/1`, English `webvtt/2`, English (SDH) `webvtt/3`, Arabic `webvtt/4`, and the 5th onwards by their place. |
 | P2 `webvtt/<index>` preselect | 2026-11-01 | 55R625 / 15.3.4 | TV | as P1 | Chinese selected, Quality to 1080p High | FAIL (build not shipped) | The content named `webvtt/4`; Roku played it, Arabic, from its listing to the settle check, which selected `webvtt/1`. |
 | P3 `webvtt/1` preselect | 2026-11-01 | 55R625 / 15.3.4 | TV | as P1 | Chinese selected, Quality to 1080p High, then 1080p Medium | PASS | Roku played `webvtt/1`, Chinese, at its listing, the first frame and the settle check, with no `subtitleTrack` write; Chinese cues on screen (as boxes: the TV has no CJK font) right after the first frame; no English. Before the playlist loaded, Roku listed the preselected `TrackName` alone (`Language` `eng`, no `Description`). |
-| P4 a sidecar beside the renditions | 2026-11-01 | 55R625 / 15.3.4 | TV | Bewitched with its Spanish SRT; Unthinkable (2020), 720p transcode, French (Canadian) rendition to the external Arabic SRT | the sidecar selected; the first build also named its path in `SubtitleConfig` | PASS with the hold | Roku played `webvtt/1`, English, at its listing and first frame in both builds, while `subtitleTrack` was the sidecar; the hold showed nothing until the settle check selected the sidecar, then its cues (Arabic first seen 8 s after the first frame, between cues before that). No English on screen. |
+| P4 a sidecar beside the renditions | 2026-11-01 | 55R625 / 15.3.4 | TV | P1's film with its Spanish SRT; a 2020 film, 720p transcode, French (Canadian) rendition to the external Arabic SRT | the sidecar selected; the first build also named its path in `SubtitleConfig` | PASS with the hold | Roku played `webvtt/1`, English, at its listing and first frame in both builds, while `subtitleTrack` was the sidecar; the hold showed nothing until the settle check selected the sidecar, then its cues (Arabic first seen 8 s after the first frame, between cues before that). No English on screen. |
 
 - Not covered: a reload on a reused transport whose playlist keeps another
   plan's `DEFAULT` with a rendition selected, where the listing should name
   the plan's rendition otherwise and hold; the unit tests cover it. The Ultra
   has not run the preselect.
+
+## 2026-12-02 copy remux starts and seeks on a growing playlist (Ultra, OS 16.0.4)
+
+2026-12-02, physical Ultra 4850X on Roku OS 16.0.4 build 853, an
+`npm run sideload:dev` build of this app with the AG-662 start fix, signed in
+to an isolated lab stack on silo-server main through a request-logging relay.
+The stack serves a copy remux as the growing MPEG-TS playlist
+(`server_remux_hls`, `hls_packaging_required`, 2 s segments). The profile's
+subtitles are always/English, so every start runs Auto; caption mode was Off on
+the device. Facts come from the console, ECP `query/media-player`, the relay's
+request log, and the server's route events. Screenshots and the console stay in
+the tester's private evidence folder. Assumption AG-662.
+
+| Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Copy remux start from 0 (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 MKV HEVC Main 10 2160p DV P8.1 (HDR10 base), E-AC-3 JOC 5.1, 38 SRT | Detail Play, Auto subtitle; three starts | PASS | One start request each, naming the Auto subtitle; no `track_change`, reanchor or seek back. Roku read 10, 15 and 14 listed segments and joined at about 2, 10.033 and 10.033 s; the two starts more than 3 s late logged it and played on. First frame 1617, 1597 and 1426 ms; 71–73 s played, no stall. The WebVTT rendition loaded each time. Before the change (spike A1, same stack and file), each start made three loads and ended at 9.9 s. |
+| Copy remux resume (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | Detail Resume, 300 s saved (start 293 s after the 7 s rewind) | PASS | The first load joined 3.03 s past its start; one lead-in reanchor (a stream from 11 s before the target, 1.5 s hold) joined at 292.03 s, 0.97 s before the target. No second reanchor; 63 s played, no stall. |
+| Copy remux early resume (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | deep link, 13 s saved (start 6 s); Detail offers Resume only past 30 s | PASS | The stream started at 4 s and Roku joined at 14.03 s, more than 13 s in; one reanchor to a stream from 0, which Roku joined at 10.03 s, and the player played on. 65 s played, no stall. |
+| Copy remux seek under 10 s (AG-662) | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | Left from about 14.5 s (target 4.53 s) | PASS | One `seek_reanchor` to a stream from 0, without the hold; Roku joined at 10.03 s, 5.5 s past the target, and played on. No further reload. |
+| Copy remux far seek | 2026-12-02 | 4850X / 16.0.4 | HDMI, not verified | FX-039 | voice transport "forward 1200 s" from 40.03 s | PASS | One `seek_reanchor` with a lead-in stream from 1228 s; Roku landed at 1240.03 s, on the target, and played 39 s with no stall. |
+
+- Not covered: cues on screen (caption mode Off; the rendition loaded) and
+  audio. The console logs only that the start carries `subtitle_track_index`,
+  not its value; `afterStart` sent no `track_change`, so it matched the first
+  plan. Detail cannot offer the early resume, so the 13 s position was saved
+  through the sync API and started with a deep link, which applies the same
+  Resume rule.
+- The far seek was a Roku voice transport event sent through ECP `input`;
+  ECP Right presses arrive 0.3 s apart, past the 200 ms merge. The injected
+  event carries no `id`, so `EventResponse` printed a BrightScript error; real
+  voice events carry one.
+- In the seek run, the old load's segment prefetches reached the reanchor's new
+  FFmpeg run and got four 404s before the old `Video` node stopped. Playback was
+  not affected.
+
+## 2026-12-05 an original's audio track (TCL, OS 16.0.4)
+
+2026-12-05, physical TCL 55R625 Roku TV on Roku OS 16.0.4, device language
+English, `npm run sideload:dev` builds of main (before) and of the
+silo-roku#127 fix (after), signed in to an isolated lab stack on
+silo-server main through a relay. Fixtures are generated MKV files, H.264
+1080p with two 5.1 audio tracks: "Korean default" (Korean E-AC-3, the
+default, then English AC-3), the same with both tracks E-AC-3, and "English
+default" (English AC-3, the default, then Korean E-AC-3). The tracks' codecs
+differ so that the console's `audioformat` and ECP `query/media-player`
+show which one Roku plays. Assumption AG-663.
+
+| Test | Date | Device / OS | Sink | File class | Harness settings | Result | Observed facts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Korean default under Auto, before | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | main build; Detail Audio "Auto · Korean · EAC3 · 5.1", Play | FAIL | Start without `audio_track_index`; plan `original_http` (`validated_original_playback`), `audio_codec` eac3. First frame `audioformat` ac3, ECP `audio="ac3"`: Roku plays English. Options Stats: Recipe "h264/eac3 6 ch", Audio format "ac3". |
+| Korean picked on Detail, before | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | main build; Detail Audio Korean, Play | FAIL | The start carries `audio_track_index`; same plan; Roku plays ac3. |
+| Options English, then Korean, before | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | main build; Options Audio English, then Korean | FAIL | English: `track_change` to `server_remux_hls` (`hls_packaging_required`), ac3, as planned. Korean: `track_change` back to `original_http` eac3; Roku plays ac3 again, with Korean checked in Options. |
+| Roku's list at the first frame (probe) | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default; both E-AC-3 | main with a log-only probe | — | `Video.audioTrack` read ""; `availableAudioTracks` listed `[{Track:"2", Language:"kor", Format:"Dolby Digital Plus"}, {Track:"3", Language:"eng", Format:"Dolby Digital"}]`, and "Dolby Digital Plus" for both tracks of the second file. |
+| The three paths, after | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | fix build; Detail Auto, Detail Korean, Options English then Korean | PASS | Each `original_http` first frame logs "the plan's audio track is selected" `{track: "2", reported: "2"}`; Roku rebuffers about 0.4 s and reports `audioformat` eac3, ECP `audio="eac3"`. Options Stats: Recipe "h264/eac3 6 ch", Audio format "eac3". The English remux is unchanged (one track, nothing written). |
+| Seeks and pause after the write | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default | write probe; Right, Right, Left, Play ×2 | PASS | eac3 after each skip and after pause and resume; no overlay choice or `track_change`. |
+| Track already playing | 2026-12-05 | 55R625 / 16.0.4 | TV | English default | fix build; deep link | PASS | Track "2" written; no rebuffer or state change; ac3 throughout. |
+| Both tracks E-AC-3 | 2026-12-05 | 55R625 / 16.0.4 | TV | Korean default, both E-AC-3 | fix build; deep link | PASS | Track "2" written, then the same 0.4 s rebuffer as a switch; the codec cannot show which track plays. |
+
+- Not covered: audio heard (the TV's output was not captured), other Roku
+  models, MP4 originals, a plan adopted while paused, and Watch Party.
+- The TV's `*` key opens its own settings during full-screen playback, so
+  Roku's audio overlay was not exercised.

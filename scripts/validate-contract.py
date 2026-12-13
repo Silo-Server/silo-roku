@@ -32,17 +32,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
 SCHEMAS = json.loads((FIXTURES / "openapi" / "playback-v3.json").read_text())["components"]["schemas"]
 # Members newer than the pinned schema, which the client sends only when the
-# server advertises the feature that honors them (assumption AG-171):
-# dv8_base_layer_compatibility_ids under dv8_base_layer_compatibility_ids_v1,
-# from silo-server roku/dv8-bl-compat-ids (2110cf8ac, not on main yet),
-# written here until scripts/sync-fixtures.sh can bring the server's schema
-# in. Drop an entry once the sync brings the member in (a native_embedded
-# entry's limitations came in with the fixtures from e3af98b06).
-PROPOSED = {
-    "DeliveryCapabilityV3": {
-        "dv8_base_layer_compatibility_ids": {"type": "array", "maxItems": 16, "items": {"type": "integer", "minimum": 0, "maximum": 15}},
-    },
-}
+# server advertises the feature that honors them, written here until
+# scripts/sync-fixtures.sh can bring the server's schema in. Drop an entry
+# once the sync brings the member in. Empty since the fixtures from
+# e0effaf44 (Silo-Server/silo-server#5760) brought in
+# DeliveryCapabilityV3.dv8_base_layer_compatibility_ids, which the client
+# sends under dv8_base_layer_compatibility_ids_v1 (assumption AG-171).
+PROPOSED = {}
 for _schema, _members in PROPOSED.items():
     for _name, _member in _members.items():
         if _name in SCHEMAS[_schema]["properties"]:
@@ -308,6 +304,7 @@ def server_problems(body, kind):
                     errors.append(f"Dolby Vision profile {level['profile']} level exceeds the display record")
     for name, delivery in context["deliveries"].items():
         errors += hdr_problems(delivery.get("hdr_details"), f"deliveries.{name}.hdr_details")
+        # validateBLCompatibilityIDsV3; the schema does not mark the list uniqueItems.
         ids = delivery.get("dv8_base_layer_compatibility_ids", [])
         if len(set(ids)) != len(ids):
             errors.append(f"deliveries.{name}.dv8_base_layer_compatibility_ids repeats an ID")
@@ -546,6 +543,12 @@ def self_test(sample):
         "a proposed plan whose rendition names another row": rendition({"name": "B", "index": 2}, 2),
     }
     failed += [name for name, plan in rendition_cases.items() if not proposed_problems(plan)]
+    # The schema has no uniqueItems, so only the repeat rule refuses a
+    # repeated base-layer ID; the DV8 golden carries the claim and [1].
+    dv8 = json.loads((FIXTURES / "golden" / "start" / "dev-tv-tcl-55r625-dv8-base-layer.json").read_text())
+    dv8["client_playback_context"]["deliveries"]["original_http"]["dv8_base_layer_compatibility_ids"] = [1, 1]
+    if not any("repeats an ID" in e for e in problems(dv8, "start")):
+        failed.append("a repeated base-layer ID")
     replan_errors = []
     walk({"$ref": "#/components/schemas/PlaybackReplanBody"}, {"operation": "rewind"}, "replan", replan_errors)
     if not any("not one of" in e for e in replan_errors):

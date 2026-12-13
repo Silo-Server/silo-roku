@@ -49,6 +49,10 @@ KILL_AFTER = 10
 # a shard's specs create, so the specs that build players and detail pages
 # are spread out; the longest shards come first.
 SHARDS = [
+    # The grid pagination specs take most of tests/catalog/'s wall time and
+    # pushed the combined catalog shard past the 300 s CI timeout once the
+    # episode-range specs joined it.
+    ("catalog-grid", ["catalog/grid.spec.bs"]),
     ("catalog", ["catalog", "views/detailPersonalBack.spec.bs", "views/detailExtras.spec.bs", "views/detailBoxSet.spec.bs"]),
     ("playback", ["playback"]),
     ("player-captions", ["player/captions.spec.bs"]),
@@ -60,18 +64,25 @@ SHARDS = [
     ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
     ("detail-tracks", ["views/detailTracks.spec.bs", "auth", "control"]),
     ("views", ["views"]),
+    # The multi-episode row specs build detail pages; the views shard sat at
+    # its heap limit without them.
+    ("detail-ranges", ["views/detailEpisodeRange.spec.bs"]),
     ("player", ["player"]),
     # The player shard sat at its heap limit (it ran out at 1,900 MB before
     # the shared catalog arrived), and the catalog's larger tables tipped it
     # over on CI: the card overlay specs run on their own.
     ("player-overlays", ["player/overlays.spec.bs"]),
     # The catalog's error.* and home.section.* keys tipped the player shard
-    # over again: the skip-credits specs run on their own too.
-    ("player-credits", ["player/skipCredits.spec.bs"]),
+    # over again: the skip-credits specs run on their own too, and the
+    # skip-recap specs beside them.
+    # The preferences cache specs build players too, so they join this small shard.
+    ("player-credits", ["player/skipCredits.spec.bs", "player/skipRecap.spec.bs", "player/preferencesCache.spec.bs"]),
     # The party player's specs outgrew the player shard's heap once main's
     # rendition and native-subtitle specs joined it.
     ("player-party", ["player/party.spec.bs"]),
-    ("player-remote", ["player/shuffle.spec.bs", "player/remote.spec.bs", "player/voice.spec.bs"]),
+    # The audio track spec builds a player too, so it joins this shard rather
+    # than the player shard at its heap limit.
+    ("player-remote", ["player/shuffle.spec.bs", "player/remote.spec.bs", "player/voice.spec.bs", "player/audioTrack.spec.bs"]),
     ("screens", ["library", "people", "personal", "search", "settings", "calendar"]),
     # Home's screens and the row page outgrew the screens shard's heap on CI.
     ("home", ["home"]),

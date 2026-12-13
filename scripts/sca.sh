@@ -15,9 +15,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The jar's Implementation-Version; Roku's changelog dates it 2026-10-26.
-SCA_CMD_VERSION=15.0.3
-SCA_CMD_SHA256=c88c544f967be5055e762ec9267175a34efc17fc6f9f065bd015c4cd45aa67e6
+# The jar's Implementation-Version; Roku's changelog dates it 2026-12-01.
+SCA_CMD_VERSION=16.1.0
+SCA_CMD_SHA256=7bf964a33270ce3de6d8253917f9e9564353bad6b52f5333984dd1ca92b3e586
+# The oldest Java the pinned jar runs on (Roku moved to Java 25 in 16.0.1).
+# The java-version in the ci and release workflows must match.
+SCA_CMD_JAVA=25
 url=${SCA_CMD_URL:-https://devtools.web.roku.com/static-channel-analysis/sca-cmd.zip}
 changelog=https://devtools.web.roku.com/static-channel-analysis/CHANGELOG.md
 
@@ -46,7 +49,8 @@ fetch_pinned() {
     echo "The downloaded sca-cmd.zip does not match the pinned $SCA_CMD_VERSION ($SCA_CMD_SHA256)." >&2
     echo "Roku replaces the unversioned download in place, so the pin needs a deliberate bump." >&2
     echo "Downloaded sha256: $actual (Implementation-Version: ${version:-unknown})" >&2
-    echo "Review $changelog, then bump SCA_CMD_VERSION and SCA_CMD_SHA256 in scripts/sca.sh." >&2
+    echo "Review $changelog, then bump SCA_CMD_VERSION and SCA_CMD_SHA256 in scripts/sca.sh" >&2
+    echo "(and SCA_CMD_JAVA with the workflows' java-version if the new jar needs a newer Java)." >&2
     exit 1
 }
 
@@ -67,7 +71,12 @@ fi
 package=${1:-out/silo-roku.zip}
 [ -e "$package" ] || { echo "missing $package; run npm run build" >&2; exit 1; }
 package=$(cd "$(dirname "$package")" && pwd)/$(basename "$package")
-command -v java > /dev/null || { echo "sca-cmd needs Java (21 in CI) on PATH" >&2; exit 1; }
+command -v java > /dev/null || { echo "sca-cmd $SCA_CMD_VERSION needs Java $SCA_CMD_JAVA or later on PATH" >&2; exit 1; }
+# A launcher without a runtime (macOS's /usr/bin/java stub) exits non-zero;
+# that reads as an unknown version rather than stopping the script silently.
+java_major=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^[[:space:]]*java\.specification\.version = \([0-9]*\).*/\1/p' || true)
+[ "${java_major:-0}" -ge "$SCA_CMD_JAVA" ] ||
+    { echo "sca-cmd $SCA_CMD_VERSION needs Java $SCA_CMD_JAVA or later; java on PATH is ${java_major:-unknown}" >&2; exit 1; }
 
 # The cached zip is re-verified on every run; only a verified download is stored.
 cache=${SCA_CMD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/silo-roku/sca-cmd}/$SCA_CMD_SHA256
