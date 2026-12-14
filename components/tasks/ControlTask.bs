@@ -1,4 +1,3 @@
-import "pkg:/components/tasks/PairingTransport.bs"
 import "pkg:/source/control/mdns.bs"
 import "pkg:/source/control/pairing.bs"
 import "pkg:/source/control/protocol.bs"
@@ -60,8 +59,6 @@ sub serve()
     m.packet = filledBuffer(silocontrol.mdns.MAX_PACKET)
     m.receiver = invalid
     m.pairing = false
-    m.qrListener = invalid
-    m.relay = invalid
     m.listener = invalid
     m.mdns = invalid
     m.listenPort = 0
@@ -108,11 +105,6 @@ function onCommand(command as Dynamic) as Boolean
         if type(command.txt) = "roArray" then m.txt = command.txt
         scheduleAnnouncements()
     else if m.pairing
-        if kind = "relayAnswer" then relayAnswer(command)
-        if kind = "consent" and command.id = m.receiver.phone and m.receiver.route = "found"
-            m.receiver.consented = true
-            stopQr(command.id)
-        end if
         if kind = "send" then runActions(silocontrol.pairing.sendTo(m.receiver, util.text(command.id), util.text(command.text)))
         if kind = "close" then runActions(silocontrol.pairing.closePhone(m.receiver, util.text(command.text)))
         if kind = "stop"
@@ -153,17 +145,11 @@ sub start(command as Object)
     end if
     if not openListener()
         log.warn("control", "no port to listen on")
-        if m.pairing
-            m.addressCheckAt = clockMs() + ADDRESS_CHECK_MS
-            rotateCode(false)
-            return
-        end if
         m.top.event = { type: "failed", reason: "listen" }
         return
     end if
     openMdns()
     m.address = localAddress()
-    if m.pairing then rotateCode(false)
     m.addressCheckAt = clockMs() + ADDRESS_CHECK_MS
     log.info("control", "listening", { address: m.address, port: m.listenPort, mdns: m.mdns <> invalid, pairing: m.pairing })
     m.top.event = { type: "listening", address: m.address, port: m.listenPort }
@@ -175,9 +161,7 @@ end sub
 sub stopAll(reason as String)
     if m.receiver <> invalid
         if m.pairing
-            m.stopping = true
             runActions(silocontrol.pairing.closeAll(m.receiver, reason))
-            stopQr("")
         else
             runActions(silocontrol.receiver.closeAll(m.receiver, reason))
         end if
@@ -232,10 +216,8 @@ function openListener() as Boolean
     return false
 end function
 
-sub accept(qr = false as Boolean)
-    listener = m.listener
-    if qr then listener = m.qrListener
-    socket = listener.accept()
+sub accept()
+    socket = m.listener.accept()
     if socket = invalid then return
     m.nextId = m.nextId + 1
     id = "c" + m.nextId.ToStr()
@@ -250,18 +232,11 @@ sub accept(qr = false as Boolean)
             return
         end if
     end if
-    if qr and (not silocontrol.policy.isLocalPeer(peer) or m.connections.Count() >= BACKLOG + 1)
-        socket.close()
-        return
-    end if
     socket.setMessagePort(m.port)
     socket.notifyReadable(true)
     m.connections[id] = { id: id, socket: socket, reader: silocontrol.protocol.reader(), queue: [], sent: 0, queued: 0, stalledAt: invalid, pendingState: invalid, closeAt: invalid, sealed: invalid, peer: peer }
     m.bySocket[socket.getID().ToStr()] = id
-    if qr
-        m.connections[id].reader = silocontrol.protocol.reader(silocontrol.syncCrypto.MAX_FRAME)
-        m.connections[id].qrDeadline = clockMs() + 10000
-    else if m.pairing
+    if m.pairing
         runActions(silocontrol.pairing.accepted(m.receiver, id, peer))
     else if m.pairingKey = invalid
         runActions(silocontrol.receiver.accepted(m.receiver, id, peer, clockMs()))
@@ -313,10 +288,6 @@ end function
 ' ---- Sockets
 
 sub onSocket(socketId as Integer)
-    if m.qrListener <> invalid and socketId = m.qrListener.getID()
-        if m.qrListener.isReadable() then accept(true)
-        return
-    end if
     if m.listener <> invalid and socketId = m.listener.getID()
         if m.listener.isReadable() then accept()
         return
@@ -350,9 +321,7 @@ sub receive(connection as Object)
     for each body in result.frames
         if m.receiver = invalid or not m.connections.DoesExist(connection.id) or util.isNumber(connection.closeAt) then return
         sealed = connection.sealed
-        if connection.qrDeadline <> invalid
-            runActions(silocontrol.pairing.sealedFrame(m.receiver, connection.id, "qr", body))
-        else if m.pairing
+        if m.pairing
             runActions(silocontrol.pairing.frame(m.receiver, connection.id, body.ToAsciiString()))
         else if sealed = invalid
             runActions(silocontrol.receiver.frame(m.receiver, connection.id, body.ToAsciiString(), clockMs()))
@@ -493,19 +462,7 @@ sub runActions(actions as Object)
         kind = action.kind
         connection = invalid
         if util.isString(action.id) then connection = m.connections[action.id]
-        if kind = "selected"
-            stopQr(action.id)
-            if connection <> invalid then connection.qrDeadline = 0
-        else if kind = "sealedSend"
-            if action.bytes = invalid
-                runActions(silocontrol.pairing.lost(m.receiver, action.id))
-            else if action.id = "relay" and m.relay <> invalid
-                m.relay.pending.Push(silocontrol.sealed.base64url(action.bytes))
-                pairingTick(clockMs())
-            else if connection <> invalid
-                enqueue(action.id, silocontrol.protocol.frameBytes(action.bytes))
-            end if
-        else if kind = "send"
+        if kind = "send"
             if connection <> invalid then queueText(connection, action.text, util.isTrue(action.state), util.isTrue(action.ping))
         else if kind = "close"
             if connection <> invalid then connection.pendingState = invalid
@@ -517,12 +474,7 @@ sub runActions(actions as Object)
         else if kind = "drop"
             closeSocket(action.id)
         else if kind = "emit"
-            if m.pairing and action.event.type = "inbox"
-                pairingRequest("inbox", { session: "saveInbox", inbox: action.event.inbox, device: m.receiver.config.deviceId })
-            else
-                m.top.event = action.event
-                if m.pairing and action.event.type = "gone" and m.receiver.consented and m.receiver.phone = "" and not util.isTrue(m.stopping) then rotateCode(false)
-            end if
+            m.top.event = action.event
         end if
     end for
 end sub
@@ -532,12 +484,10 @@ end sub
 sub housekeeping()
     if m.receiver = invalid then return
     t = clockMs()
-    if m.pairing then pairingTick(t)
     wake = receiverWake()
     if util.isNumber(wake) and t >= wake then runActions(silocontrol.receiver.tick(m.receiver, t))
     for each id in idsOf(m.connections)
         connection = m.connections[id]
-        if connection <> invalid and util.isNumber(connection.qrDeadline) and connection.qrDeadline > 0 and t >= connection.qrDeadline then closeSocket(id)
         if connection <> invalid and util.isNumber(connection.closeAt) and t >= connection.closeAt then closeSocket(id)
         ' A connection that never sent its sealed_hello.
         if connection <> invalid and connection.sealed <> invalid and connection.sealed.keys = invalid and t >= connection.sealed.deadline then closeSocket(id)
@@ -559,16 +509,11 @@ function waitMs() as Integer
     if m.receiver = invalid then return 0
     t = clockMs()
     due = m.addressCheckAt
-    if m.relay <> invalid
-        if m.relay.expires < due then due = m.relay.expires
-        if m.relay.retry > t and m.relay.retry < due then due = m.relay.retry
-    end if
     wake = receiverWake()
     if util.isNumber(wake) and wake < due then due = wake
     if m.announceAt.Count() > 0 and m.announceAt[0] < due then due = m.announceAt[0]
     for each id in m.connections
         connection = m.connections[id]
-        if util.isNumber(connection.qrDeadline) and connection.qrDeadline > 0 and connection.qrDeadline < due then due = connection.qrDeadline
         closeAt = connection.closeAt
         if util.isNumber(closeAt) and closeAt < due then due = closeAt
         if util.isNumber(connection.stalledAt) and connection.stalledAt + WRITE_STALL_MS < due then due = connection.stalledAt + WRITE_STALL_MS

@@ -51,8 +51,7 @@ end sub
 ' tests/components/ApiTaskProbe runs it without the loop.
 sub setup()
     m.port = CreateObject("roMessagePort")
-    m.pairCallbacks = {}
-    for each field in ["pairRequest", "request", "cancel", "config", "shedPrefetch"]
+    for each field in ["request", "cancel", "config", "shedPrefetch"]
         m.top.observeFieldScopedEx(field, m.port)
     end for
     m.clock = CreateObject("roTimespan")
@@ -133,8 +132,7 @@ sub startSession()
     ' a warning; a mismatch is still refused.
     m.session = api.auth.coordinator.create(record, facts, true)
     m.baseUrl = record.origin
-    m.layoutPending = generated or unsaved
-    if m.layoutPending then persist()
+    if generated or unsaved then persist()
     apply(api.auth.coordinator.start(m.session, nowSeconds()))
     publish()
 end sub
@@ -189,12 +187,7 @@ function randomUuid() as String
 end function
 
 sub onField(field as String, data as Dynamic)
-    if field = "pairRequest"
-        if not util.isObject(data) or not util.isObject(data.request) then return
-        m.pairCallbacks[data.request.requestId] = { node: data.callback, code: data.code, operation: data.operation }
-        m.top.pairRequest = {}
-        submit(data.request)
-    else if field = "request"
+    if field = "request"
         submit(data)
     else if field = "cancel"
         if type(data) <> "roAssociativeArray" then return
@@ -348,22 +341,11 @@ sub apply(decisions as Object)
     for each decision in decisions
         kind = decision.kind
         if kind = "submit"
-            op = m.session.ops[decision.request.requestId]
-            if op <> invalid and (op.kind = "syncAck" or op.kind = "syncRedeem") and m.accountsStore.dirty
-                ' Keep notes and approvals pending until the registry commits. Settle the
-                ' skipped write so the inbox still reads later removals.
-                settle(decision.request, api.response.failure(decision.request, "limit_reached"))
-            else
-                execute(api.scheduler.submit(m.scheduler, decision.request, clockMs()))
-            end if
+            execute(api.scheduler.submit(m.scheduler, decision.request, clockMs()))
         else if kind = "finish"
             execute(api.scheduler.finish(m.scheduler, decision.result.requestId, clockMs()), decision.result)
         else if kind = "reply"
-            result = decision.result
-            if (m.accountsStore.dirty or util.isTrue(m.layoutPending)) and result.ok and util.isObject(result.body) and result.body.fingerprints <> invalid
-                result = api.response.failure(result, "limit_reached")
-            end if
-            deliver(result)
+            deliver(decision.result)
         else if kind = "requeue"
             log.debug("api", "request waits for a token refresh", { requestId: decision.requestId })
             execute(api.scheduler.requeue(m.scheduler, decision.requestId, clockMs()))
@@ -586,77 +568,13 @@ end sub
 ' a catalog request's nodes (source/catalog/map.bs).
 sub settle(request as Object, result as Object)
     if api.auth.coordinator.owns(m.session, request.requestId)
-        op = m.session.ops[request.requestId]
-        if (op.kind = "companionPoll" or op.kind = "devicePoll" or op.kind = "syncRedeem") and result.ok and util.isObject(result.body) and result.body.status = "approved"
-            apply(settleApproval(request, result))
-        else
-            apply(api.auth.coordinator.settled(m.session, request, result, nowSeconds()))
-        end if
+        apply(api.auth.coordinator.settled(m.session, request, result, nowSeconds()))
     else if playback.worker.owns(m.worker, request.requestId)
         runWorker(playback.worker.settled(m.worker, request, result, workerEnv()))
     else
         deliver(catalog.map.apply(request, result))
     end if
 end sub
-
-' Hold every effect of installing a login until its account and selection
-' commit. Inbox objects stay live for other outstanding requests. A spent
-' offer and its frozen acknowledgement survive either outcome.
-function settleApproval(request as Object, result as Object) as Object
-    now = nowSeconds()
-    op = m.session.ops[request.requestId]
-    staged = {}
-    staged.Append(m.session)
-    staged.saved = ParseJson(FormatJson(m.session.saved))
-    staged.saved.sync = m.session.saved.sync
-    staged.ops = {}
-    staged.ops.Append(m.session.ops)
-    staged.verified = {}
-    staged.verified.Append(m.session.verified)
-    if m.session.companionPairing <> invalid then staged.companionPairing = ParseJson(FormatJson(m.session.companionPairing))
-    actions = api.auth.coordinator.settled(staged, request, result, now)
-    ' Stale attempts and invalid approvals never installed an account.
-    ' Keep their original replies and any cleanup of an issued session.
-    if staged.epoch = m.session.epoch
-        m.session = staged
-        return actions
-    end if
-    if commitApproval(staged.saved, now)
-        m.session = staged
-        for i = actions.Count() - 1 to 0 step -1
-            if actions[i].kind = "persist" then actions.Delete(i)
-        end for
-        return actions
-    end if
-    m.session.ops.Delete(request.requestId)
-    if op.kind = "syncRedeem" then return api.auth.coordinator.endInvitation(m.session, op, result, now)
-    caller = request
-    if op.kind = "devicePoll"
-        m.session.device = invalid
-    else
-        m.session.companion = invalid
-        caller = op.input
-    end if
-    persist()
-    return [api.auth.coordinator.reply(api.response.failure(caller, "limit_reached"))]
-end function
-
-' Only the accounts flush commits. Retrying the device section mirrors
-' the selection for older readers and cannot reverse an accepted login.
-function commitApproval(record as Object, now as Integer) as Boolean
-    record.committedSelection = true
-    raw = storage.encodeAccounts(record, now)
-    if storage.bytes(raw) > storage.ACCOUNTS_BUDGET_BYTES then return false
-    active = storage.decodeAccount(record.accountId, raw[storage.ACCOUNT_PREFIX + record.accountId])
-    if active = invalid or active.accessToken <> record.accessToken or active.refreshToken <> record.refreshToken then return false
-    if (raw.sync <> invalid or storage.hasPairedAccount(record)) and not storage.canKeepAll(record, now, raw) then return false
-    ' Until migration and the installation ID have been saved, a restart
-    ' may still rebuild the accounts section from the previous layout.
-    if util.isTrue(m.layoutPending) then return false
-    if not storage.save(m.accountsStore, raw, workerMs()) then return false
-    storage.save(m.store, storage.encode(record), workerMs())
-    return true
-end function
 
 ' A download's budget (api.response.limit), from the memory the app has
 ' free as it starts: tmp:/ files count as the app's memory (Roku's File
@@ -723,26 +641,12 @@ end sub
 ' the accounts are stored and layout 1 can go (storage.migration).
 sub persist()
     record = api.auth.coordinator.record(m.session)
-    now = nowSeconds()
-    raw = storage.encodeAccounts(record, now)
-    ' A refresh or logout can change size after the inbox preflight.
-    ' Never replace a good registry with a snapshot missing a login.
-    if (raw.sync <> invalid or storage.hasPairedAccount(record)) and not storage.canKeepAll(record, now, raw)
-        if not m.accountsStore.dirty
-            m.session.syncNotices.Push({ id: storage.newAccountId(), type: "storageFull" })
-            publish()
-        end if
-        storage.retryLater(m.accountsStore, workerMs())
-        return
-    end if
-    if not storage.save(m.accountsStore, raw, workerMs())
+    if not storage.saveAccounts(m.accountsStore, record, nowSeconds(), workerMs())
         log.warn("storage", "accounts write failed; retrying", { retryMs: m.accountsStore.delay })
         return
     end if
     if not storage.save(m.store, storage.encode(record), workerMs())
         log.warn("storage", "registry write failed; retrying", { retryMs: m.store.delay })
-    else
-        m.layoutPending = false
     end if
 end sub
 
@@ -771,12 +675,6 @@ end sub
 ' rendezvous; the field-set fallback is a bs_const away until hardware confirms
 ' PostMessage (plan section 4.2).
 sub deliver(result as Object)
-    if m.pairCallbacks <> invalid and m.pairCallbacks.DoesExist(result.requestId)
-        callback = m.pairCallbacks[result.requestId]
-        m.pairCallbacks.Delete(result.requestId)
-        callback.node.command = { kind: "relayAnswer", code: callback.code, operation: callback.operation, result: result }
-        return
-    end if
     #if api_field_delivery
         m.top.result = result
     #else

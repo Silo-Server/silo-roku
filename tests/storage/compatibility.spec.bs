@@ -1,0 +1,204 @@
+namespace tests
+
+    @suite("saved accounts across Sync builds")
+    class StorageCompatibilityTests extends rooibos.BaseTestSuite
+
+        function fixture() as Object
+            record = tests.sessions.signedIn()
+            raw = storage.encodeAccounts(record, tests.sessions.NOW)
+            row = ParseJson(raw["a.1"])
+            row.paired = { device: "paired-device", server: "server", account: "1", joined: "first", extra: 7 }
+            row.profile = "kid"
+            row.profiles = [{ id: "kid", pin: true, sync_id: "shared" }]
+            row.profile_tokens = FormatJson([{ id: "kid", token: "proof" }])
+            raw["a.1"] = FormatJson(row)
+            raw.selected = "1"
+            raw.sync = FormatJson({ boxes: [{ cursor: "cursor" }], logout: [{ id: "gone", refreshToken: "pending" }], relay: "relay", extra: true }) + " "
+            return raw
+        end function
+
+        @describe("registry compatibility")
+
+        @it("forgets PIN proofs for the same paired device on a timed launch or return")
+        sub _()
+            for each atLaunch in [true, false]
+                saved = storage.decode({}, m.fixture())
+                saved.launchBehavior = onboarding.launch.AFTER_ONE_HOUR
+                saved.usedAt = tests.sessions.NOW
+                if atLaunch then saved.usedAt = saved.usedAt - 3600
+                saved.profileTokens = []
+                for each id in ["paired", "manual"]
+                    account = storage.newAccount(id, saved.origin)
+                    account.serverUserId = id
+                    account.accessToken = "access"
+                    account.refreshToken = "refresh"
+                    account.profileTokens = [{ id: "kid", token: "proof" }]
+                    if id = "paired" then account.paired = saved.paired
+                    saved.accounts.Push(account)
+                end for
+                loop = tests.sessions.create(saved)
+                if not atLaunch
+                    loop.session.profile = { id: "kid" }
+                    tests.sessions.send(loop, { requestId: "ask", session: "requireSelection", profileId: "kid" })
+                    m.assertTrue(loop.delivered.ask.ok)
+                end if
+                restored = storage.load(loop.registry, loop.accountsRegistry)
+                m.assertEqual(restored.accounts.Count(), 2)
+                for each row in restored.accounts
+                    if row.id = "paired"
+                        m.assertEqual(row.profileTokens, [])
+                    else
+                        m.assertEqual(row.profileTokens.Count(), 1)
+                    end if
+                end for
+            end for
+        end sub
+
+        @it("refuses a ninth server before changing a paired viewer or blocking later saves")
+        sub _()
+            saved = storage.decode({}, m.fixture())
+            for i = 1 to storage.MAX_SAVED_SERVERS
+                origin = "https://s" + i.ToStr() + ".example"
+                saved.servers.Push({ origin: origin, name: "", label: "", usedAt: tests.sessions.NOW - i })
+                saved.accounts.Push(storage.newAccount("s" + i.ToStr(), origin, tests.sessions.NOW - i))
+            end for
+            loop = tests.sessions.create(saved)
+            tests.sessions.send(loop, { requestId: "add", session: "server", address: "https://new.example" })
+            tests.sessions.respond(loop, "add", 200, tests.sessions.systemInfo("https://new.example"))
+            m.assertFalse(loop.delivered.add.ok)
+            m.assertEqual(loop.session.saved.origin, "https://silo.example")
+            loop.session.saved.refreshToken = "rotated"
+            tests.sessions.persist(loop)
+            restored = storage.load(loop.registry, loop.accountsRegistry)
+            m.assertEqual(restored.refreshToken, "rotated")
+            m.assertEqual(restored.accounts.Count(), storage.MAX_SAVED_SERVERS)
+        end sub
+
+        @it("honors a committed viewer after a failed device save and keeps the inbox through an ordinary save")
+        sub _()
+            raw = m.fixture()
+            device = tests.registry.section({ schema: "2", origin: "https://old.example", active: "old", device: "device-1" })
+            accounts = tests.registry.section(raw)
+            record = storage.load(device, accounts)
+            m.assertEqual(record.origin, "https://silo.example")
+            m.assertEqual(record.accountId, "1")
+            record.serverLabel = "Home"
+            m.assertTrue(storage.saveAccounts(storage.writer(accounts, storage.ALL_KEYS), record, tests.sessions.NOW, 0))
+            device.writeResult = false
+            m.assertFalse(storage.save(storage.writer(device), storage.encode(record), 0))
+            restored = storage.load(device, accounts)
+            m.assertEqual(restored.serverLabel, "Home")
+            m.assertEqual(restored.profileId, "kid")
+            m.assertEqual(restored.profileTokens[0].token, "proof")
+            m.assertEqual(restored.profiles[0].syncId, "shared")
+            m.assertEqual(restored.paired, ParseJson(raw["a.1"]).paired)
+            m.assertEqual(accounts.data.sync, raw.sync)
+        end sub
+
+        @it("keeps the same user's independent login and removes only the selected pairing")
+        sub _()
+            raw = m.fixture()
+            loop = tests.sessions.create(storage.decode(storage.encode(tests.sessions.signedIn()), raw))
+            request = { requestId: "settings", auth: "account", path: "/api/v2/settings/example" }
+            headers = api.auth.coordinator.credentials(loop.session, request, loop.baseUrl + request.path).headers
+            m.assertEqual(headers["X-Silo-Device-Id"], "paired-device")
+            m.assertEqual(headers["X-Silo-Client-Family"], "tv")
+            tokens = { accessToken: "manual", refreshToken: "manual-ref", expiresIn: 3600 }
+            api.auth.coordinator.installAccount(loop.session, { id: "1" }, tokens, loop.now)
+            tests.sessions.persist(loop)
+            saved = storage.load(loop.registry, loop.accountsRegistry)
+            manual = saved.accountId
+            m.assertNotEqual(manual, "1")
+            m.assertInvalid(saved.paired)
+            m.assertEqual(saved.accounts[0].paired.device, "paired-device")
+            m.assertEqual(saved.accounts[0].refreshToken, "ref")
+            m.assertEqual(loop.accountsRegistry.data.selected, manual)
+            tests.sessions.send(loop, { requestId: "switch", session: "useAccount", accountId: "1" })
+            m.assertEqual(loop.accountsRegistry.data.selected, "1")
+            api.auth.coordinator.installAccount(loop.session, { id: "1" }, tokens, loop.now)
+            m.assertEqual(loop.session.saved.accountId, manual)
+            tests.sessions.send(loop, { requestId: "remove", session: "signOut", accountId: "1" })
+            logout = tests.sessions.runningId(loop, api.auth.coordinator.LOGOUT_PATH)
+            m.assertEqual(loop.running[logout].headers["X-Silo-Device-Id"], "paired-device")
+            restored = storage.load(loop.registry, loop.accountsRegistry)
+            m.assertEqual(restored.accountId, manual)
+            m.assertEqual(restored.accessToken, "manual")
+            m.assertEqual(restored.accounts.Count(), 0)
+            m.assertFalse(loop.accountsRegistry.data.DoesExist("a.1"))
+            m.assertEqual(loop.accountsRegistry.data.sync, raw.sync)
+        end sub
+
+        @it("keeps password and ordinary code sign-ins independent after the only paired session expires")
+        sub _()
+            for each method in ["signIn", "deviceStart"]
+                saved = tests.sessions.signedIn()
+                scope = ParseJson(m.fixture()["a.1"]).paired
+                saved.paired = scope
+                loop = tests.sessions.create(saved)
+                tests.sessions.send(loop, { requestId: "first", path: "/api/v2/a", auth: "account" })
+                tests.sessions.respond(loop, "first", 401, tests.sessions.fixture("token_refresh_required"))
+                refresh = tests.sessions.runningId(loop, "/api/v2/auth/refresh")
+                m.assertEqual(loop.running[refresh].headers["X-Silo-Device-Id"], scope.device)
+                tests.sessions.respond(loop, refresh, 401, tests.sessions.fixture("refresh_session_revoked"))
+                expired = loop.persisted.Peek()
+                m.assertEqual(expired.paired, scope)
+                m.assertEqual(expired.accessToken, "")
+                loop = tests.sessions.create(expired)
+                m.assertEqual(api.auth.coordinator.view(loop.session).deviceId, "device-1")
+                tests.sessions.send(loop, { requestId: "start", session: method, username: "laura", password: "pw", deviceName: "Room" })
+                m.assertEqual(loop.running.start.headers["X-Silo-Device-Id"], "device-1")
+                if method = "signIn"
+                    tests.sessions.respond(loop, "start", 200, tests.sessions.fixture("login_ok"))
+                else
+                    tests.sessions.respond(loop, "start", 201, { device_code: "device", user_code: "12345678" })
+                    tests.sessions.send(loop, { requestId: "poll", session: "devicePoll" })
+                    m.assertEqual(loop.running.poll.headers["X-Silo-Device-Id"], "device-1")
+                    tests.sessions.respond(loop, "poll", 200, { status: "approved", tokens: tests.sessions.fixture("login_ok") })
+                end if
+                restored = loop.persisted.Peek()
+                m.assertInvalid(restored.paired)
+                m.assertTrue(restored.accountId <> "1")
+                m.assertEqual(restored.accounts[0].paired, scope)
+            end for
+        end sub
+
+        @it("declines a login that would push a saved pairing out of the registry")
+        sub _()
+            saved = storage.decode({}, m.fixture())
+            for i = 2 to storage.MAX_ACCOUNTS
+                saved.accounts.Push(storage.newAccount(i.ToStr(), saved.origin))
+            end for
+            loop = tests.sessions.create(saved)
+            tests.sessions.send(loop, { requestId: "login", session: "signIn", username: "laura", password: "pw" })
+            tests.sessions.respond(loop, "login", 200, tests.sessions.fixture("login_ok"))
+            m.assertEqual(loop.delivered.login.error.kind, "limit_reached")
+            m.assertEqual(loop.session.saved.paired.device, "paired-device")
+            m.assertEqual(loop.accountsRegistry.data.selected, "1")
+        end sub
+
+        @it("refuses an oversized save and never flushes a partial removal before retry")
+        sub _()
+            raw = m.fixture()
+            accounts = tests.registry.section(raw)
+            store = storage.writer(accounts, storage.ALL_KEYS)
+            record = storage.decode({}, raw)
+            record.syncRaw = string(storage.ACCOUNTS_BUDGET_BYTES, "x")
+            m.assertFalse(storage.saveAccounts(store, record, tests.sessions.NOW, 0))
+            m.assertEqual(accounts.data, raw)
+            record.syncRaw = raw.sync
+            storage.unpack(record, invalid)
+            accounts.deleteResult = false
+            m.assertFalse(storage.saveAccounts(store, record, tests.sessions.NOW, 1))
+            m.assertEqual(accounts.flushes, 0)
+            m.assertTrue(store.dirty)
+            m.assertEqual(storage.decode({}, accounts.data).accountId, "1")
+            accounts.deleteResult = true
+            m.assertTrue(storage.saveAccounts(store, record, tests.sessions.NOW, 2))
+            m.assertFalse(accounts.data.DoesExist("selected"))
+            m.assertFalse(accounts.data.DoesExist("a.1"))
+            m.assertEqual(accounts.data.sync, raw.sync)
+        end sub
+
+    end class
+
+end namespace

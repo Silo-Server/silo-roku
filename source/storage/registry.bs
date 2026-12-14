@@ -114,7 +114,7 @@ namespace storage
 
     ' The record of a fresh install.
     function empty() as Object
-        record = { sync: { boxes: [], logout: [], relay: "" }, version: VERSION, origin: "", deviceId: "", pairingKey: "", serverName: "", serverLabel: "", servers: [], accounts: [], launchBehavior: "", launchOffer: false, usedAt: 0, unreadAccounts: false }
+        record = { version: VERSION, origin: "", deviceId: "", pairingKey: "", serverName: "", serverLabel: "", servers: [], accounts: [], launchBehavior: "", launchOffer: false, usedAt: 0, unreadAccounts: false }
         unpack(record, invalid)
         return record
     end function
@@ -192,10 +192,8 @@ namespace storage
     ' account. accountsRaw is ACCOUNTS_SECTION's.
     function decode(raw as Object, accountsRaw = {} as Object) as Object
         record = empty()
-        if util.isString(accountsRaw.sync) and Left(accountsRaw.sync, 1) = "{"
-            saved = ParseJson(accountsRaw.sync)
-            if util.isObject(saved) and type(saved.boxes) = "roArray" and type(saved.logout) = "roArray" and util.isString(saved.relay) then record.sync = saved
-        end if
+        ' Keep the inbox and outstanding logouts byte for byte for the next Sync build.
+        if util.isString(accountsRaw.sync) then record.syncRaw = accountsRaw.sync
         record.version = versionOf(raw)
         if record.version < VERSION then record.version = VERSION
         origin = api.request.baseUrl(raw.origin)
@@ -274,7 +272,7 @@ namespace storage
         while true
             raw = {}
             if util.isTrue(record.committedSelection) and record.accountId <> "" then raw.selected = record.accountId
-            if hasSync(record) then raw.sync = FormatJson(record.sync)
+            if record.syncRaw <> invalid then raw.sync = record.syncRaw
             if list.Count() > 0 then raw[SERVERS_KEY] = FormatJson(list)
             for each item in entries
                 raw[item.key] = FormatJson(item.entry)
@@ -319,10 +317,6 @@ namespace storage
         return accounts
     end function
 
-    function hasSync(record as Object) as Boolean
-        return util.isObject(record.sync) and (record.sync.boxes.Count() > 0 or record.sync.logout.Count() > 0 or record.sync.relay <> "")
-    end function
-
     ' Pairings can outlive the reader or work without a hosted inbox.
     function hasPairedAccount(record as Object) as Boolean
         if record.paired <> invalid then return true
@@ -351,12 +345,17 @@ namespace storage
         return entries
     end function
 
-    ' Whether the next account a companion session signs in, on origin,
-    ' can be saved without the budget taking the session of an account
-    ' the session signed in before (ids, by ID; docs/companion-pairing.md
-    ' section 4). The accounts are as stored now; the next one is taken at
-    ' the most an entry can hold, on its server, newly saved under the
-    ' longest name and label, as the active account and server.
+    ' Refuse a partial save if a new login or token rotation would evict a
+    ' saved pairing or another session alongside the inbox.
+    function saveAccounts(store as Object, record as Object, now as Integer, ms as Integer) as Boolean
+        raw = encodeAccounts(record, now)
+        if (raw.sync <> invalid or hasPairedAccount(record)) and not canKeepAll(record, now, raw)
+            retryLater(store, ms)
+            return false
+        end if
+        return save(store, raw, ms)
+    end function
+
     function canKeepAll(record as Object, now as Integer, raw = invalid as Dynamic) as Boolean
         if raw = invalid then raw = encodeAccounts(record, now)
         if bytes(raw) > ACCOUNTS_BUDGET_BYTES then return false
@@ -367,13 +366,14 @@ namespace storage
         return true
     end function
 
-    function samePairing(a as Dynamic, b as Dynamic) as Boolean
-        if a = invalid or b = invalid then return a = invalid and b = invalid
-        return a.device = b.device and a.server = b.server and a.account = b.account and a.joined = b.joined
-    end function
-
+    ' Whether the next account a companion session signs in, on origin,
+    ' can be saved without the budget taking the session of an account
+    ' the session signed in before (ids, by ID; docs/companion-pairing.md
+    ' section 4). The accounts are as stored now; the next one is taken at
+    ' the most an entry can hold, on its server, newly saved under the
+    ' longest name and label, as the active account and server.
     function roomForSignIn(record as Object, ids as Object, origin as String, now = 0 as Integer) as Boolean
-        if ids.Count() = 0 and not hasSync(record) then return true
+        if ids.Count() = 0 and record.syncRaw = invalid then return true
         incoming = newAccount(string(MAX_ID_BYTES, "i"), origin, now)
         incoming.serverUserId = string(MAX_ID_BYTES, "u")
         incoming.username = string(MAX_NAME_BYTES, "n")
@@ -413,7 +413,7 @@ namespace storage
         end for
         if wanted > 0 then return false
         raw = { selected: accounts[0].id }
-        if hasSync(record) then raw.sync = FormatJson(record.sync)
+        if record.syncRaw <> invalid then raw.sync = record.syncRaw
         if list.Count() > 0 then raw[SERVERS_KEY] = FormatJson(list)
         for i = 0 to entries.Count() - 1
             entry = {}
@@ -475,7 +475,7 @@ namespace storage
                 if not section.Delete(key) then ok = false
             end if
         end for
-        ' A refused key must never flush the other keys of an approval.
+        ' A refused key must never flush a partial account change.
         ' A retry reconciles every key before attempting another flush.
         if not ok then return false
         return section.Flush()

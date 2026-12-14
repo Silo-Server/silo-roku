@@ -32,11 +32,14 @@ Roku advertises `_silopair-roku._tcp` instead and speaks the same messages
 over plain TCP. Phones browse both types and connect to the Roku one without
 TLS.
 
-Discovery on Roku uses plain TCP. A person on that network could read an
-inbox handoff. Use the setup QR on an untrusted network. Its direct and
-relay routes authenticate and encrypt every message. The Roku asks for
-consent before contacting a server, and the phone compares the sign-in
-code and binding before approval.
+This loses nothing. The PSK is public (it ships in every app), so TLS gave
+only opportunistic confidentiality, and no message carries a token: the
+server delivers tokens to the TV over HTTPS. What keeps a LAN impostor from
+having a phone approve its own device request is the code the TV shows,
+which the person compares with the code the phone reads from the server, the
+session binding that lets one comparison cover a session's later requests
+(section 5.1), and the Roku's consent prompt before it contacts any pushed
+server.
 
 ## 3. Discovery
 
@@ -60,9 +63,9 @@ It advertises through the app's own mDNS responder (as SiloControl does,
 - PTR `_silopair-roku._tcp.local` → `Silo-<id8>._silopair-roku._tcp.local`;
   SRV to `silo-<id8>.local` and the listening port; A with the Roku's address.
 - TXT, the same keys as `_silopair._tcp`:
-  - `v` `1` and `vmax` `2`
+  - `v` `1`
   - `name` the Roku's name (`roDeviceInfo.GetFriendlyName()`)
-  - `id` the setup receiver’s device ID, also sent as `tvDeviceId`
+  - `id` the Roku's app device ID (the same ID SiloControl's `id` carries)
   - `sid` a fresh UUID each time the receiver starts; phones key "Not Now" on it
   - `st` `setup` or `login`
   - `srv` for `login`, the server's deployment identity
@@ -86,99 +89,13 @@ the two never advertise at once.
 
 ## 4. Wire protocol
 
-Discovery starts with a v1 hello listing both versions. A v2 phone sends
-`select` for `found` as its first frame. Sequences on each side start at 1,
-and each message acknowledges the highest sequence processed. Count the
-opening hello as TV sequence 1. The phone acknowledges 1 on both select
-and the first push. The TV starts its next message at sequence 2. A
-sealed exchange begins with the phone instead, so its select acknowledges
-0. The shared transcript lives in `tests/fixtures/pairing-found.json`.
-When the first push names an inbox store, show that service at consent
-and require the same store at handoff. Replays are
-discarded, a gap ends the session, and the receiver answers `done` with
-`done`. A TV accepts server pushes, cancellation, completion and an optional
-inbox after a successful login. The phone keeps the personal list and its
-keys. Scoped pushes carry the account’s server user ID as `accountId` and
-its UTC membership timestamp as `joinId`.
-
-### 4.1 Setup QR and relay
-
-The server and sign-in screens offer a setup QR beside manual sign-in.
-The existing server approval QR remains available. Each setup QR contains
-`https://siloserver.org/pair#v2.<id>.<key>.<host:port>`. The random ID is 16
-bytes and the key is 32 bytes, both encoded as unpadded base64url. The last
-part is empty when local listening is unavailable. The QR renderer supports
-213 bytes. The dedicated TCP listener accepts several pending connections
-and allows ten seconds for the first frame. The first authenticated
-`select` naming its actual route wins. The reply echoes its nonce and
-advertises intent `tv` and platform `roku`.
-
-ApiTask opens the HTTPS relay and polls with a 35 second transport deadline.
-The relay waits up to 25 seconds. The default is `https://pair.siloserver.org`.
-Choose Advanced on the server screen to enter a custom HTTPS relay. Both
-devices must use the same relay for a remote pairing. An unused session
-lasts two minutes, a connected one five. ControlTask honors the remaining
-time the relay reports, advances the mailbox cursor even past discarded
-frames and retries an unanswered send with the same ciphertext. Direct QR
-and discovery remain available during a relay outage.
-
-Each QR frame uses the shared Sync suite with directional keys from
-HKDF-SHA256, AES-256-CBC with PKCS#7 padding and an HMAC-SHA256 tag. The
-receiver checks the tag before decryption. The unsigned 8 byte sequence
-lives in the authenticated frame header. TCP prefixes each sealed frame
-with a 4 byte length and rejects lengths above 16,384 bytes.
-
-### 4.2 TV inbox
-
-After a successful sign-in, a v2 phone can send `tvInbox`. The TV keeps
-the HTTPS store URL, inbox ID, key and reader token with the pairing.
-ApiTask saves four spare secrets before returning their fingerprints.
-The TV reads each inbox at launch and on return. A pending prompt triggers
-another check each minute, so an intervening removal can dismiss it.
-The UI receives a local offer ID and display labels. The server and the
-TV receive the device code and binding proof over HTTPS. The phone sends
-one endpoint in each inbox invitation, the HTTPS base that issued the
-approval. The origin check, deployment check and poll use that base and
-its path prefix. A failed check can be retried there. The server and proxy
-must serve those routes without redirects (assumption A-14).
-
-Older Roku builds filtered the endpoint list before saving pending
-invitations. Roku retires those offers on upgrade because it cannot verify
-which route issued the approval. The phone can send a fresh invitation.
-Roku spends those fingerprints and advances the acknowledgement up to
-the next unanswered invitation.
-
-Before collecting a single use approval, Roku checks that it can save
-the largest supported token pair. If storage is full, the offer stays
-available for retry until it expires. If the join disappears or the
-login no longer fits while the poll runs, Roku queues a server logout
-for the issued session. A consumed code requires a fresh invitation.
-
-The read cursor can move beyond an offer once the TV has saved it. An
-acknowledgement stops before that offer until the viewer accepts, declines
-or the offer expires. A stored note keeps its counter and IV across
-retries. Removal matches pairing, deployment, account and join. The TV
-ends access locally as soon as it reads the notice, and retries a server
-logout that could not complete. Even a lost acknowledgement permits a
-read for removals. An explicit decline publishes the fingerprint in a
-new sealed note, including when an older unanswered offer holds the
-cursor. Retain the latest 16 decisions. A refreshFingerprints request
-retires spent reservations only after every live invitation on the page
-has claimed its secret. The TV then sends the replenished stock.
-Keep up to 16 retired secrets for 30 days in case a second phone sends
-a delayed invitation. Those secrets stay out of all later stock notes.
-At that limit, save the remaining requested fingerprints and retry their
-retirement on later inbox reads as reservations expire or are claimed.
-
-### 4.3 Discovery v1
-
 Frames are a 4-byte big-endian length and a UTF-8 JSON object, as on the
 other TVs, at most 65,536 bytes. Messages are the pairing protocol's, flat
 objects with `type` and `v: 1`:
 
 | Direction | `type` | Fields |
 |---|---|---|
-| TV → phone, first | `hello` | `tvName`, `tvDeviceId`, `state` (`setup`/`login`), `supportedVersions` `[1, 2]` |
+| TV → phone, first | `hello` | `tvName`, `tvDeviceId`, `state` (`setup`/`login`), `supportedVersions` `[1]` |
 | phone → TV | `pushServer` | `serverURL`, `serverName`?, `serverIdentity`?, `accountName`?, `endpoints`? (`[{url, kind, ...}]`) |
 | TV → phone | `deviceStarted` | `serverURL` (as pushed), `userCode`, `matchCode` |
 | TV → phone | `serverResult` | `serverURL` (as pushed), `status` `signedIn`/`failed`, `error`? |
@@ -327,14 +244,7 @@ account signed in. Nothing logs codes, tokens, or the secret.
 
 ### 5.1 Session binding
 
-Version 2 requires HTTPS and `session_binding`. Each approval gets a
-fresh secret, including a second account on the same server. The TV gives
-its SHA-256 fingerprint to the server and phone. Only the verified server
-receives the secret, during polling. On the login screen the TV checks
-the known server identity and starts a separate bound request. The
-returned user ID must match the requested account when supplied.
-
-The following rules cover v1. One code comparison covers every request a phone's session starts
+One code comparison covers every request a phone's session starts
 (companion multi-account contract, part B). When a phone connects, the
 receiver names its session; the coordinator's first server check in that
 session makes a 32-byte secret `s`, which every later attempt of the session
@@ -366,39 +276,6 @@ uses, on every server.
   secret. Encrypting the material with `roEVPCipher` would add nothing,
   since its key would come from the same UUIDs. Whether `GetRandomUUID()` is
   cryptographically secure is unconfirmed.
-
-### 5.2 Recovery after an interrupted setup
-
-The Roku can finish signing in before the phone sends the optional
-`tvInbox`. If setup stops there or the inbox cannot be saved, the account
-can still play. It cannot receive offers or removal notices through that
-inbox. Starting setup again creates a new pairing and cannot reconnect
-the old account to an inbox.
-
-1. On the phone, remove the old TV pairing from Sync if it appears there.
-   For accounts in Sync, the phone saves the session binding before
-   approval. If the account still belongs to the same join and the phone
-   has permission to end other sessions, it can revoke the matching
-   session even without an inbox. Removing a pairing can affect several
-   accounts signed in during that setup.
-2. Check the account’s sessions on the server while online. If the phone
-   lacks the binding or cannot complete removal, use the account’s session
-   controls to end the old Roku session. Deleting an inbox alone leaves
-   server access active.
-3. On Roku, open **Settings → Accounts**, choose the affected account
-   under its server and confirm **Sign Out**. **Remove Server** signs out
-   every account on that server. If two rows look alike, verify which
-   session expired before choosing a row. Pair again if needed.
-
-### 5.3 Release rollback
-
-Roll back only to a build that reads and preserves Sync records. A build
-from before Sync can rewrite the accounts registry at launch. One save
-can keep the logins while discarding the pairing identifiers, inboxes
-and pending logouts. Upgrading again cannot reconstruct which logins
-came from a phone. If that happened, follow the recovery steps above
-for each affected pairing. Keep manual sign-ins separate even when the
-server and username match.
 
 ## 6. Components
 

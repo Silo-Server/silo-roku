@@ -555,12 +555,6 @@ a zero IV, which is the same value, because the headless test engine's ECB
 needs an IV. `tests/control/sealed.spec.bs` holds vectors from Node's
 `crypto`, which `scripts/silocontrol-phone.mjs --key` also implements.
 
-Companion pairing v2 and Sync inboxes use distinct AES-256-CBC keys and
-HMAC labels in `source/control/syncCrypto.bs`. SiloControl keeps the
-AES-128-CBC format above. The shared known answers exercise both Sync
-directions and the fixed 2,040 byte inbox frame in headless tests.
-Hardware validation of the AES-256 engine and random source remains due.
-
 ### 9.3 What depends on randomness
 
 Only the pairing key, and companion sign-in's session binding secret
