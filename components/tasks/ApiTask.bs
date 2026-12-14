@@ -133,7 +133,8 @@ sub startSession()
     ' a warning; a mismatch is still refused.
     m.session = api.auth.coordinator.create(record, facts, true)
     m.baseUrl = record.origin
-    if generated or unsaved then persist()
+    m.layoutPending = generated or unsaved
+    if m.layoutPending then persist()
     apply(api.auth.coordinator.start(m.session, nowSeconds()))
     publish()
 end sub
@@ -359,7 +360,7 @@ sub apply(decisions as Object)
             execute(api.scheduler.finish(m.scheduler, decision.result.requestId, clockMs()), decision.result)
         else if kind = "reply"
             result = decision.result
-            if (m.store.dirty or m.accountsStore.dirty) and result.ok and util.isObject(result.body) and ((result.body.status = "approved" and result.body.accountId = invalid) or result.body.fingerprints <> invalid)
+            if (m.accountsStore.dirty or util.isTrue(m.layoutPending)) and result.ok and util.isObject(result.body) and result.body.fingerprints <> invalid
                 result = api.response.failure(result, "limit_reached")
             end if
             deliver(result)
@@ -586,7 +587,7 @@ end sub
 sub settle(request as Object, result as Object)
     if api.auth.coordinator.owns(m.session, request.requestId)
         op = m.session.ops[request.requestId]
-        if op.kind = "companionPoll" and result.ok and util.isObject(result.body) and result.body.status = "approved"
+        if (op.kind = "companionPoll" or op.kind = "devicePoll" or op.kind = "syncRedeem") and result.ok and util.isObject(result.body) and result.body.status = "approved"
             apply(settleApproval(request, result))
         else
             apply(api.auth.coordinator.settled(m.session, request, result, nowSeconds()))
@@ -598,9 +599,9 @@ sub settle(request as Object, result as Object)
     end if
 end sub
 
-' Stage a companion approval before publishing, switching servers or
-' withdrawing the previous login. Keep pending inbox operations attached
-' to their original mailboxes. Only the attempt itself ends on failure.
+' Hold every effect of installing a login until its account and selection
+' commit. Inbox objects stay live for other outstanding requests. A spent
+' offer and its frozen acknowledgement survive either outcome.
 function settleApproval(request as Object, result as Object) as Object
     now = nowSeconds()
     op = m.session.ops[request.requestId]
@@ -614,21 +615,47 @@ function settleApproval(request as Object, result as Object) as Object
     staged.verified.Append(m.session.verified)
     if m.session.companionPairing <> invalid then staged.companionPairing = ParseJson(FormatJson(m.session.companionPairing))
     actions = api.auth.coordinator.settled(staged, request, result, now)
-    for i = 0 to actions.Count() - 1
-        if actions[i].kind <> "persist" then continue for
-        raw = storage.encodeAccounts(staged.saved, now)
-        if not storage.save(m.accountsStore, raw, workerMs()) or not storage.save(m.store, storage.encode(staged.saved), workerMs())
-            m.session.ops.Delete(request.requestId)
-            m.session.companion = invalid
-            ' A section may already contain some of the attempted writes.
-            persist()
-            return [api.auth.coordinator.reply(api.response.failure(op.input, "limit_reached"))]
-        end if
-        actions.Delete(i)
-        exit for
-    end for
-    m.session = staged
-    return actions
+    ' Stale attempts and invalid approvals never installed an account.
+    ' Keep their original replies and any cleanup of an issued session.
+    if staged.epoch = m.session.epoch
+        m.session = staged
+        return actions
+    end if
+    if commitApproval(staged.saved, now)
+        m.session = staged
+        for i = actions.Count() - 1 to 0 step -1
+            if actions[i].kind = "persist" then actions.Delete(i)
+        end for
+        return actions
+    end if
+    m.session.ops.Delete(request.requestId)
+    if op.kind = "syncRedeem" then return api.auth.coordinator.endInvitation(m.session, op, result, now)
+    caller = request
+    if op.kind = "devicePoll"
+        m.session.device = invalid
+    else
+        m.session.companion = invalid
+        caller = op.input
+    end if
+    persist()
+    return [api.auth.coordinator.reply(api.response.failure(caller, "limit_reached"))]
+end function
+
+' Only the accounts flush commits. Retrying the device section mirrors
+' the selection for older readers and cannot reverse an accepted login.
+function commitApproval(record as Object, now as Integer) as Boolean
+    record.committedSelection = true
+    raw = storage.encodeAccounts(record, now)
+    if storage.bytes(raw) > storage.ACCOUNTS_BUDGET_BYTES then return false
+    active = storage.decodeAccount(record.accountId, raw[storage.ACCOUNT_PREFIX + record.accountId])
+    if active = invalid or active.accessToken <> record.accessToken or active.refreshToken <> record.refreshToken then return false
+    if (raw.sync <> invalid or storage.hasPairedAccount(record)) and not storage.canKeepAll(record, now, raw) then return false
+    ' Until migration and the installation ID have been saved, a restart
+    ' may still rebuild the accounts section from the previous layout.
+    if util.isTrue(m.layoutPending) then return false
+    if not storage.save(m.accountsStore, raw, workerMs()) then return false
+    storage.save(m.store, storage.encode(record), workerMs())
+    return true
 end function
 
 ' A download's budget (api.response.limit), from the memory the app has
@@ -714,6 +741,8 @@ sub persist()
     end if
     if not storage.save(m.store, storage.encode(record), workerMs())
         log.warn("storage", "registry write failed; retrying", { retryMs: m.store.delay })
+    else
+        m.layoutPending = false
     end if
 end sub
 

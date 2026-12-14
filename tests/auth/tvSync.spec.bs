@@ -11,6 +11,7 @@ import "pkg:/source/control/pairing.bs"
 import "pkg:/source/control/sealed.bs"
 import "pkg:/source/control/syncCrypto.bs"
 import "pkg:/source/storage/registry.bs"
+import "pkg:/source/onboarding/deviceCode.bs"
 import "pkg:/source/tests/helpers/sessions.bs"
 import "pkg:/source/util/values.bs"
 
@@ -154,6 +155,7 @@ namespace tests
                 trial = api.auth.coordinator.create(ParseJson(FormatJson(saved)), tests.sessions.facts())
                 api.auth.coordinator.installAccount(trial, user, tokens, now, m.scope("person-1"))
                 m.assertEqual(trial.saved.profileTokens.Count(), 0)
+                trial.saved.committedSelection = true
                 trial.saved.sync.relay = "x"
                 trial.saved.profiles = []
                 room = storage.ACCOUNTS_BUDGET_BYTES - storage.bytes(storage.encodeAccounts(trial.saved, now)) + 1
@@ -167,7 +169,7 @@ namespace tests
         @it("counts Sync before a manual push and rolls back a refused companion approval")
         sub _()
             task = CreateObject("roSGNode", "ApiTaskProbe")
-            for each failure in ["size", "accounts", "main", "none"]
+            for each failure in ["size", "accounts", "main", "none", "delete", "partial"]
                 saved = tests.sessions.signedIn()
                 saved.sync.relay = "https://sync.example"
                 tokens = { access_token: string(4096, "x"), refresh_token: string(4096, "y"), expires_in: 3600, user: { id: "2", username: "Sam" } }
@@ -177,17 +179,107 @@ namespace tests
                     m.assertFalse(storage.roomForSignIn(saved, {}, saved.origin, tests.sessions.NOW))
                 end if
                 outcome = task.callFunc("probeApproval", { saved: saved, tokens: tokens, fail: failure })
-                if failure = "none"
+                if failure = "none" or failure = "main"
                     m.assertTrue(outcome.result.ok)
                     m.assertEqual(outcome.initial.serverUserId, "2")
+                    m.assertEqual(outcome.restored.accountId, outcome.initial.accountId)
+                    m.assertEqual(outcome.mainDirty, failure = "main")
                     m.assertEqual(outcome.signIns, 1)
                 else
                     m.assertEqual(outcome.result.error.kind, "limit_reached")
-                    m.assertEqual([outcome.signIns, outcome.actions], [0, 1])
+                    m.assertEqual(outcome.signIns, 0)
+                    if failure = "partial" then m.assertEqual(outcome.flushes, 0)
                     for each record in [outcome.saved, outcome.initial, outcome.restored]
                         m.assertEqual(record.accessToken, "acc")
                         m.assertEqual(record.accounts.Count(), 0)
                     end for
+                end if
+            end for
+        end sub
+
+        @it("reports an unusable device code to the screen and phone after a refused write")
+        sub _()
+            task = CreateObject("roSGNode", "ApiTaskProbe")
+            tokens = { access_token: "new", refresh_token: "refresh", expires_in: 3600, user: { id: "2" } }
+            outcome = task.callFunc("probeApproval", { mode: "device", saved: tests.sessions.signedOut(), tokens: tokens, fail: "accounts" })
+            m.assertEqual(outcome.view.status, "signed_out")
+            m.assertEqual(outcome.result.error.kind, "limit_reached")
+            status = onboarding.deviceCode.pollOutcome(outcome.result)
+            m.assertEqual(status, "couldNotFinish")
+            probe = CreateObject("roSGNode", "CompanionProbe")
+            probe.callFunc("probeRelay", { status: "waiting", userCode: "4821-7730", matchCode: "warm pony" })
+            phone = probe.callFunc("probeCode", { status: status, userCode: "", matchCode: "" })
+            m.assertEqual([phone.stage, phone.heard.error], ["failed", "auth_failed"])
+            for each record in [outcome.saved, outcome.initial, outcome.restored]
+                m.assertEqual([record.accountId, record.accessToken, record.accounts.Count()], ["", "", 0])
+            end for
+        end sub
+
+        @it("reports device approval after an accounts commit even while the device section retries")
+        sub _()
+            task = CreateObject("roSGNode", "ApiTaskProbe")
+            tokens = { access_token: "new", refresh_token: "refresh", expires_in: 3600, user: { id: "2" } }
+            out = task.callFunc("probeApproval", { mode: "device", saved: tests.sessions.signedOut(), tokens: tokens, fail: "main" })
+            m.assertEqual(onboarding.deviceCode.pollOutcome(out.result), "approved")
+            m.assertTrue(out.mainDirty)
+            m.assertEqual(out.view.status, "signed_in")
+            m.assertEqual([out.initial.accessToken, out.restored.accessToken], ["new", "new"])
+        end sub
+
+        @it("restores the selected server after a failed device flush and keeps refused replacements out of retries")
+        sub _()
+            task = CreateObject("roSGNode", "ApiTaskProbe")
+            tokens = { access_token: "new", refresh_token: "refresh", expires_in: 3600, user: { id: "1" } }
+            outcome = task.callFunc("probeApproval", { origin: "https://other.example", saved: tests.sessions.signedIn(), tokens: tokens, fail: "main" })
+            m.assertTrue(outcome.result.ok)
+            m.assertEqual([outcome.initial.origin, outcome.initial.accessToken], ["https://other.example", "new"])
+            m.assertEqual(outcome.initial.accounts[0].accessToken, "acc")
+            saved = tests.sessions.signedIn()
+            saved.expiresAt = 2147000000
+            outcome = task.callFunc("probeApproval", { saved: saved, tokens: tokens, fail: "main" })
+            m.assertEqual(outcome.initial.accessToken, "new")
+            m.assertEqual(outcome.queued, [saved.origin + "/api/v2/auth/logout"])
+            outcome = task.callFunc("probeApproval", { saved: saved, tokens: tokens, fail: "accounts" })
+            m.assertFalse(outcome.result.ok)
+            m.assertEqual(outcome.queued, [])
+            m.assertEqual([outcome.initial.accessToken, outcome.restored.accessToken], ["acc", "acc"])
+        end sub
+
+        @it("settles spent invitations before switching viewers or acknowledging the inbox")
+        sub _()
+            for each failure in ["once", "accounts", "main"]
+                task = CreateObject("roSGNode", "ApiTaskProbe")
+                saved = tests.sessions.signedIn()
+                mailbox = m.mailbox()
+                saved.sync.boxes.Push(mailbox)
+                api.auth.inbox.readPage(mailbox, [m.entry(mailbox, 1, m.invitation(mailbox))], tests.sessions.NOW)
+                mailbox.offers[0].expires = 2147000000
+                tokens = { access_token: "issued", refresh_token: "refresh", expires_in: 3600, user: { id: "1" } }
+                out = task.callFunc("probeApproval", { mode: "sync", saved: saved, tokens: tokens, fail: failure })
+                m.assertEqual(out.restored.sync.boxes[0].offers.Count(), 0)
+                if failure = "main"
+                    m.assertEqual(out.initial.accessToken, "issued")
+                    m.assertEqual(out.view.accountId, out.initial.accountId)
+                    m.assertEqual(out.initial.sync.boxes[0].offers.Count(), 0)
+                    m.assertEqual(out.initial.sync.logout.Count(), 0)
+                    m.assertEqual(out.queued.Count(), 1)
+                    m.assertEqual(out.restored.accessToken, "issued")
+                else
+                    m.assertEqual(out.view.accountId, "1")
+                    m.assertEqual(out.view.syncPrompt.type, "ended")
+                    m.assertEqual(out.restored.sync.logout[0].accessToken, "issued")
+                    m.assertEqual([out.initial.accessToken, out.restored.accessToken], ["acc", "acc"])
+                    m.assertEqual(out.restored.accounts.Count(), 0)
+                    if failure = "once"
+                        m.assertEqual(out.initial.sync.logout.Count(), 1)
+                        m.assertEqual(out.initial.sync.boxes[0].offers.Count(), 0)
+                        m.assertEqual(out.queued.Count(), 2)
+                    else
+                        m.assertTrue(out.dirty)
+                        for each url in out.queued
+                            m.assertEqual(Instr(1, url, "/ack"), 0)
+                        end for
+                    end if
                 end if
             end for
         end sub
@@ -577,6 +669,10 @@ namespace tests
                 actions = api.auth.coordinator.settled(state, poll, { ok: true, status: 200, body: { status: "approved", tokens: tokens } }, now)
                 m.assertEqual(saved.accessToken, "acc")
                 m.assertEqual(saved.sync.logout.Count(), 1)
+                if not removed
+                    state.syncNotices.Shift() ' The earlier warning before the poll.
+                    m.assertEqual(api.auth.coordinator.syncView(state).type, "ended")
+                end if
                 m.assertEqual(actions[0].kind, "persist")
                 info = actions[1].request
                 identity = api.auth.coordinator.settled(state, info, { ok: true, body: tests.sessions.systemInfo() }, now)[0].request
