@@ -366,9 +366,11 @@ When a host is choosing a title in a lobby with staged selection and
 `party_upgrades`, a series opens on the group's episode or the catalog's
 suggested episode. Select on an episode stages it immediately. The rail
 shows Who's Seen It for its focused card, reading one page at a time up
-to `max_member_state_ids`. Suggestions, movies and changes during playback
-still open the confirm page. On older servers an episode or a group
-`next_up` opens that page too. Other series open the episode browser
+to `max_member_state_ids`. If staging fails, confirmation uses the same
+request so Back restores the history for the whole page. Suggestions,
+movies and changes during playback still open the confirm page. On older
+servers an episode or a group `next_up` opens that page too. Other series
+open the episode browser
 ("WATCH PARTY · CHOOSE AN EPISODE" or "…
 SUGGEST AN EPISODE", the series title, season tabs, the episode rail, the
 focused episode's line and overview under spoiler rules, "No episodes in
@@ -381,11 +383,13 @@ party" (`PUT /staged-selection`, lobby with `staged_selection`), or "Play
 for everyone" (`PUT /selection`). "See all episodes" opens the browser
 when the choice belongs to a series. Success closes the picker.
 
-**Who's Seen It** (needs `member_state`): `POST /rooms/{id}/member-state
-{content_ids:[id]}` when the confirm page opens; "Checking viewing
-history…", then a row per connected member: "Watched", "In progress",
-"Not watched", or "No viewing history", with " · Watchlist" when it is on
-theirs. Error: "Could not load member watch history. {error}".
+**Who's Seen It** requires `member_state`. For a title outside the current
+episode page, confirmation sends `POST /rooms/{id}/member-state
+{content_ids:[id]}`. The page shows "Checking viewing history…" and then
+one row per connected member with "Watched", "In progress", "Not watched"
+or "No viewing history". It adds " · Watchlist" for members who saved it.
+If the read fails, the page shows "Could not load member watch history.
+{error}".
 
 ### 4.9 Party options and ending
 
@@ -537,6 +541,10 @@ Upgraded snapshots can include `self_can_seek`, `guests_can_seek`,
 `auto_advance`, `resume_position_seconds` and `up_next`. A pending room
 has phase `playing` with playback state `waiting`. The `up_next` object
 names the transition, `starts_at`, `ready_count` and `participant_count`.
+On reconnect, the room GET and socket greeting can show a lobby with
+`preparation_pending: true` until the server reads `party_features`.
+A device that supports preparation keeps the current player through
+these responses. A confirmed lobby ends playback.
 
 **Snapshots.** A snapshot older by `generation` than the one held is
 dropped; an equal one from the socket wins. `selection_revision` changes
@@ -913,9 +921,11 @@ by a confirmed pause qualifies the player for readiness. A paused node
 that has never played cannot report ready. The countdown uses server
 time. Only the room's scheduled command uncovers and resumes the loaded
 video. The first advancing position after release sends
-`party_started {session_id}` for the attached session. Ordinary progress
-reports and local viewing updates wait for this point. Cancellation
-closes the prepared session through the existing player exit path.
+`party_started {session_id}` for the attached session. If a seek or reload
+intervenes, the player waits for movement from the settled position on
+the current load. Progress reports and local viewing updates wait for
+this point. Cancellation closes the prepared session through the existing
+player exit path.
 
 ### 8.2 Sessions
 
