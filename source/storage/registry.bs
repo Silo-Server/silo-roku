@@ -114,14 +114,14 @@ namespace storage
 
     ' The record of a fresh install.
     function empty() as Object
-        record = { version: VERSION, origin: "", deviceId: "", pairingKey: "", serverName: "", serverLabel: "", servers: [], accounts: [], launchBehavior: "", launchOffer: false, usedAt: 0, unreadAccounts: false }
+        record = { sync: { boxes: [], logout: [], relay: "" }, version: VERSION, origin: "", deviceId: "", pairingKey: "", serverName: "", serverLabel: "", servers: [], accounts: [], launchBehavior: "", launchOffer: false, usedAt: 0, unreadAccounts: false }
         unpack(record, invalid)
         return record
     end function
 
     ' An account with nothing but its ID and server.
     function newAccount(id as String, origin as String, now = 0 as Integer) as Object
-        return { id: id, origin: origin, serverUserId: "", username: "", accessToken: "", refreshToken: "", expiresAt: 0, refreshAt: 0, profileId: "", profileTokens: [], profiles: [], maxProfiles: 0, addedAt: now, usedAt: now, legacyKeys: false }
+        return { id: id, origin: origin, paired: invalid, serverUserId: "", username: "", accessToken: "", refreshToken: "", expiresAt: 0, refreshAt: 0, profileId: "", profileTokens: [], profiles: [], maxProfiles: 0, addedAt: now, usedAt: now, legacyKeys: false }
     end function
 
     ' The most accounts one companion session can sign in without the
@@ -149,13 +149,14 @@ namespace storage
         if record.accountId = "" then return invalid
         tokens = []
         tokens.Append(record.profileTokens)
-        return { id: record.accountId, origin: record.origin, serverUserId: record.serverUserId, username: record.username, accessToken: record.accessToken, refreshToken: record.refreshToken, expiresAt: record.expiresAt, refreshAt: record.refreshAt, profileId: record.profileId, profileTokens: tokens, profiles: record.profiles, maxProfiles: record.maxProfiles, addedAt: record.addedAt, usedAt: now, legacyKeys: record.legacyKeys }
+        return { id: record.accountId, origin: record.origin, paired: record.paired, serverUserId: record.serverUserId, username: record.username, accessToken: record.accessToken, refreshToken: record.refreshToken, expiresAt: record.expiresAt, refreshAt: record.refreshAt, profileId: record.profileId, profileTokens: tokens, profiles: record.profiles, maxProfiles: record.maxProfiles, addedAt: record.addedAt, usedAt: now, legacyKeys: record.legacyKeys }
     end function
 
     ' Makes account (packed) the record's active one; invalid clears it.
     sub unpack(record as Object, account as Dynamic)
         if account = invalid then account = newAccount("", "")
         record.accountId = account.id
+        record.paired = account.paired
         record.serverUserId = account.serverUserId
         record.username = account.username
         record.accessToken = account.accessToken
@@ -191,6 +192,10 @@ namespace storage
     ' account. accountsRaw is ACCOUNTS_SECTION's.
     function decode(raw as Object, accountsRaw = {} as Object) as Object
         record = empty()
+        if util.isString(accountsRaw.sync) and Left(accountsRaw.sync, 1) = "{"
+            saved = ParseJson(accountsRaw.sync)
+            if util.isObject(saved) and type(saved.boxes) = "roArray" and type(saved.logout) = "roArray" and util.isString(saved.relay) then record.sync = saved
+        end if
         record.version = versionOf(raw)
         if record.version < VERSION then record.version = VERSION
         origin = api.request.baseUrl(raw.origin)
@@ -256,6 +261,7 @@ namespace storage
         entries = accountEntries(savedAccounts(record, now), list)
         while true
             raw = {}
+            if util.isObject(record.sync) and (record.sync.boxes.Count() > 0 or record.sync.logout.Count() > 0 or record.sync.relay <> "") then raw.sync = FormatJson(record.sync)
             if list.Count() > 0 then raw[SERVERS_KEY] = FormatJson(list)
             for each item in entries
                 raw[item.key] = FormatJson(item.entry)
@@ -325,6 +331,21 @@ namespace storage
     ' section 4). The accounts are as stored now; the next one is taken at
     ' the most an entry can hold, on its server, newly saved under the
     ' longest name and label, as the active account and server.
+    function canKeepAll(record as Object, now as Integer) as Boolean
+        raw = encodeAccounts(record, now)
+        if bytes(raw) > ACCOUNTS_BUDGET_BYTES then return false
+        for each account in savedAccounts(record, now)
+            entry = decodeAccount(account.id, raw[ACCOUNT_PREFIX + account.id])
+            if entry = invalid or entry.accessToken <> account.accessToken or entry.refreshToken <> account.refreshToken then return false
+        end for
+        return true
+    end function
+
+    function samePairing(a as Dynamic, b as Dynamic) as Boolean
+        if a = invalid or b = invalid then return a = invalid and b = invalid
+        return a.device = b.device and a.server = b.server and a.account = b.account and a.joined = b.joined
+    end function
+
     function roomForSignIn(record as Object, ids as Object, origin as String, now = 0 as Integer) as Boolean
         if ids.Count() = 0 then return true
         incoming = newAccount(string(MAX_ID_BYTES, "i"), origin, now)
@@ -600,6 +621,10 @@ namespace storage
         origin = api.request.baseUrl(entry.server)
         if origin = invalid or origin <> entry.server then return invalid
         account = newAccount(id, origin, seconds(entry.added_at))
+        if entry.paired <> invalid
+            if not util.isObject(entry.paired) or not isDeviceId(entry.paired.device) or not util.isString(entry.paired.server) or not util.isString(entry.paired.account) or not util.isString(entry.paired.joined) then return invalid
+            account.paired = entry.paired
+        end if
         account.usedAt = seconds(entry.used_at)
         account.serverUserId = boundedText(entry.user, MAX_ID_BYTES)
         account.username = boundedText(entry.username, MAX_NAME_BYTES)
@@ -625,6 +650,7 @@ namespace storage
         origin = api.request.baseUrl(account.origin)
         if origin = invalid or origin <> account.origin or not fits(origin, MAX_ORIGIN_BYTES) then return invalid
         out = { server: origin }
+        if account.paired <> invalid then out.paired = account.paired
         put(out, "user", account.serverUserId, MAX_ID_BYTES)
         put(out, "username", account.username, MAX_NAME_BYTES)
         put(out, "profile", account.profileId, MAX_ID_BYTES)
@@ -672,7 +698,11 @@ namespace storage
         for each entry in list
             if util.isObject(entry)
                 id = boundedText(entry.id, MAX_ID_BYTES)
-                if id <> "" and out.Count() < MAX_PROFILES then out.Push({ id: id, name: boundedText(entry.name, MAX_NAME_BYTES), hasPin: entry.pin = true, isChild: util.optionalBoolean(entry.child), isPrimary: entry.primary = true, avatarUrl: boundedText(entry.avatar, MAX_AVATAR_BYTES) })
+                if id <> "" and out.Count() < MAX_PROFILES
+                    profile = { id: id, name: boundedText(entry.name, MAX_NAME_BYTES), hasPin: entry.pin = true, isChild: util.optionalBoolean(entry.child), isPrimary: entry.primary = true, avatarUrl: boundedText(entry.avatar, MAX_AVATAR_BYTES) }
+                    if boundedText(entry.sync_id, MAX_ID_BYTES) <> "" then profile.syncId = entry.sync_id
+                    out.Push(profile)
+                end if
             end if
         end for
         return out
@@ -685,6 +715,7 @@ namespace storage
         for each profile in list
             if util.isObject(profile) and boundedText(profile.id, MAX_ID_BYTES) <> "" and out.Count() < MAX_PROFILES
                 entry = { id: profile.id }
+                put(entry, "sync_id", profile.syncId, MAX_ID_BYTES)
                 put(entry, "name", profile.name, MAX_NAME_BYTES)
                 put(entry, "avatar", profile.avatarUrl, MAX_AVATAR_BYTES)
                 if util.isTrue(profile.hasPin) then entry.pin = true

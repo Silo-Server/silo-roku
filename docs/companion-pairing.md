@@ -32,14 +32,11 @@ Roku advertises `_silopair-roku._tcp` instead and speaks the same messages
 over plain TCP. Phones browse both types and connect to the Roku one without
 TLS.
 
-This loses nothing. The PSK is public (it ships in every app), so TLS gave
-only opportunistic confidentiality, and no message carries a token: the
-server delivers tokens to the TV over HTTPS. What keeps a LAN impostor from
-having a phone approve its own device request is the code the TV shows,
-which the person compares with the code the phone reads from the server, the
-session binding that lets one comparison cover a session's later requests
-(section 5.1), and the Roku's consent prompt before it contacts any pushed
-server.
+Discovery on Roku uses plain TCP. A person on that network could read an
+inbox handoff. Use the setup QR on an untrusted network. Its direct and
+relay routes authenticate and encrypt every message. The Roku asks for
+consent before contacting a server, and the phone compares the sign-in
+code and binding before approval.
 
 ## 3. Discovery
 
@@ -63,9 +60,9 @@ It advertises through the app's own mDNS responder (as SiloControl does,
 - PTR `_silopair-roku._tcp.local` → `Silo-<id8>._silopair-roku._tcp.local`;
   SRV to `silo-<id8>.local` and the listening port; A with the Roku's address.
 - TXT, the same keys as `_silopair._tcp`:
-  - `v` `1`
+  - `v` `1` and `vmax` `2`
   - `name` the Roku's name (`roDeviceInfo.GetFriendlyName()`)
-  - `id` the Roku's app device ID (the same ID SiloControl's `id` carries)
+  - `id` the setup receiver’s device ID, also sent as `tvDeviceId`
   - `sid` a fresh UUID each time the receiver starts; phones key "Not Now" on it
   - `st` `setup` or `login`
   - `srv` for `login`, the server's deployment identity
@@ -89,13 +86,68 @@ the two never advertise at once.
 
 ## 4. Wire protocol
 
+Discovery starts with a v1 hello listing both versions. A v2 phone sends
+`select` for `found` as its first frame. Sequences on each side start at 1,
+and each message acknowledges the highest sequence processed. Replays are
+discarded, a gap ends the session, and the receiver answers `done` with
+`done`. A TV accepts server pushes, cancellation, completion and an optional
+inbox after a successful login. The phone keeps the personal list and its
+keys. Scoped pushes carry the account’s server user ID as `accountId` and
+its UTC membership timestamp as `joinId`.
+
+### 4.1 Setup QR and relay
+
+The server and sign-in screens offer a setup QR beside manual sign-in.
+The existing server approval QR remains available. Each setup QR contains
+`https://siloserver.org/pair#v2.<id>.<key>.<host:port>`. The random ID is 16
+bytes and the key is 32 bytes, both encoded as unpadded base64url. The last
+part is empty when local listening is unavailable. The QR renderer supports
+213 bytes. The dedicated TCP listener accepts several pending connections
+and allows ten seconds for the first frame. The first authenticated
+`select` naming its actual route wins. The reply echoes its nonce and
+advertises intent `tv` and platform `roku`.
+
+ApiTask opens the HTTPS relay and polls with a 35 second transport deadline.
+The relay waits up to 25 seconds. The default is `https://pair.siloserver.org`.
+Choose Advanced on the server screen to enter a custom HTTPS relay. Both
+devices must use the same relay for a remote pairing. An unused session
+lasts two minutes, a connected one five. ControlTask honors the remaining
+time the relay reports, advances the mailbox cursor even past discarded
+frames and retries an unanswered send with the same ciphertext. Direct QR
+and discovery remain available during a relay outage.
+
+Each QR frame uses the shared Sync suite with directional keys from
+HKDF-SHA256, AES-256-CBC with PKCS#7 padding and an HMAC-SHA256 tag. The
+receiver checks the tag before decryption. The unsigned 8 byte sequence
+lives in the authenticated frame header. TCP prefixes each sealed frame
+with a 4 byte length and rejects lengths above 16,384 bytes.
+
+### 4.2 TV inbox
+
+After a successful sign-in, a v2 phone can send `tvInbox`. The TV keeps
+the HTTPS store URL, inbox ID, key and reader token with the pairing.
+ApiTask saves four spare secrets before returning their fingerprints.
+The TV reads each inbox at launch and on return. A pending prompt triggers
+another check each minute, so an intervening removal can dismiss it.
+The UI receives a local offer ID and display labels. The server and the
+TV receive the device code and binding proof over HTTPS.
+
+The read cursor can move beyond an offer once the TV has saved it. An
+acknowledgement stops before that offer until the viewer accepts, declines
+or the offer expires. A stored note keeps its counter and IV across
+retries. Removal matches pairing, deployment, account and join. The TV
+ends access locally as soon as it reads the notice, and retries a server
+logout that could not complete.
+
+### 4.3 Discovery v1
+
 Frames are a 4-byte big-endian length and a UTF-8 JSON object, as on the
 other TVs, at most 65,536 bytes. Messages are the pairing protocol's, flat
 objects with `type` and `v: 1`:
 
 | Direction | `type` | Fields |
 |---|---|---|
-| TV → phone, first | `hello` | `tvName`, `tvDeviceId`, `state` (`setup`/`login`), `supportedVersions` `[1]` |
+| TV → phone, first | `hello` | `tvName`, `tvDeviceId`, `state` (`setup`/`login`), `supportedVersions` `[1, 2]` |
 | phone → TV | `pushServer` | `serverURL`, `serverName`?, `serverIdentity`?, `accountName`?, `endpoints`? (`[{url, kind, ...}]`) |
 | TV → phone | `deviceStarted` | `serverURL` (as pushed), `userCode`, `matchCode` |
 | TV → phone | `serverResult` | `serverURL` (as pushed), `status` `signedIn`/`failed`, `error`? |
@@ -244,7 +296,14 @@ account signed in. Nothing logs codes, tokens, or the secret.
 
 ### 5.1 Session binding
 
-One code comparison covers every request a phone's session starts
+Version 2 requires HTTPS and `session_binding`. Each approval gets a
+fresh secret, including a second account on the same server. The TV gives
+its SHA-256 fingerprint to the server and phone. Only the verified server
+receives the secret, during polling. On the login screen the TV checks
+the known server identity and starts a separate bound request. The
+returned user ID must match the requested account when supplied.
+
+The following rules cover v1. One code comparison covers every request a phone's session starts
 (companion multi-account contract, part B). When a phone connects, the
 receiver names its session; the coordinator's first server check in that
 session makes a 32-byte secret `s`, which every later attempt of the session

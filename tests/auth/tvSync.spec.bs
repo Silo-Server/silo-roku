@@ -1,0 +1,279 @@
+namespace tests
+    @suite("TV Sync accounts")
+    class TvSyncTests extends rooibos.BaseTestSuite
+        function scope(device as String, account = "1" as String) as Object
+            return { device: device, server: "srv-1", account: account, joined: "2026-11-24T03:50:00.123Z" }
+        end function
+
+        function mailbox() as Object
+            return api.auth.inbox.createBox({ key: "bOGt6zaesu_SooAZT387iIJvGmJlU1Vlok88k9HekIg", id: "25JCVGmomM9GBnCkNA9Kqrx8YtL9-63sIPohFyvi7tA", token: "reader", store: "https://sync.example" }, "person-1")
+        end function
+
+        function entry(mailbox as Object, seq as Integer, value as Object) as Object
+            keys = silocontrol.syncCrypto.inbox(mailbox.key, mailbox.id)
+            return { position: seq, entry: silocontrol.sealed.base64url(silocontrol.syncCrypto.seal(keys.entry, seq, FormatJson(value), true)) }
+        end function
+
+        function invitation(mailbox as Object) as Object
+            return { "type": "addServer", "serverId": "srv-1", "accountId": "1", "joinId": "2026-11-24T03:50:00.123Z", "issuedAt": "2026-11-25T03:50:00.000Z", "expiresAt": "2026-12-25T03:50:00.000Z", "serverName": "Home", "deviceCode": "device-login", "fingerprint": api.auth.inbox.fingerprints(mailbox)[0], "endpoints": [{ "url": "https://silo.example", "kind": "public" }] }
+        end function
+
+        @describe("Inbox")
+
+        @it("processes removals after a gap and suppresses only the removed join")
+        sub _()
+            mailbox = m.mailbox()
+            invitation = m.invitation(mailbox)
+            now = api.auth.inbox.timeOf(invitation.issuedAt)
+            m.assertTrue(api.auth.inbox.validOffer(invitation, now))
+            m.assertFalse(api.auth.inbox.validOffer(invitation, now + 2592000))
+            first = m.entry(mailbox, 1, invitation)
+            removed = { "type": "removeServer", "serverId": "srv-1", "accountId": "1", "joinId": invitation.joinId, "issuedAt": invitation.issuedAt }
+            page = [first, { position: 2, entry: "invalid" }, m.entry(mailbox, 4, removed)]
+            scopes = api.auth.inbox.readPage(mailbox, page, now)
+            m.assertEqual(mailbox.after, 4)
+            m.assertEqual(mailbox.last, "0000000000000004")
+            m.assertEqual(scopes, [m.scope("person-1")])
+            m.assertEqual(mailbox.offers.Count(), 0)
+            m.assertEqual(mailbox.stock.Count(), api.auth.inbox.STOCK - 1)
+            m.assertEqual(api.auth.inbox.readPage(mailbox, page, now), [])
+            invitation = m.invitation(mailbox)
+            api.auth.inbox.addOffer(mailbox, m.scope("person-1"), invitation, now)
+            m.assertEqual(mailbox.offers.Count(), 0)
+            invitation.joinId = "2026-11-25T03:50:00.000Z"
+            api.auth.inbox.addOffer(mailbox, api.auth.inbox.scopeOf(mailbox, invitation), invitation, now)
+            m.assertEqual(mailbox.offers.Count(), 1)
+            invitation.Delete("accountId")
+            m.assertInvalid(api.auth.inbox.scopeOf(mailbox, invitation))
+        end sub
+
+        @it("retries the exact same acknowledgement after a restart and never publishes credentials")
+        sub _()
+            saved = tests.sessions.signedIn()
+            saved.paired = m.scope("person-1")
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            read = api.auth.coordinator.syncFetch(state, tests.sessions.NOW)[0].request
+            m.assertEqual(read.url, mailbox.store + "/v1/inboxes/" + mailbox.id + "?after=0&v=2")
+            m.assertEqual(read.headers["Sync-Inbox-Token"], "reader")
+            invitation = m.invitation(mailbox)
+            result = { ok: true, body: { entries: [m.entry(mailbox, 1, invitation)] } }
+            actions = api.auth.coordinator.settled(state, read, result, tests.sessions.NOW)
+            ack = actions.Peek().request
+            m.assertEqual(ack.body.through, 0, "the phone may withdraw an acknowledged unused approval")
+            m.assertEqual(ack.url, mailbox.store + "/v1/inboxes/" + mailbox.id + "/ack?v=2")
+            m.assertEqual(api.auth.coordinator.view(state).syncPrompt.account, "1")
+            m.assertEqual(Instr(1, FormatJson(api.auth.coordinator.view(state)), "device-login"), 0)
+            raw = storage.encodeAccounts(saved)
+            reopened = storage.decode(storage.encode(saved), raw)
+            nextState = api.auth.coordinator.create(reopened, tests.sessions.facts())
+            retry = api.auth.coordinator.syncFetch(nextState, tests.sessions.NOW)[0].request
+            m.assertEqual(retry.body, ack.body)
+            m.assertEqual(reopened.sync.boxes[0].offers.Count(), 1)
+            m.assertEqual(reopened.paired, saved.paired)
+            prompt = reopened.sync.boxes[0].offers[0]
+            api.auth.coordinator.syncChoice(nextState, { id: prompt.id, accept: false }, tests.sessions.NOW)
+            followup = api.auth.coordinator.settled(nextState, retry, { ok: true, status: 204 }, tests.sessions.NOW)
+            m.assertEqual(followup.Peek().request.body.through, 1)
+            m.assertEqual(reopened.sync.boxes[0].offers.Count(), 0)
+            m.assertTrue(storage.bytes(raw) < storage.ACCOUNTS_BUDGET_BYTES)
+        end sub
+
+        @it("preserves manual sessions, other people, other accounts and later rejoins")
+        sub _()
+            saved = tests.sessions.signedIn()
+            for each id in ["a", "b", "c", "d"]
+                account = storage.activeAccount(saved)
+                account.id = id
+                account.paired = m.scope("person-1")
+                if id = "b" then account.paired.device = "person-2"
+                if id = "c" then account.paired.account = "other"
+                if id = "d" then account.paired.joined = "2026-11-26T03:50:00.000Z"
+                saved.accounts.Push(account)
+            end for
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            api.auth.coordinator.syncPrune(state, m.scope("person-1"), tests.sessions.NOW)
+            api.auth.coordinator.syncPrune(state, m.scope("person-1"), tests.sessions.NOW)
+            restored = storage.decode(storage.encode(saved), storage.encodeAccounts(saved))
+            m.assertEqual(restored.accountId, "1")
+            m.assertEqual(restored.accessToken, "acc")
+            m.assertEqual(restored.accounts.Count(), 3)
+            m.assertEqual(restored.sync.logout.Count(), 1)
+            m.assertEqual(restored.sync.logout[0].id, "a")
+        end sub
+
+        @it("groups only a person's matching sync IDs and verifies with each account's own token")
+        sub _()
+            saved = tests.sessions.signedIn()
+            saved.paired = m.scope("person-1")
+            saved.profiles = api.auth.profiles.list({ items: [{ id: "local-a", name: "Sam", sync_id: "shared", has_pin: true }] })
+            for each id in ["b", "c", "d"]
+                account = storage.activeAccount(saved)
+                account.id = id
+                account.accessToken = "token-" + id
+                account.paired = m.scope("person-1", id)
+                account.profiles = api.auth.profiles.list({ items: [{ id: "local-" + id, name: "Sam", sync_id: "shared", has_pin: true }] })
+                if id = "c" then account.profiles[0].Delete("syncId")
+                if id = "d" then account.paired.device = "person-2"
+                saved.accounts.Push(account)
+            end for
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            m.assertEqual(api.auth.coordinator.sharedFaces(state).Count(), 1)
+            actions = api.auth.coordinator.selectShared(state, "local-a", "1234")
+            m.assertEqual(actions.Count(), 1)
+            info = actions[0].request
+            actions = api.auth.coordinator.settled(state, info, { ok: true, body: tests.sessions.systemInfo() }, tests.sessions.NOW)
+            actions = api.auth.coordinator.settled(state, actions[0].request, { ok: true, body: { server_id: "srv-1" } }, tests.sessions.NOW)
+            pin = actions[0].request
+            m.assertEqual(pin.url, saved.origin + "/api/v2/profiles/local-b/verify-pin")
+            m.assertEqual(api.auth.coordinator.credentials(state, pin, pin.url).headers.Authorization, "Bearer token-b")
+            api.auth.coordinator.settled(state, pin, { ok: true, body: { valid: true, profile_token: "proof-b" } }, tests.sessions.NOW)
+            m.assertEqual(saved.accounts[0].profileTokens, [{ id: "local-b", token: "proof-b" }])
+            m.assertEqual(saved.accounts[1].profileTokens, [])
+            m.assertEqual(saved.accounts[2].profileTokens, [])
+            m.assertEqual(saved.profileTokens, [])
+        end sub
+        @it("redeems a saved invitation only after verifying the deployment and consumes it once")
+        sub _()
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            invitation = m.invitation(mailbox)
+            scope = api.auth.inbox.scopeOf(mailbox, invitation)
+            now = tests.sessions.NOW
+            api.auth.inbox.addOffer(mailbox, scope, invitation, now)
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            input = { requestId: "choice", session: "syncChoice", id: mailbox.offers[0].id, accept: true }
+            actions = api.auth.coordinator.operation(state, input, now)
+            info = actions[1].request
+            m.assertEqual(info.url, saved.origin + "/api/v2/system/info")
+            identity = api.auth.coordinator.settled(state, info, { ok: true, body: tests.sessions.systemInfo() }, now)[0].request
+            m.assertEqual(identity.url, saved.origin + "/api/v2/system/identity")
+            poll = api.auth.coordinator.settled(state, identity, { ok: true, body: { server_id: "srv-1" } }, now)[0].request
+            m.assertEqual(poll.url, saved.origin + "/api/v2/auth/device/poll")
+            m.assertEqual(poll.body.device_code, invitation.deviceCode)
+            proof = api.auth.binding.forSecret(silocontrol.sealed.fromBase64url(poll.body.binding_secret))
+            m.assertEqual(proof.binding, invitation.fingerprint)
+            m.assertEqual(api.auth.coordinator.credentials(state, poll, poll.url).headers["X-Silo-Device-Id"], scope.device)
+            tokens = { access_token: "new-session", refresh_token: "new-refresh", expires_in: 3600, user: { id: "1", username: "Sam", role: "admin" } }
+            api.auth.coordinator.settled(state, poll, { ok: true, status: 200, body: { status: "approved", tokens: tokens } }, now)
+            m.assertEqual(saved.accessToken, "new-session")
+            m.assertEqual(saved.paired, scope)
+            m.assertEqual(saved.accounts[0].accessToken, "acc")
+            m.assertEqual(mailbox.offers.Count(), 0)
+            m.assertEqual(api.auth.coordinator.operation(state, input, now).Count(), 1)
+        end sub
+
+        @it("fits two inboxes beside eight synthetic servers and refuses excess credentials before installing them")
+        sub _()
+            saved = tests.sessions.signedIn()
+            saved.paired = m.scope("person-1")
+            saved.sync.boxes = [m.mailbox(), m.mailbox()]
+            saved.sync.boxes[1].id = silocontrol.sealed.base64url(silocontrol.syncCrypto.random(32))
+            saved.sync.boxes[1].device = "person-2"
+            now = tests.sessions.NOW
+            for i = 1 to 11
+                id = i.ToStr()
+                origin = "https://silo-" + id + ".example"
+                if i < 8
+                    saved.servers.Push({ origin: origin, name: "Home", label: "", usedAt: now })
+                else
+                    origin = saved.origin
+                end if
+                account = storage.newAccount("account-" + id, origin, now)
+                account.paired = m.scope("person-2", id)
+                account.serverUserId = id
+                account.accessToken = string(160, "a")
+                account.refreshToken = string(120, "r")
+                for j = 1 to storage.MAX_PROFILE_TOKENS
+                    account.profileTokens.Push({ id: j.ToStr(), token: string(42, "p") })
+                    account.profiles.Push({ id: j.ToStr(), name: "Example", hasPin: true })
+                end for
+                saved.accounts.Push(account)
+            end for
+            m.assertTrue(storage.canKeepAll(saved, now))
+            raw = storage.encodeAccounts(saved, now)
+            restored = storage.decode(storage.encode(saved), raw)
+            m.assertEqual(restored.sync.boxes.Count(), 2)
+            m.assertEqual(restored.accounts.Count(), 11)
+            m.assertEqual(restored.servers.Count(), 7)
+            m.assertTrue(storage.bytes(raw) <= storage.ACCOUNTS_BUDGET_BYTES)
+            state = api.auth.coordinator.create(restored, tests.sessions.facts())
+            tokens = { accessToken: string(4096, "x"), refreshToken: string(4096, "y"), expiresIn: 3600 }
+            m.assertFalse(api.auth.coordinator.fitsPairedAccount(state, saved.origin, m.scope("person-3"), { id: "new" }, tokens, now))
+            m.assertEqual(restored.accessToken, "acc")
+        end sub
+        @it("drops only the closed inbox and leaves server credentials intact")
+        sub _()
+            saved = tests.sessions.signedIn()
+            saved.paired = m.scope("person-1")
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            read = api.auth.coordinator.syncFetch(state, tests.sessions.NOW)[0].request
+            api.auth.coordinator.settled(state, read, { ok: false, status: 404, body: { error: { code: "not_found" } } }, tests.sessions.NOW)
+            m.assertEqual(saved.sync.boxes.Count(), 0)
+            m.assertEqual(saved.accessToken, "acc")
+            m.assertEqual(saved.paired, m.scope("person-1"))
+        end sub
+        @it("persists each pairing's inbox before sending the stock and preserves another person's inbox")
+        sub _()
+            saved = tests.sessions.signedIn()
+            saved.paired = m.scope("person-1")
+            prior = m.mailbox()
+            prior.device = "person-2"
+            saved.sync.boxes.Push(prior)
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            peer = silocontrol.pairing.create({ state: "setup", deviceId: "person-1" })
+            silocontrol.pairing.accepted(peer, "phone", "192.168.0.22:52900")
+            silocontrol.pairing.frame(peer, "phone", FormatJson({ type: "select", v: 2, version: 2, route: "found", seq: 1, ack: 0 }))
+            silocontrol.pairing.frame(peer, "phone", FormatJson({ type: "pushServer", v: 2, seq: 2, ack: 0, serverURL: saved.origin }))
+            silocontrol.pairing.sendTo(peer, "phone", silocontrol.pairing.serverResult(saved.origin, ""))
+            id = silocontrol.sealed.base64url(silocontrol.syncCrypto.random(32))
+            token = silocontrol.sealed.base64url(silocontrol.syncCrypto.random(32))
+            text = FormatJson({ type: "tvInbox", v: 2, seq: 3, ack: 1, storeURL: prior.store, inboxKey: prior.key, inboxId: id, readerToken: token })
+            event = silocontrol.pairing.frame(peer, "phone", text)[0].event
+            m.assertEqual(event.type, "inbox")
+            request = { session: "saveInbox", requestId: "save", device: peer.config.deviceId, inbox: event.inbox }
+            actions = api.auth.coordinator.operation(state, request, tests.sessions.NOW)
+            m.assertEqual([actions[0].kind, actions.Peek().kind], ["persist", "reply"])
+            hashes = actions.Peek().result.body.fingerprints
+            restored = storage.decode(storage.encode(saved), storage.encodeAccounts(saved))
+            m.assertEqual(restored.sync.boxes.Count(), 2)
+            m.assertEqual(restored.sync.boxes[0].id, prior.id)
+            m.assertEqual(restored.sync.boxes[1].id, id)
+            m.assertEqual(api.auth.inbox.fingerprints(restored.sync.boxes[1]), hashes)
+            reply = FormatJson({ type: "tvFingerprints", fingerprints: hashes })
+            message = ParseJson(silocontrol.pairing.sendTo(peer, "phone", reply)[0].text)
+            m.assertEqual([message.seq, message.ack, message.fingerprints.Count()], [2, 3, 4])
+            m.assertEqual(silocontrol.pairing.frame(peer, "phone", text), [])
+            retry = api.auth.coordinator.operation(state, request, tests.sessions.NOW)
+            m.assertEqual(retry.Peek().result.body.fingerprints, hashes)
+            m.assertEqual(saved.sync.boxes.Count(), 2)
+        end sub
+
+        @it("declines without contacting the server and handles a later removal while an approval is in flight")
+        sub _()
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            offered = m.invitation(mailbox)
+            scope = api.auth.inbox.scopeOf(mailbox, offered)
+            api.auth.inbox.addOffer(mailbox, scope, offered, tests.sessions.NOW)
+            choice = { id: mailbox.offers[0].id, accept: false }
+            actions = api.auth.coordinator.syncChoice(state, choice, tests.sessions.NOW)
+            m.assertEqual(mailbox.offers.Count(), 0)
+            m.assertEqual(state.ops.Count(), 0)
+            api.auth.inbox.addOffer(mailbox, scope, m.invitation(mailbox), tests.sessions.NOW)
+            actions = api.auth.coordinator.syncChoice(state, { id: mailbox.offers[0].id, accept: true }, tests.sessions.NOW)
+            info = actions[1].request
+            api.auth.inbox.removeJoin(mailbox, scope)
+            result = { ok: true, body: tests.sessions.systemInfo() }
+            m.assertEqual(api.auth.coordinator.settled(state, info, result, tests.sessions.NOW), [])
+            m.assertEqual(state.ops.Count(), 0)
+            m.assertEqual(saved.accessToken, "acc")
+        end sub
+    end class
+end namespace

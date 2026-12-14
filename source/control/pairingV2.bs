@@ -1,0 +1,130 @@
+import "pkg:/source/control/syncCrypto.bs"
+import "pkg:/source/control/protocol.bs"
+
+namespace silocontrol.pairing
+    sub reset(state as Object, id as String, route as String)
+        state.phone = id
+        state.route = route
+        state.version = 0
+        state.sent = 0
+        state.received = 0
+        state.ack = 0
+        state.step = "ready"
+        state.signed = false
+        state.consented = false
+    end sub
+
+    function newCode(endpoint as String) as Object
+        session = silocontrol.syncCrypto.random(16)
+        key = silocontrol.syncCrypto.random(32)
+        id = silocontrol.sealed.base64url(session)
+        link = "https://siloserver.org/pair#v2." + id + "." + silocontrol.sealed.base64url(key) + "."
+        if Len(link) + Len(endpoint) <= 213 then link += endpoint
+        return { id: id, link: link, keys: silocontrol.syncCrypto.pair(key, session) }
+    end function
+
+    function selected(message as Dynamic, route as String) as Boolean
+        if not util.isObject(message) or message.type <> "select" or message.version <> 2 or message.v <> 2 or message.route <> route or message.ack <> 0 then return false
+        if route = "found" then return message.seq = 1 and (not message.DoesExist("nonce") or silocontrol.syncCrypto.valid(message.nonce, 16))
+        return silocontrol.syncCrypto.valid(message.nonce, 16)
+    end function
+
+    ' The first authenticated select wins over all unconfirmed connections.
+    function sealedFrame(state as Object, id as String, route as String, body as Object) as Object
+        reject = []
+        if route = "qr" then reject = [{ kind: "drop", id: id }]
+        if state.code = invalid or (state.consented and state.phone <> id) then return reject
+        opened = silocontrol.syncCrypto.open(state.code.keys.incoming, body)
+        if opened = invalid
+            if state.phone = id and route = "qr" then return silocontrol.pairing.lost(state, id)
+            return reject
+        end if
+        if state.phone <> id
+            if opened.counter <> "0000000000000001" or Left(opened.text, 1) <> "{" then return reject
+            message = ParseJson(opened.text)
+            if not selected(message, route) then return reject
+            actions = closePhone(state, "")
+            reset(state, id, route)
+            state.consented = true
+            state.version = 2
+            state.received = 1
+            greeting = ParseJson(hello(state.config))
+            greeting.AddReplace("selectNonce", message.nonce)
+            greeting.AddReplace("intent", "tv")
+            greeting.AddReplace("tvPlatform", "roku")
+            actions.Push({ kind: "selected", id: id })
+            actions.Push(outgoing(state, greeting))
+            actions.Push(emit({ type: "phone", id: id }))
+            return actions
+        end if
+        if opened.counter <= LCase(silocontrol.sealed.seqBytes(state.received).ToHexString()) then return []
+        if opened.counter <> LCase(silocontrol.sealed.seqBytes(state.received + 1).ToHexString()) then return protocolError(state)
+        return v2Frame(state, opened.text, state.received + 1)
+    end function
+
+    function protocolError(state as Object) as Object
+        return closePhone(state, cancel("protocol_error"))
+    end function
+
+    function v2Frame(state as Object, text as String, seq as Integer) as Object
+        if seq < 1 then return protocolError(state)
+        if seq <= state.received then return []
+        if seq <> state.received + 1 then return protocolError(state)
+        msg = ParseJson(text)
+        if not util.isObject(msg) or msg.v <> 2 or not silocontrol.protocol.isInteger(msg.ack) or msg.ack > state.sent or msg.ack < state.ack then return protocolError(state)
+        state.received = seq
+        state.ack = msg.ack
+        id = state.phone
+        if msg.type = "cancel" and util.isString(msg.reason) then return [emit({ type: "cancel", id: id, reason: msg.reason })]
+        if msg.ack <> state.sent then return protocolError(state)
+        if state.step = "busy" or state.step = "inbox" or state.step = "done" then return protocolError(state)
+        if msg.type = "done"
+            state.step = "done"
+            return [outgoing(state, { "type": "done" }), emit({ type: "done", id: id })]
+        end if
+        if state.step <> "ready" then return protocolError(state)
+        if msg.type = "tvInbox" and state.signed
+            if not silocontrol.syncCrypto.valid(msg.inboxId, 32) or not silocontrol.syncCrypto.valid(msg.inboxKey, 32) or not silocontrol.syncCrypto.valid(msg.readerToken, 32) then return protocolError(state)
+            if not util.isString(msg.storeURL) or Left(msg.storeURL, 8) <> "https://" or api.request.baseUrl(msg.storeURL) <> msg.storeURL then return protocolError(state)
+            state.step = "inbox"
+            return [emit({ type: "inbox", id: id, inbox: { id: msg.inboxId, key: msg.inboxKey, token: msg.readerToken, store: msg.storeURL } })]
+        end if
+        if msg.type <> "pushServer" then return protocolError(state)
+        for each field in ["serverIdentity", "serverName", "accountName", "accountId", "joinId"]
+            if msg.DoesExist(field) and (not util.isString(msg[field]) or Len(msg[field]) > MAX_NAME) then return protocolError(state)
+        end for
+        if msg.DoesExist("accountId") or msg.DoesExist("joinId")
+            if clip(msg.accountId) = "" or not validTime(msg.joinId) then return protocolError(state)
+        end if
+        if msg.DoesExist("endpoints")
+            if type(msg.endpoints) <> "roArray" or msg.endpoints.Count() > MAX_ENDPOINTS then return protocolError(state)
+            for each ep in msg.endpoints
+                if not util.isObject(ep) or clip(ep.url) = "" or not util.isString(ep.kind) then return protocolError(state)
+            end for
+        end if
+        decoded = decode(text)
+        if decoded.kind <> "pushServer" then return protocolError(state)
+        decoded.server.paired = { device: state.config.deviceId, account: clip(msg.accountId), joined: clip(msg.joinId) }
+        state.step = "busy"
+        return [emit({ type: "push", id: id, server: decoded.server })]
+    end function
+
+    function validTime(value as Dynamic) as Boolean
+        if not util.isString(value) or Len(value) <> 24 then return false
+        date = CreateObject("roDateTime")
+        date.FromISO8601String(value)
+        return Left(date.ToISOString(), 19) + "." + Right((1000 + date.GetMilliseconds()).ToStr(), 3) + "Z" = value
+    end function
+
+    function outgoing(state as Object, msg as Object) as Object
+        state.sent += 1
+        msg.v = 2
+        msg.ack = state.received
+        if state.route = "found"
+            msg.seq = state.sent
+            return send(state.phone, FormatJson(msg))
+        end if
+        bytes = silocontrol.syncCrypto.seal(state.code.keys.outgoing, state.sent, FormatJson(msg))
+        return { kind: "sealedSend", id: state.phone, bytes: bytes }
+    end function
+end namespace

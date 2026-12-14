@@ -872,7 +872,7 @@ class EndToEndTests(unittest.TestCase):
         origin, _ = self.start()
         # The lowest rate needs a second for a piece, but a cut still lands at once.
         self.control("throttle-media", "0")
-        client, head = self.open_get(origin, "/api/v2/playback/transcode/s1/segment/big.ts")
+        client, head = self.open_get(origin, "/api/v2/playback/transcode/s1/segment/endless.ts")
         self.assertTrue(head.startswith(b"HTTP/1.1 200 "))
         self.assertLess(self.read_for(client, 0.5), 2 * probe.THROTTLE_MIN_BURST)
         self.control("refuse-media", "")

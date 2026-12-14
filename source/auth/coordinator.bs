@@ -4,6 +4,8 @@ import "pkg:/source/api/scheduler.bs"
 import "pkg:/source/auth/accounts.bs"
 import "pkg:/source/auth/binding.bs"
 import "pkg:/source/auth/companion.bs"
+import "pkg:/source/auth/tvSync.bs"
+import "pkg:/source/auth/sharedProfiles.bs"
 import "pkg:/source/auth/demo.bs"
 import "pkg:/source/auth/deviceSignIn.bs"
 import "pkg:/source/auth/handoff.bs"
@@ -160,7 +162,7 @@ namespace api.auth.coordinator
     ' "checking" | "verified" | "refused", problem, url, requestId } for the
     ' base URL url.
     function create(saved as Object, facts as Object, allowUnconfirmedOrigin = false as Boolean) as Object
-        return { saved: saved, facts: facts, verified: {}, generation: 0, epoch: 0, profile: invalid, verification: invalid, proofs: {}, refreshing: invalid, held: false, ownHold: false, borrowed: invalid, borrowedReason: "", handoffs: {}, handoffStarts: {}, nextHandoff: 0, manager: invalid, signInAsked: false, companion: invalid, companionAttempt: 0, companionPairing: invalid, demoAttempt: 0, demoOrigin: "", device: invalid, deviceAttempt: 0, launchAsks: false, chooseAccount: false, afterSignIn: false, offer: invalid, sent: 0, listedOrder: 0, notBefore: 0, unanswered: false, ops: {}, nextId: 0, reason: "", mediaWaiters: [], originCheck: originState("unverified", "", saved.origin), originHeld: false, originChecks: 0, allowUnconfirmedOrigin: allowUnconfirmedOrigin }
+        return { inboxReady: {}, redeeming: {}, loggingOut: {}, saved: saved, facts: facts, verified: {}, generation: 0, epoch: 0, profile: invalid, verification: invalid, proofs: {}, refreshing: invalid, held: false, ownHold: false, borrowed: invalid, borrowedReason: "", handoffs: {}, handoffStarts: {}, nextHandoff: 0, manager: invalid, signInAsked: false, companion: invalid, companionAttempt: 0, companionPairing: invalid, demoAttempt: 0, demoOrigin: "", device: invalid, deviceAttempt: 0, launchAsks: false, chooseAccount: false, afterSignIn: false, offer: invalid, sent: 0, listedOrder: 0, notBefore: 0, unanswered: false, ops: {}, nextId: 0, reason: "", mediaWaiters: [], originCheck: originState("unverified", "", saved.origin), originHeld: false, originChecks: 0, allowUnconfirmedOrigin: allowUnconfirmedOrigin }
     end function
 
     ' The decisions to carry out once, at launch, before the first publish:
@@ -188,6 +190,8 @@ namespace api.auth.coordinator
             askForAccount(state)
         end if
         decisions.Append(confirmOrigin(state, false))
+        decisions.Append(syncFetch(state, now))
+        decisions.Append(refreshSharedProfiles(state))
         return decisions
     end function
 
@@ -248,7 +252,9 @@ namespace api.auth.coordinator
             end if
         end if
         check = currentOriginCheck(state)
-        return { status: status, origin: state.saved.origin, accountId: state.saved.accountId, username: state.saved.username, accountScope: accountScope(state), signInAsked: state.signInAsked, accounts: accountsView(state), rememberedProfileId: state.saved.profileId, maxProfiles: state.saved.maxProfiles, profile: active, verification: state.verification, originStatus: check.status, originProblem: check.problem, reason: state.reason, deviceId: state.saved.deviceId, borrowed: borrowedView(state), borrowedReason: state.borrowedReason, serverName: state.saved.serverName, servers: serversView(state), launch: { behavior: state.saved.launchBehavior, asks: state.launchAsks, chooseAccount: state.chooseAccount, afterSignIn: state.afterSignIn, offer: state.offer } }
+        deviceId = state.saved.deviceId
+        if state.saved.paired <> invalid then deviceId = state.saved.paired.device
+        return { hasSyncWork: hasSyncWork(state), syncPrompt: syncView(state), sharedFaces: sharedFaces(state), relay: state.saved.sync.relay, status: status, origin: state.saved.origin, accountId: state.saved.accountId, username: state.saved.username, accountScope: accountScope(state), signInAsked: state.signInAsked, accounts: accountsView(state), rememberedProfileId: state.saved.profileId, maxProfiles: state.saved.maxProfiles, profile: active, verification: state.verification, originStatus: check.status, originProblem: check.problem, reason: state.reason, deviceId: deviceId, borrowed: borrowedView(state), borrowedReason: state.borrowedReason, serverName: state.saved.serverName, servers: serversView(state), launch: { behavior: state.saved.launchBehavior, asks: state.launchAsks, chooseAccount: state.chooseAccount, afterSignIn: state.afterSignIn, offer: state.offer } }
     end function
 
     function serversView(state as Object) as Object
@@ -313,6 +319,15 @@ namespace api.auth.coordinator
     ' A session operation from the render thread.
     function operation(state as Object, input as Object, now as Integer) as Object
         op = util.text(input.session)
+        if op = "saveInbox" then return saveInbox(state, input, now)
+        if op = "syncSettings" then return syncSettings(state, input, now)
+        if op = "syncChoice" then return syncChoice(state, input, now)
+        if op = "syncFetch"
+            actions = syncFetch(state, now)
+            if util.isTrue(input.refreshProfiles) then actions.Append(refreshSharedProfiles(state))
+            actions.Push(reply(succeeded(input, {})))
+            return actions
+        end if
         if op = "server" then return checkServer(state, input)
         if op = "signIn" then return signIn(state, input)
         if op = "signOut" then return signOut(state, input, now)
@@ -398,6 +413,7 @@ namespace api.auth.coordinator
             return { headers: {}, error: "identity_changed" }
         end if
         op = state.ops[request.requestId]
+        if op <> invalid and Left(op.kind, 4) = "sync" then return syncCredentials(state, op, url)
         if isCompanionOp(op) then return companionCredentials(state, op, url)
         if isDemoOp(op) then return demoCredentials(state, op, url)
         expected = state.saved.origin
@@ -409,6 +425,9 @@ namespace api.auth.coordinator
         if sensitive and not originConfirmed(state, expected) and not leaving(state, op) then return { headers: {}, error: originError(state) }
         out = {}
         if sameOrigin then out.Append(api.auth.headers.identity(state.facts, sensitive))
+        if sameOrigin and state.saved.paired <> invalid and sensitive
+            if request.auth <> "none" or state.saved.accessToken = "" or (op <> invalid and op.kind = "refresh") then out["X-Silo-Device-Id"] = state.saved.paired.device
+        end if
         if sameOrigin and Left(util.text(request.path), 17) = "/api/v2/settings/" then out["X-Silo-Client-Family"] = "tv"
         if op <> invalid and op.kind = "logout" then out.Append(api.auth.headers.account(op.accessToken))
         if request.auth = "none" then return { headers: out, error: invalid }
@@ -467,6 +486,7 @@ namespace api.auth.coordinator
         op = state.ops[request.requestId]
         if op = invalid then return []
         state.ops.Delete(request.requestId)
+        if Left(op.kind, 4) = "sync" then return syncSettled(state, op, result, now)
         if op.kind = "refresh" then return refreshed(state, request, op, result, now)
         if op.kind = "login" then return loggedIn(state, request, op, result, now)
         if op.kind = "server" then return serverChecked(state, request, op, result, now)
@@ -575,7 +595,9 @@ namespace api.auth.coordinator
         state.verification = invalid
         state.saved.profileId = chosen.id
         chose(state, chosen, util.isTrue(input.viewer), now)
-        return [persist(), publish(), reply(succeeded(input, { profile: profileView(chosen) }))]
+        actions = selectShared(state, chosen.id, "")
+        actions.Append([persist(), publish(), reply(succeeded(input, { profile: profileView(chosen) }))])
+        return actions
     end function
 
     ' POST /profiles/{id}/verify-pin, never retried: each check counts toward
@@ -1053,7 +1075,9 @@ namespace api.auth.coordinator
         state.saved.profileId = op.profile.id
         chose(state, op.profile, op.viewer = true, now)
         answer.body.profile = profileView(op.profile)
-        return [persist(), publish(), reply(answer)]
+        actions = selectShared(state, op.profile.id, request.body.pin)
+        actions.Append([persist(), publish(), reply(answer)])
+        return actions
     end function
 
     ' A manager PIN check ended: a match makes the profile the manager. Nothing
@@ -1352,7 +1376,16 @@ namespace api.auth.coordinator
     ' Gives whether the tokens changed.
     function askWhoIsWatching(state as Object) as Boolean
         state.launchAsks = true
-        if state.saved.profileTokens.Count() = 0 then return false
+        changed = false
+        if state.saved.paired <> invalid
+            for each account in state.saved.accounts
+                if account.paired <> invalid and account.paired.device = state.saved.paired.device and account.profileTokens.Count() > 0
+                    account.profileTokens = []
+                    changed = true
+                end if
+            end for
+        end if
+        if state.saved.profileTokens.Count() = 0 then return changed
         state.saved.profileTokens = []
         state.proofs = {}
         return true
@@ -1364,6 +1397,11 @@ namespace api.auth.coordinator
     ' (onboarding.launch.accountFirst).
     sub askForAccount(state as Object)
         state.chooseAccount = onboarding.launch.accountFirst(savedAccountCount(state))
+        if state.saved.paired = invalid then return
+        for each account in state.saved.accounts
+            if account.paired = invalid or account.paired.device <> state.saved.paired.device or account.accessToken = "" then return
+        end for
+        state.chooseAccount = false
     end sub
 
     ' Settings' Profile Selection. Choosing answers the offer; Automatic
@@ -1441,7 +1479,7 @@ namespace api.auth.coordinator
         ' The scheduler lets these run past their deadline once started
         ' (api.scheduler.ROTATING_CAP_MS): the server may have rotated the
         ' refresh token, and a late answer is still applied.
-        if op.kind = "login" or op.kind = "refresh" or op.kind = "logoutRefresh" or op.kind = "borrowRefresh" then spec.rotatesCredentials = true
+        if op.kind = "login" or op.kind = "refresh" or op.kind = "logoutRefresh" or op.kind = "borrowRefresh" or op.kind = "syncRefresh" or op.kind = "syncProfileRefresh" then spec.rotatesCredentials = true
         ' These carry a credential without auth, and wait for the origin check.
         if op.kind = "login" or op.kind = "refresh" or op.kind = "logoutRefresh" or op.kind = "logout" then spec.confidential = true
         ' Sign-in with a code waits for the origin check too, rather than

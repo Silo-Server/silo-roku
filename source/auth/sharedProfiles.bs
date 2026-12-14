@@ -1,0 +1,170 @@
+import "pkg:/source/auth/profiles.bs"
+
+namespace api.auth.coordinator
+    ' Identical names, server IDs and local IDs do not imply a shared
+    ' profile. A synchronization ID has meaning only within one pairing.
+    function sharedFaces(state as Object) as Object
+        saved = state.saved
+        faces = []
+        if saved.paired = invalid then return faces
+        seen = {}
+        seen.SetModeCaseSensitive()
+        for each account in storage.savedAccounts(saved)
+            if account.paired <> invalid and account.paired.device = saved.paired.device and account.accessToken <> ""
+                for each profile in account.profiles
+                    syncId = util.text(profile.syncId)
+                    if syncId = "" or not seen.DoesExist(syncId)
+                        if syncId <> "" then seen[syncId] = true
+                        if account.id <> saved.accountId
+                            face = profileView(profile)
+                            face.accountId = account.id
+                            face.isPrimary = false
+                            face.avatarUrl = ""
+                            face.syncId = syncId
+                            face.name += " · " + account.username
+                            faces.Push(face)
+                        end if
+                    end if
+                end for
+            end if
+        end for
+        return faces
+    end function
+
+    function continuesSharedProfile(state as Object, account as Object) as Boolean
+        if state.profile = invalid or state.saved.paired = invalid or account.paired = invalid or account.paired.device <> state.saved.paired.device then return false
+        here = api.auth.profiles.restore(state.saved.profiles, state.profile.id)
+        there = api.auth.profiles.restore(account.profiles, account.profileId)
+        if here = invalid or there = invalid or util.text(here.syncId) = "" or here.syncId <> there.syncId then return false
+        if not there.hasPin then return true
+        for each proof in account.profileTokens
+            if proof.id = there.id and util.text(proof.token) <> "" then return true
+        end for
+        return false
+    end function
+
+    ' Only clear local references after a complete successful list. The TV
+    ' never infers a server deletion or writes the person's profile set.
+    sub reconcileSharedProfile(account as Object, profiles as Object)
+        if account.paired = invalid or profiles.Count() = 0 then return
+        if api.auth.profiles.restore(profiles, account.profileId) = invalid then account.profileId = ""
+        kept = []
+        for each proof in account.profileTokens
+            profile = api.auth.profiles.restore(profiles, proof.id)
+            if profile <> invalid and profile.hasPin then kept.Push(proof)
+        end for
+        account.profileTokens = kept
+    end sub
+
+    function refreshSharedProfiles(state as Object) as Object
+        actions = []
+        for each account in storage.savedAccounts(state.saved)
+            if account.paired <> invalid and account.accessToken <> ""
+                actions.Push(syncCheck(state, { accountId: account.id, sessionToken: account.accessToken }, account.origin))
+            end if
+        end for
+        return actions
+    end function
+
+    function sharedAccount(state as Object, op as Object) as Dynamic
+        account = invalid
+        if op.accountId = state.saved.accountId
+            account = state.saved
+        else
+            index = accountIndex(state, op.accountId)
+            if index >= 0 then account = state.saved.accounts[index]
+        end if
+        if account = invalid or account.paired = invalid or account.accessToken <> op.sessionToken or account.origin <> op.origin then return invalid
+        return account
+    end function
+
+    function sharedProfileCredentials(state as Object, op as Object) as Object
+        account = sharedAccount(state, op)
+        if account = invalid or account.paired.server <> op.serverId then return { headers: {}, error: "identity_changed" }
+        headers = api.auth.headers.identity(state.facts, true)
+        headers["X-Silo-Device-Id"] = account.paired.device
+        if op.kind = "syncPin"
+            profile = api.auth.profiles.restore(account.profiles, op.profileId)
+            if op.epoch <> state.epoch or profile = invalid or profile.syncId <> op.syncId or account.profileId <> op.profileId then return { headers: {}, error: "identity_changed" }
+        end if
+        if op.kind <> "syncProfileRefresh" then headers.Append(api.auth.headers.account(account.accessToken))
+        return { headers: headers, error: invalid }
+    end function
+
+    function sharedProfileSettled(state as Object, op as Object, result as Object, now as Integer) as Object
+        account = sharedAccount(state, op)
+        if account = invalid or not result.ok then return []
+        if op.kind = "syncIdentity" and op.serverId = account.paired.server
+            if op.pin <> invalid
+                if op.epoch <> state.epoch or account.profileId <> op.profileId then return []
+                body = { pin: op.pin }
+                op.Delete("pin")
+                return [syncRequest(state, "syncPin", { method: "POST", url: op.origin + api.auth.profiles.verifyPath(op.profileId), body: body, timeoutMs: PIN_TIMEOUT_MS }, op)]
+            end if
+            if op.accountId <> state.saved.accountId and account.refreshToken <> "" and account.expiresAt > 0 and account.expiresAt <= now + EXPIRY_MARGIN_SECONDS
+                return [syncRequest(state, "syncProfileRefresh", { method: "POST", url: op.origin + REFRESH_PATH, body: { refresh_token: account.refreshToken } }, op)]
+            end if
+            return [syncRequest(state, "syncProfiles", { url: op.origin + api.auth.profiles.LIST_PATH }, op)]
+        else if op.kind = "syncProfileRefresh"
+            tokens = parseTokens(result)
+            if tokens = invalid then return []
+            if op.accountId = state.saved.accountId
+                setTokens(state, tokens, now)
+                state.generation += 1
+            else
+                setAccountTokens(account, tokens, now)
+            end if
+            op.sessionToken = account.accessToken
+            return [persist(), syncRequest(state, "syncProfiles", { url: op.origin + api.auth.profiles.LIST_PATH }, op)]
+        else if op.kind = "syncProfiles" and util.isObject(result.body) and type(result.body.items) = "roArray"
+            if op.accountId = state.saved.accountId and state.listedOrder > 0 then return []
+            list = api.auth.profiles.list(result.body)
+            ' An empty or partial page cannot establish a deletion.
+            if list.Count() = 0 or list.Count() <> result.body.items.Count() then return []
+            reconcileSharedProfile(account, list)
+            account.profiles = list
+            account.maxProfiles = api.auth.profiles.limit(result.body)
+            return [persist(), publish()]
+        else if op.kind = "syncPin" and op.epoch = state.epoch and account.profileId = op.profileId
+            outcome = api.auth.profiles.pinOutcome(result)
+            profile = api.auth.profiles.restore(account.profiles, op.profileId)
+            if outcome.outcome <> "verified" or profile = invalid or profile.syncId <> op.syncId then return []
+            account.profileTokens.Push({ id: op.profileId, token: outcome.token })
+            if not storage.canKeepAll(state.saved, now) then account.profileTokens.Pop()
+            return [persist()]
+        end if
+        return []
+    end function
+
+    ' Use only the current account's server-supplied mapping. Never share
+    ' a proof. Each server verifies the PIN once, under its own login.
+    function selectShared(state as Object, id as String, pin as String) as Object
+        saved = state.saved
+        if saved.paired = invalid then return []
+        chosen = api.auth.profiles.restore(saved.profiles, id)
+        if chosen = invalid or util.text(chosen.syncId) = "" then return []
+        actions = []
+        for each account in saved.accounts
+            if account.paired <> invalid and account.paired.device = saved.paired.device and account.accessToken <> ""
+                for each candidate in account.profiles
+                    if candidate.syncId = chosen.syncId
+                        account.profileId = candidate.id
+                        if candidate.hasPin and (pin <> "" or not chosen.hasPin)
+                            kept = []
+                            for each proof in account.profileTokens
+                                if proof.id <> candidate.id then kept.Push(proof)
+                            end for
+                            account.profileTokens = kept
+                            if pin <> ""
+                                work = { accountId: account.id, sessionToken: account.accessToken, pin: pin, epoch: state.epoch, profileId: candidate.id, syncId: chosen.syncId }
+                                actions.Push(syncCheck(state, work, account.origin))
+                            end if
+                        end if
+                        exit for
+                    end if
+                end for
+            end if
+        end for
+        return actions
+    end function
+end namespace

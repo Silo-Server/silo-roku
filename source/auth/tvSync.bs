@@ -1,0 +1,344 @@
+import "pkg:/source/auth/inbox.bs"
+
+namespace api.auth.coordinator
+    function syncSettings(state as Object, input as Object, now as Integer) as Object
+        url = util.text(input.relay)
+        if url <> "" and (api.request.baseUrl(url) <> url or Left(url, 8) <> "https://" or Len(url) > 255) then return [reply(api.response.failure(input, "invalid_address"))]
+        old = state.saved.sync.relay
+        state.saved.sync.relay = url
+        if not storage.canKeepAll(state.saved, now)
+            state.saved.sync.relay = old
+            return [reply(api.response.failure(input, "limit_reached"))]
+        end if
+        return [persist(), publish(), reply(succeeded(input, {}))]
+    end function
+
+    function saveInbox(state as Object, input as Object, now as Integer) as Object
+        paired = state.saved.paired
+        if paired = invalid or paired.device <> input.device or not storage.isDeviceId(input.device) then return [reply(api.response.failure(input, "handoff_gone"))]
+        boxes = state.saved.sync.boxes
+        for each prior in boxes
+            if prior.id = input.inbox.id or prior.device = input.device
+                if prior.id = input.inbox.id and prior.device = input.device and prior.key = input.inbox.key and prior.token = input.inbox.token and prior.store = input.inbox.store then return [reply(succeeded(input, { fingerprints: api.auth.inbox.fingerprints(prior) }))]
+                return [reply(api.response.failure(input, "identity_mismatch"))]
+            end if
+        end for
+        mailbox = api.auth.inbox.createBox(input.inbox, input.device)
+        boxes.Push(mailbox)
+        if not storage.canKeepAll(state.saved, now)
+            boxes.Pop()
+            return [reply(api.response.failure(input, "limit_reached"))]
+        end if
+        return [persist(), publish(), reply(succeeded(input, { fingerprints: api.auth.inbox.fingerprints(mailbox) }))]
+    end function
+
+    function syncView(state as Object) as Dynamic
+        if state.syncNotice <> invalid then return state.syncNotice
+        for each mailbox in state.saved.sync.boxes
+            if state.inboxReady.DoesExist(mailbox.id)
+                for each offer in mailbox.offers
+                    if not state.redeeming.DoesExist(offer.id)
+                        account = offer.account
+                        if account = "" then account = offer.paired.account
+                        return { id: offer.id, type: "offer", server: offer.name, account: account }
+                    end if
+                end for
+            end if
+        end for
+        return invalid
+    end function
+
+    function hasSyncWork(state as Object) as Boolean
+        if state.saved.sync.logout.Count() > 0 then return true
+        for each mailbox in state.saved.sync.boxes
+            if mailbox.iv <> "" or mailbox.offers.Count() > 0 or mailbox.acked < mailbox.after then return true
+        end for
+        return false
+    end function
+
+    function syncRequest(state as Object, kind as String, fields as Object, work as Object) as Object
+        fields.secret = true
+        work.kind = kind
+        return submit(build(state, {}, fields, work))
+    end function
+
+    function boxRequest(state as Object, mailbox as Object) as Object
+        url = mailbox.store + "/v1/inboxes/" + mailbox.id
+        headers = { "Sync-Inbox-Token": mailbox.token }
+        if mailbox.iv <> ""
+            body = { "through": mailbox.through, "note": api.auth.inbox.note(mailbox) }
+            return syncRequest(state, "syncAck", { method: "POST", url: url + "/ack?v=2", headers: headers, body: body }, { mailbox: mailbox, after: mailbox.after })
+        end if
+        return syncRequest(state, "syncRead", { method: "GET", url: url + "?after=" + mailbox.after.ToStr() + "&v=2", headers: headers }, { mailbox: mailbox, after: mailbox.after })
+    end function
+
+    function syncBusy(state as Object, mailbox as Object) as Boolean
+        for each id in state.ops
+            op = state.ops[id]
+            if op.mailbox <> invalid and op.mailbox.id = mailbox.id and (op.kind = "syncRead" or op.kind = "syncAck") then return true
+        end for
+        return false
+    end function
+
+    function syncFetch(state as Object, now as Integer) as Object
+        actions = []
+        for each mailbox in state.saved.sync.boxes
+            if not syncBusy(state, mailbox)
+                for i = mailbox.offers.Count() - 1 to 0 step -1
+                    if mailbox.offers[i].expires <= now
+                        mailbox.offers.Delete(i)
+                        actions.Append([persist(), publish()])
+                    end if
+                end for
+                if api.auth.inbox.prepareAck(mailbox) then actions.Push(persist())
+                actions.Push(boxRequest(state, mailbox))
+            end if
+        end for
+        for each work in state.saved.sync.logout
+            if not state.loggingOut.DoesExist(work.id)
+                state.loggingOut[work.id] = true
+                actions.Push(syncCheck(state, { logout: work }, work.origin))
+            end if
+        end for
+        return actions
+    end function
+
+    function syncCheck(state as Object, work as Object, origin as String) as Object
+        work.origin = origin
+        return syncRequest(state, "syncInfo", { url: origin + api.auth.server.INFO_PATH, timeoutMs: SERVER_TIMEOUT_MS }, work)
+    end function
+
+    function syncPrune(state as Object, scope as Object, now as Integer) as Object
+        actions = []
+        matches = []
+        for each account in storage.savedAccounts(state.saved, now)
+            if storage.samePairing(account.paired, scope) then matches.Push(account)
+        end for
+        if scope.account = ""
+            if matches.Count() <> 1 then return []
+            for each account in storage.savedAccounts(state.saved, now)
+                if account.paired <> invalid and account.paired.device = scope.device and account.paired.server = scope.server and account.paired.joined <> "" then return []
+            end for
+        end if
+        for each account in matches
+            if account.accessToken <> ""
+                state.saved.sync.logout.Push({ id: account.id, origin: account.origin, paired: account.paired, accessToken: account.accessToken, refreshToken: account.refreshToken, expiresAt: account.expiresAt })
+            end if
+            if account.id = state.saved.accountId
+                actions.Append(endSession(state, "signed_out"))
+                storage.unpack(state.saved, invalid)
+                if state.saved.accounts.Count() > 0
+                    nextAccount = state.saved.accounts[0]
+                    moveToServer(state, nextAccount.origin, now)
+                    activate(state, nextAccount.id)
+                    state.launchAsks = true
+                else
+                    state.saved.origin = ""
+                    state.saved.serverName = ""
+                    state.saved.serverLabel = ""
+                    state.originCheck = originState("unverified", "", "")
+                end if
+                actions.Append(serverChanged(state, state.saved.origin))
+                if state.saved.origin <> "" then actions.Append(confirmOrigin(state, false))
+            else
+                index = accountIndex(state, account.id)
+                if index >= 0 then state.saved.accounts.Delete(index)
+            end if
+            actions.Push(forgetAccount(account))
+            dropEmptyServers(state)
+            state.syncNotice = { id: storage.newAccountId(), type: "removed", account: account.username, server: account.origin }
+        end for
+        return actions
+    end function
+
+    function syncPage(state as Object, op as Object, result as Object, now as Integer) as Object
+        mailbox = op.mailbox
+        if op.after <> mailbox.after then return []
+        if result.status = 404 and util.isObject(result.body) and util.isObject(result.body.error) and result.body.error.code = "not_found"
+            ' A closed inbox cannot invalidate an existing server login.
+            ' Forget its unread credentials and check that server directly.
+            mailbox.offers = []
+            boxes = state.saved.sync.boxes
+            for i = boxes.Count() - 1 to 0 step -1
+                if boxes[i].id = mailbox.id then boxes.Delete(i)
+            end for
+            state.inboxReady.Delete(mailbox.id)
+            return [persist(), publish()]
+        end if
+        if op.kind = "syncAck"
+            if not result.ok then return []
+            mailbox.acked = mailbox.through
+            mailbox.iv = ""
+            api.auth.inbox.prepareAck(mailbox)
+            return [persist(), boxRequest(state, mailbox)]
+        end if
+        if result.ok <> true or not util.isObject(result.body) or type(result.body.entries) <> "roArray" then return []
+        state.inboxReady[mailbox.id] = true
+        previous = ParseJson(FormatJson(mailbox))
+        removals = api.auth.inbox.readPage(mailbox, result.body.entries, now)
+        if previous.after = mailbox.after
+            if api.auth.inbox.prepareAck(mailbox) then return [persist(), publish(), boxRequest(state, mailbox)]
+            return [publish()]
+        end if
+        actions = []
+        for each scope in removals
+            actions.Append(syncPrune(state, scope, now))
+        end for
+        stockChanged = mailbox.stock.Count() < api.auth.inbox.STOCK
+        api.auth.inbox.refill(mailbox)
+        api.auth.inbox.prepareAck(mailbox, stockChanged)
+        if not storage.canKeepAll(state.saved, now)
+            ' Leave the page on the service for another try. Removals take
+            ' effect immediately even when an invitation cannot fit.
+            mailbox.Append(previous)
+            for each scope in removals
+                api.auth.inbox.removeJoin(mailbox, scope)
+            end for
+            actions.Append([persist(), publish()])
+            return actions
+        end if
+        actions.Append([persist(), publish()])
+        if mailbox.iv <> "" then actions.Push(boxRequest(state, mailbox))
+        for each work in state.saved.sync.logout
+            if not state.loggingOut.DoesExist(work.id)
+                state.loggingOut[work.id] = true
+                actions.Push(syncCheck(state, { logout: work }, work.origin))
+            end if
+        end for
+        return actions
+    end function
+
+    function offerIndex(mailbox as Object, id as String) as Integer
+        for i = 0 to mailbox.offers.Count() - 1
+            if mailbox.offers[i].id = id then return i
+        end for
+        return -1
+    end function
+
+    function syncChoice(state as Object, input as Object, now as Integer) as Object
+        actions = [reply(succeeded(input, {}))]
+        if state.syncNotice <> invalid and input.id = state.syncNotice.id
+            state.syncNotice = invalid
+            actions.Push(publish())
+            return actions
+        end if
+        for each mailbox in state.saved.sync.boxes
+            index = offerIndex(mailbox, input.id)
+            if index >= 0 and not state.redeeming.DoesExist(input.id)
+                offer = mailbox.offers[index]
+                if util.isTrue(input.accept) and offer.expires > now
+                    state.redeeming[offer.id] = true
+                    actions.Push(syncCheck(state, { mailbox: mailbox, offer: offer, index: 0 }, offer.endpoints[0]))
+                else
+                    mailbox.offers.Delete(index)
+                    actions.Append(syncOfferHandled(state, mailbox))
+                end if
+                actions.Push(publish())
+                return actions
+            end if
+        end for
+        return actions
+    end function
+
+    function syncOfferHandled(state as Object, mailbox as Object) as Object
+        actions = [persist()]
+        if not syncBusy(state, mailbox) and api.auth.inbox.prepareAck(mailbox) then actions.Push(boxRequest(state, mailbox))
+        return actions
+    end function
+
+    function syncCredentials(state as Object, op as Object, url as String) as Object
+        if op.kind = "syncRead" or op.kind = "syncAck" then return { headers: {}, error: invalid }
+        if not api.request.isSameOrigin(url, op.origin) or Left(url, 8) <> "https://" then return { headers: {}, error: "invalid_request" }
+        if op.kind = "syncInfo" or op.kind = "syncIdentity" then return { headers: api.auth.headers.identity(state.facts, false), error: invalid }
+        headers = api.auth.headers.identity(state.facts, true)
+        if op.logout <> invalid
+            headers["X-Silo-Device-Id"] = op.logout.paired.device
+            if op.kind = "syncLogout" then headers.Append(api.auth.headers.account(op.logout.accessToken))
+        else if op.offer <> invalid
+            if offerIndex(op.mailbox, op.offer.id) < 0 then return { headers: {}, error: "handoff_gone" }
+            headers["X-Silo-Device-Id"] = op.offer.paired.device
+        else
+            return sharedProfileCredentials(state, op)
+        end if
+        return { headers: headers, error: invalid }
+    end function
+
+    function syncSettled(state as Object, op as Object, result as Object, now as Integer) as Object
+        if op.kind = "syncRead" or op.kind = "syncAck" then return syncPage(state, op, result, now)
+        if op.offer <> invalid and offerIndex(op.mailbox, op.offer.id) < 0
+            state.redeeming.Delete(op.offer.id)
+            return []
+        end if
+        if op.kind = "syncInfo"
+            check = api.auth.server.checkInfo(result, op.origin, false)
+            if check.ok
+                op.check = check
+                return [syncRequest(state, "syncIdentity", { url: op.origin + IDENTITY_PATH, timeoutMs: SERVER_TIMEOUT_MS }, op)]
+            end if
+        else if op.kind = "syncIdentity"
+            if result.ok and util.isObject(result.body) then op.serverId = util.text(result.body.server_id)
+        end if
+        if op.logout <> invalid then return syncLogout(state, op, result, now)
+        if op.offer <> invalid then return syncRedeem(state, op, result, now)
+        return sharedProfileSettled(state, op, result, now)
+    end function
+
+    function syncLogout(state as Object, op as Object, result as Object, now as Integer) as Object
+        work = op.logout
+        if op.kind = "syncIdentity" and op.serverId = work.paired.server
+            if work.expiresAt > 0 and work.expiresAt <= now + EXPIRY_MARGIN_SECONDS and work.refreshToken <> ""
+                return [syncRequest(state, "syncRefresh", { method: "POST", url: op.origin + REFRESH_PATH, body: { refresh_token: work.refreshToken } }, op)]
+            end if
+            return [syncRequest(state, "syncLogout", { method: "POST", url: op.origin + LOGOUT_PATH }, op)]
+        else if op.kind = "syncRefresh"
+            tokens = parseTokens(result)
+            if tokens <> invalid
+                setAccountTokens(work, tokens, now)
+                return [persist(), syncRequest(state, "syncLogout", { method: "POST", url: op.origin + LOGOUT_PATH }, op)]
+            end if
+        end if
+        state.loggingOut.Delete(work.id)
+        if (op.kind = "syncLogout" and (result.ok or result.status = 401)) or (op.kind = "syncRefresh" and result.status = 401)
+            list = state.saved.sync.logout
+            for i = list.Count() - 1 to 0 step -1
+                if list[i].id = work.id then list.Delete(i)
+            end for
+            return [persist()]
+        end if
+        return []
+    end function
+
+    function syncRedeem(state as Object, op as Object, result as Object, now as Integer) as Object
+        offer = op.offer
+        index = offerIndex(op.mailbox, offer.id)
+        if op.kind = "syncIdentity" and op.serverId = offer.paired.server and offer.expires > now
+            body = { device_code: offer.code, binding_secret: offer.secret }
+            return [syncRequest(state, "syncRedeem", { method: "POST", url: op.origin + DEVICE_POLL_PATH, body: body }, op)]
+        end if
+        if op.kind <> "syncRedeem" and op.index + 1 < offer.endpoints.Count()
+            op.index += 1
+            return [syncCheck(state, op, offer.endpoints[op.index])]
+        end if
+        state.redeeming.Delete(offer.id)
+        if result.status = 0 or result.status >= 500 or result.status = 429 or op.kind <> "syncRedeem"
+            state.inboxReady.Delete(op.mailbox.id)
+            return [publish()]
+        end if
+        op.mailbox.offers.Delete(index)
+        body = result.body
+        if result.ok and util.isObject(body) and body.status = "approved" and not util.isTrue(body.temporary) and util.isObject(body.tokens)
+            user = body.tokens.user
+            tokens = parseTokens({ ok: true, body: body.tokens })
+            if tokens <> invalid and util.isObject(user) and nonEmpty(user.id) and (offer.paired.account = "" or offer.paired.account = user.id) and fitsPairedAccount(state, op.origin, offer.paired, user, tokens, now)
+                actions = installSignIn(state, op.origin, op.check, user, tokens, now, offer.paired)
+                actions.Append(syncOfferHandled(state, op.mailbox))
+                actions.Push(publish())
+                return actions
+            end if
+        end if
+        state.syncNotice = { id: storage.newAccountId(), type: "ended" }
+        actions = syncOfferHandled(state, op.mailbox)
+        actions.Push(publish())
+        return actions
+    end function
+end namespace

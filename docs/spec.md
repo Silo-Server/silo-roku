@@ -106,7 +106,7 @@ Account and setup:
   (section 7.5), and, on a new TV, "Open {name} automatically?" after the
   first pick (sections 5.4 and 7.3);
 - switch profile, switch server, and sign out;
-- companion sign-in: a Silo phone app on the network signs a new Roku in
+- companion sign-in by discovery, direct QR or the configured HTTPS relay
   from the server or sign-in screen ([`companion-pairing.md`](companion-pairing.md)).
 
 Browse:
@@ -2588,12 +2588,13 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The code is 72 pt Bold monospaced, its slashed zero apart from O | 72 px SemiBold tabular Inter, two spaces between its groups; letter codes from older servers in Bold | No monospaced face ships (the Version menu row below) |
 | The spinner is the system's spokes | The packaged arc spinner (section 5.8) | No system spinner on Roku |
 | Choosing HTTP, or typing `http://`, connects without asking | "Connect without encryption?" asks first | Plain HTTP always asks on Roku (row below) |
+| Pairing v2 and later server offers | Discovery uses plain TCP. Direct QR and the HTTPS relay use sealed frames. Advanced settings on the server screen select a custom relay. | Roku lacks TLS on listening sockets and Roku OS 15.1 lacks WebSockets. See `companion-pairing.md` section 4. |
 | The Companion screen's consent and unreachable steps say nothing more | An `http` address adds "This connection isn't encrypted."; an alternate adds "{server} also answers at {alternate}." | `companion-pairing.md` section 5: the Roku reads both before its consent or choice |
 | The pairing screens have no exit command; their buttons end them | Back denies at consent, closes a failure, and cancels the other steps | Back returns from every screen on Roku (criterion 4.6) |
 | The TV's remote-control standby screen takes over while a phone is connected | No Connect a Phone entry is exposed in the avatar menu; the pairing route remains implemented. A phone connecting shows "<phone> connected" for four seconds and nothing else changes | The avatar menu omits the pairing entry for the first release. Roku apps cannot be opened by a phone (no ECP from phone apps), so there is nothing to stand by for; `docs/silocontrol.md` section 4 (every build since decision D-7) |
 | A phone's profile handoff shows a "Playing as" card for six seconds | The player's notice card says "Playing as <profile> · From <phone>" for four seconds | The notice card is the player's one non-focusable card; `docs/silocontrol.md` section 4.2 |
-| The sign-in screens offer phone sign-in over TLS (`_silopair._tcp`), and a phone on the sign-in screen approves the code it already shows | A phone push opens the Companion screen over the server or sign-in screen, drawn as tvOS's pairing screens (chip, copy, and card for each stage); on the sign-in screen it shows the code that screen polls, as tvOS does; the service is `_silopair-roku._tcp` over plain TCP | Roku has no TLS on listening sockets; `docs/companion-pairing.md` |
-| A phone's setup ends on "You're all set" with Continue, which moves on after a short dwell (1.8 s) | "Signed in" after each account, then "You're all set" with Continue once the phone says done, closes, or sends no next push for ten seconds; it moves on at Continue or after 2 s, to the account's picker, or with several accounts to Change Account over the first one's. The Companion screen is put back on top of the picker or Home each sign-in opened, and a deep link that starts playback ends it at once | The session's change has already moved the app on (section 6.2), so the screen comes back over it for the dwell; timers count whole seconds (`docs/companion-pairing.md` section 5) |
+| The sign-in screens offer phone sign-in over TLS (`_silopair._tcp`), and a phone on the sign-in screen approves the code it already shows | A phone push opens the Companion screen over the server or sign-in screen, drawn as tvOS's pairing screens (chip, copy, and card for each stage); on the sign-in screen v1 uses the displayed approval code and v2 starts a fresh bound request. The service is `_silopair-roku._tcp` over plain TCP | Roku has no TLS on listening sockets; `docs/companion-pairing.md` |
+| A phone's setup ends on "You're all set" with Continue, which moves on after a short dwell (1.8 s) | "Signed in" after each account, then "You're all set" with Continue once the phone says done, closes, or leaves the TV idle after a result for ten seconds on v1 or three minutes on v2. Continue or a two second wait opens the shared picker on v2. Multiple v1 sign-ins open Change Account over the first account’s picker. The Companion screen is put back on top of the picker or Home each sign-in opened, and a deep link that starts playback ends it at once | The session's change has already moved the app on (section 6.2), so the screen comes back over it for the dwell; timers count whole seconds (`docs/companion-pairing.md` section 5) |
 | A phone's setup has no limit on the accounts it sends | The server screen advertises `lim` (8), and a push past it, or one the registry could not keep beside the session's sign-ins, gets `limit_reached` | The registry's 32 KB budget (section 7.5) would otherwise push out an account the same setup signed in (`docs/companion-pairing.md` section 3) |
 | The sign-in screen advertises `login` to phones, adding an account included (companion multi-account design of 2026-11-04, section 2.2) | It advertises nothing and leaves out the "Have Silo on your phone?" hint; Change Account's Add server advertises `setup`, which takes any saved server again | The receiver recognises a sign-in by the session going from signed out to signed in; with an account open it cannot tell the screen's sign-in from that account (`docs/companion-pairing.md` section 3) |
 | Calendar shows all seven days, an empty one titled at reduced opacity over "Nothing scheduled" | Only days with events have a row; the week strip's dots mark them, and the audio guide says "Nothing scheduled" on a day without | A `RowList` row needs a focusable item, and a placeholder card would take focus for nothing |
@@ -3295,6 +3296,19 @@ Silo keeps more than one account per server, as the Apple and Android apps
 do (multi-account design spec of 2026-11-02, written for Apple and Android
 and applied here to Roku).
 
+**Sync on a shared TV.** The setup receiver creates a fresh TV device ID.
+Each paired session retains this ID, deployment, account and join time.
+Manual sessions have independent local account IDs. A successful push
+installs the returned account and checks the actual serialized budget
+before reporting success. Official sessions inherit the server’s permissions,
+including administrator permissions.
+
+The picker groups matching `sync_id` values within the selected pairing.
+Other pairings are available from Change Account. Each server retains local
+profile IDs, libraries, restrictions, progress and PIN proofs. A viewer's
+PIN is verified separately on matching accounts. An unavailable server or
+rejected PIN leaves that profile locked there.
+
 **Storage.** Registry layout 2. `silo` holds the device's values (origin of
 the active server, installation ID, pairing key, Profile Selection, last
 use) and `active`, the active account's `localAccountId`. `silo.accounts`
@@ -3304,12 +3318,25 @@ the viewer's label, last use) and one JSON entry per account under
 remembered profile, PIN proofs, the last profile list (for the picker)
 with the profile limit that list gave (for the avatar menu, section 5.3),
 when it was added and last used. `localAccountId` is a UUID made on this
-device and every local key uses it; the server's user ID only finds a saved
-account again when the same person signs in, which refreshes that account
+device and every local key uses it; the server’s user ID finds a saved
+account within the same pairing and join or among manual accounts, which refreshes that account
 instead of adding another and ends the session it replaces on the server.
 Past the budget, the least recently used accounts lose their profile lists,
 then their sessions (they stay, needing to sign in again), then go. At most
 eight servers and twelve accounts are kept.
+
+The same 21 KB section includes `sync`, with relay settings, each inbox’s
+store URL, key, reader token, cursor, counters, four unused secrets and
+pending actions. A note stores its IV and sequence for an identical retry.
+The read cursor advances past durable prompts to reach later removals.
+Acknowledgements stop before the first unresolved prompt because the
+phone may withdraw an approval once its entry is acknowledged.
+Every boot and return fetches each inbox. Before publishing invitations
+the TV processes matching removals and retains failed sign-outs for retry.
+A removal names one pairing, server, user and join. A new join has a new
+timestamp. Accepting an invitation checks the origin and deployment before
+redeeming its device code. An invitation expires within thirty days.
+
 
 **Migration.** Main moves layout 1 (one session per server, in `silo` and
 `silo.servers`) to layout 2 before the scene starts, with no network: each
