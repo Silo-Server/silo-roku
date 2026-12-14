@@ -103,7 +103,8 @@ its UTC membership timestamp as `joinId`.
 
 ### 4.1 Setup QR and relay
 
-The server and sign-in screens offer a setup QR beside manual sign-in.
+First run shows the setup QR and nearby instructions. Use the remote
+opens the address form. Both that form and sign-in also offer the QR.
 The existing server approval QR remains available. Each setup QR contains
 `https://siloserver.org/pair#v2.<id>.<key>.<host:port>`. The random ID is 16
 bytes and the key is 32 bytes, both encoded as unpadded base64url. The last
@@ -283,14 +284,12 @@ one, and a card on the right for each step.
    `serverResult signedIn`. The screen says "Signed in" ("{account} is
    signed in on {server}. Finishing up…", with the account that signed in)
    and waits for the phone's next push (step 2 again, without asking
-   consent), its `done`, its close, or 10 seconds without a push. Back ends
-   the session there too. Then it says "You're all set" ("Signed in to
-   {server}. Taking you to your profiles…", or "{n} accounts are signed
-   in. Next, choose which one to open." after several; tvOS's completed
-   state) with Continue, and at Continue or after 2 seconds:
-   - one account signed in this session (the same one twice counts once):
-     its profile picker, as before;
-   - several: the first one to sign in becomes the open account
+   consent), its `done`, its close, or an idle timeout of 10 seconds
+   for v1 and 180 seconds for v2 while the phone can still add an inbox.
+   Back ends the exchange too. The Roku then opens the destination directly.
+   - v2 or a single v1 account opens the usual profile picker or Home,
+     respecting profile selection and PIN requirements.
+   - With several v1 accounts, the first one becomes the open account
      (`useAccount` with its picker waiting for the viewer, which closes
      its profile if it also signed in last and opened one), so it is
      marked Current and Back from Change Account opens its picker; then

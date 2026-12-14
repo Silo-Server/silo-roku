@@ -582,10 +582,12 @@ their existing HD/FHD assets.
     - Primary: a white 8% fill with a white 14% outline.
     - Plain (Back, Change server, Cancel): no capsule at rest, labels at 62%.
     - Focused: an `#EDEDED` fill with black text, scaled 1.06.
-- **Server address.** Server setup opens directly on on-device address entry
-  while the Roku continues to advertise `_silopair-roku._tcp` in the
-  background so a phone on the same Wi‑Fi can still discover and set up the
-  TV ([`companion-pairing.md`](companion-pairing.md)). Above the address field,
+- **Set up this TV.** On first run the Roku advertises
+  `_silopair-roku._tcp` and shows its setup QR as soon as it is drawn.
+  Nearby instructions and Use the remote are available while it loads.
+  Use the remote opens the address form. Back returns to phone setup.
+  Change server goes directly to the form. Both keep the phone receiver
+  active ([`companion-pairing.md`](companion-pairing.md)). Above the address field,
   up to two verified Silo servers discovered on the local network
   (`_silo._tcp.local`, verified via `GET /api/v2/system/identity` and text-only
   `GET /api/v2/theme/branding`) appear as compact 80 px server cards without
@@ -2594,7 +2596,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The TV's remote-control standby screen takes over while a phone is connected | No Connect a Phone entry is exposed in the avatar menu; the pairing route remains implemented. A phone connecting shows "<phone> connected" for four seconds and nothing else changes | The avatar menu omits the pairing entry for the first release. Roku apps cannot be opened by a phone (no ECP from phone apps), so there is nothing to stand by for; `docs/silocontrol.md` section 4 (every build since decision D-7) |
 | A phone's profile handoff shows a "Playing as" card for six seconds | The player's notice card says "Playing as <profile> · From <phone>" for four seconds | The notice card is the player's one non-focusable card; `docs/silocontrol.md` section 4.2 |
 | The sign-in screens offer phone sign-in over TLS (`_silopair._tcp`), and a phone on the sign-in screen approves the code it already shows | A phone push opens the Companion screen over the server or sign-in screen, drawn as tvOS's pairing screens (chip, copy, and card for each stage); on the sign-in screen v1 uses the displayed approval code and v2 starts a fresh bound request. The service is `_silopair-roku._tcp` over plain TCP | Roku has no TLS on listening sockets; `docs/companion-pairing.md` |
-| A phone's setup ends on "You're all set" with Continue, which moves on after a short dwell (1.8 s) | "Signed in" after each account, then "You're all set" with Continue once the phone says done, closes, or leaves the TV idle after a result for ten seconds on v1 or three minutes on v2. Continue or a two second wait opens the shared picker on v2. Multiple v1 sign-ins open Change Account over the first account’s picker. The Companion screen is put back on top of the picker or Home each sign-in opened, and a deep link that starts playback ends it at once | The session's change has already moved the app on (section 6.2), so the screen comes back over it for the dwell; timers count whole seconds (`docs/companion-pairing.md` section 5) |
+| Phone setup opens the usual profile picker or Home | The receiver leaves when the phone finishes. Multiple v1 sign-ins open Change Account over the first account’s picker. | Legacy phones can send multiple independent logins. See `companion-pairing.md` section 5. |
 | A phone's setup has no limit on the accounts it sends | The server screen advertises `lim` (8), and a push past it, or one the registry could not keep beside the session's sign-ins, gets `limit_reached` | The registry's 32 KB budget (section 7.5) would otherwise push out an account the same setup signed in (`docs/companion-pairing.md` section 3) |
 | The sign-in screen advertises `login` to phones, adding an account included (companion multi-account design of 2026-11-04, section 2.2) | It advertises nothing and leaves out the "Have Silo on your phone?" hint; Change Account's Add server advertises `setup`, which takes any saved server again | The receiver recognises a sign-in by the session going from signed out to signed in; with an account open it cannot tell the screen's sign-in from that account (`docs/companion-pairing.md` section 3) |
 | Calendar shows all seven days, an empty one titled at reduced opacity over "Nothing scheduled" | Only days with events have a row; the week strip's dots mark them, and the audio guide says "Nothing scheduled" on a day without | A `RowList` row needs a focusable item, and a placeholder card would take focus for nothing |
@@ -3348,6 +3350,11 @@ days. Roku spends the fingerprint of an ambiguous invitation and continues
 reading. Earlier builds filtered the endpoint list before saving it, so
 pending invitations from those builds need a fresh invitation from the
 phone. Existing sign-ins keep their pairing.
+The profile picker, Change Account and Settings › Accounts show
+Invitations for this TV while an offer is available. Opening it names
+the account and server. Accept starts verification. Decline permanently
+rejects that invitation. Later and Back defer it until wake or launch.
+An incoming offer leaves focus and playback alone.
 The TV rechecks the inbox before redemption and retries failed reads while
 open. A full inbox update stays on the service when it would displace
 another login. The viewer sees a storage warning and affected sessions
