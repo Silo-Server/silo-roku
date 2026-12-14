@@ -520,7 +520,7 @@ replay them after a `401` refresh or a timeout (spec section 6.4).
 `state_report {session_id, position_seconds, is_paused, command_id?,
 is_ready?}`, `ready {session_id, command_id?, position_seconds,
 is_paused}`, `buffering {session_id, position_seconds, is_paused}`,
-`transport_request {action, position_seconds?, is_paused}`,
+`transport_request {action, position_seconds?, is_paused, intent?}`,
 `lobby_ready {ready}`, `ping {client_sent_at}`. Server to client:
 `snapshot {room}`, `transport_command {command}`, `pong {client_sent_at,
 server_received_at, server_sent_at}`, `suggestions_update {suggestions}`,
