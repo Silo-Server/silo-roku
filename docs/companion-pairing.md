@@ -88,7 +88,13 @@ the two never advertise at once.
 
 Discovery starts with a v1 hello listing both versions. A v2 phone sends
 `select` for `found` as its first frame. Sequences on each side start at 1,
-and each message acknowledges the highest sequence processed. Replays are
+and each message acknowledges the highest sequence processed. Count the
+opening hello as TV sequence 1. The phone acknowledges 1 on both select
+and the first push. The TV starts its next message at sequence 2. A
+sealed exchange begins with the phone instead, so its select acknowledges
+0. The shared transcript lives in `tests/fixtures/pairing-found.json`.
+When the first push names an inbox store, show that service at consent
+and require the same store at handoff. Replays are
 discarded, a gap ends the session, and the receiver answers `done` with
 `done`. A TV accepts server pushes, cancellation, completion and an optional
 inbox after a successful login. The phone keeps the personal list and its
