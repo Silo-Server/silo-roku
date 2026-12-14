@@ -358,9 +358,11 @@ keyboard and grid ("Search movies and series…", "No results" / "Try a
 different search term"), without audiobooks.
 
 In upgraded rooms Options (*) on a shared or personal card focuses Hide
-for me in the top strip. OK dismisses it for the current profile and
-focuses Undo, including when the last card disappears. Home history and
-other profiles keep their own state.
+for me in the top strip. OK requests the dismissal for the current
+profile. When the server confirms it, focus stays on Undo, including
+when the last card disappears. A failed change shows a notice and keeps
+the previous action available for retry. Home history and other profiles
+keep their own state.
 
 When a host is choosing a title in a lobby with staged selection and
 `party_upgrades`, a series opens on the group's episode or the catalog's
@@ -531,8 +533,11 @@ With `party_upgrades`, send `party_features {preparation}` at each open.
 `party_options` carries `auto_advance` or both `guest_control_policy` and
 `guests_can_seek`. A shared bookmark uses `party_start {resume:true}`.
 `advance_action {transition_id,action}` accepts `play_now` and `cancel`.
-`hide_together` and `hide_personal` carry `content_id` and `hidden`. The
-picker reports `hidden_personal` for the current profile. Seek requests
+`hide_together` and `hide_personal` carry `content_id`, `hidden` and a
+unique `request_id`. The picker waits for a `party_result` matching the
+action and request ID. After 2.5 seconds without a receipt, it checks
+`shared_history` or `hidden_personal` on a fresh picker read, waiting for
+reconnection if needed. It never resends the change by itself. Seek requests
 can add `intent` of `skip_intro` or `skip_recap`. A `room_activity` frame
 provides `event_id`, `actor_name`, `action` and optional `position_seconds`.
 The client ignores duplicates and preparatory events.
