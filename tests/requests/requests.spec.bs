@@ -59,18 +59,155 @@ namespace tests
             return out
         end function
 
+        @describe("request plans")
+
+        @it("keeps plan permissions separate from the ability to manage selections")
+        sub _()
+            body = tests.catalogData.fixture("request_status_ok")
+            body.request_selections_supported = true
+            gate = m.mapped(mediaRequests.request.status(), body).body
+            m.assertTrue(gate.selections)
+            m.assertFalse(gate.versions)
+            m.assertFalse(gate.settings)
+            body.request_versions_supported = true
+            body.request_options_supported = true
+            gate = m.mapped(mediaRequests.request.status(), body).body
+            m.assertTrue(gate.versions)
+            m.assertTrue(gate.settings)
+        end sub
+
+        @it("uses automatic defaults or the chosen offer alone and refuses expired choices")
+        sub _()
+            standard = { key: "sd", version: "standard", default: "one", choices: [{ value: "one" }] }
+            uhd = { key: "hq", version: "uhd", choices: [{ value: "two" }] }
+            pair = { version: "both", offer: "pair", options: [standard, uhd] }
+            offer = { offer: "auto", options: [standard], versions: [pair] }
+            m.assertEqual(mediaRequests.plan.payload(offer, "", {}), { options_offer: "auto", options: { sd: "one" } })
+            m.assertInvalid(mediaRequests.plan.payload(offer, "both", {}))
+            m.assertInvalid(mediaRequests.plan.payload(offer, "both", { hq: "old" }))
+            m.assertInvalid(mediaRequests.plan.payload(offer, "uhd", {}))
+            m.assertEqual(mediaRequests.plan.payload(offer, "both", { hq: "two" }), { intent: { version: 1, selection: "both", offer: "pair" }, options_offer: "pair", options: { sd: "one", hq: "two" } })
+            offer.automatic_unavailable = true
+            m.assertInvalid(mediaRequests.plan.payload(offer, "", {}))
+            m.assertInvalid(mediaRequests.plan.payload({ upgrade: true, options: [] }, "", {}))
+        end sub
+
+        @it("uses per-version missing seasons for upgrades and sends only the scoped token")
+        sub _()
+            detail = m.mapped(mediaRequests.request.detail("series", 7), m.result(7, { media_type: "series", seasons: [{ season_number: 1, availability: "available" }, { season_number: 2, availability: "missing", requested: true }, { season_number: 3, availability: "partial" }] })).body
+            version = { version: "uhd", available_seasons: [1, 3], options: [], offer: "scoped" }
+            m.assertEqual(mediaRequests.plan.seasons(detail, {}, false), [3])
+            m.assertEqual(mediaRequests.plan.seasons(detail, version, true), [1, 3])
+            read = mediaRequests.request.options(detail, [1, 3])
+            m.assertEqual(read.path, "/api/v2/requests/options/series/7")
+            m.assertEqual(read.query, { seasons: "1,3" })
+            fresh = { upgrade: true, versions: [version] }
+            m.assertInvalid(mediaRequests.plan.submission(detail, fresh, "uhd", [2], {}))
+            body = mediaRequests.plan.submission(detail, fresh, "uhd", [1, 3], {})
+            m.assertEqual(body.intent.offer, "scoped")
+            m.assertEqual(body.seasons, [1, 3])
+            m.assertInvalid(detail.body.intent)
+        end sub
+
+        @it("uses the chosen selection's permissions and ID even for two requests on the same title")
+        sub _()
+            ours = { id: "111", requested_by_viewer: true, can_cancel: true, version: "standard", status: "queued" }
+            other = { id: "222", requested_by_viewer: false, following: true, version: "uhd", status: "pending" }
+            cancel = mediaRequests.request.selection(ours)
+            m.assertEqual([cancel.method, cancel.path], ["POST", "/api/v2/requests/selections/111/cancel"])
+            stopFollow = mediaRequests.request.selection(other)
+            m.assertEqual([stopFollow.method, stopFollow.path], ["DELETE", "/api/v2/requests/selections/222/follow"])
+            other.following = false
+            m.assertEqual(mediaRequests.request.selection(other).method, "PUT")
+            ours.can_cancel = false
+            m.assertInvalid(mediaRequests.request.selection(ours))
+            record = m.record("111", "processing", { status: "queued", can_withdraw_prepared: true, requested_by_profile_id: "a" })
+            m.assertTrue(mediaRequests.detail.canCancel(record, false, "a"))
+            m.assertFalse(mediaRequests.detail.canCancel(record, false, "b"))
+            record.can_withdraw_prepared = false
+            m.assertFalse(mediaRequests.detail.canCancel(record, false, "a"))
+        end sub
+
+        @it("keeps locked companion profiles read-only and shows closed copies separately from failures")
+        sub _()
+            offer = { offer: "pair", options: [{ key: "q", version: "uhd", label: "Quality", default: "a", choices: [{ value: "a", label: "Cinema" }] }], profiles: [{ version: "standard", editable: false, label: "Mobile" }] }
+            items = mediaRequests.plan.fields(offer, {}, m.copy())
+            m.assertEqual([items[0].title, items[0].detail], ["4K · Quality", "Cinema"])
+            m.assertEqual([items[1].title, items[1].detail, items[1].disabled], ["Standard · Quality", "Mobile", true])
+            record = m.record("r", "failed", { targets: [{ quality: "2160p", status: "failed", closed: true }, { quality: "1080p", status: "failed" }] })
+            statuses = mediaRequests.plan.history(record, m.copy())
+            m.assertEqual([statuses[0].detail, statuses[1].detail], ["Ended", "Failed"])
+        end sub
+
+        @it("edits only unsent requests belonging to this account and profile")
+        sub _()
+            record = m.record("9", "pending", { requested_by_user_id: 3, requested_by_profile_id: "p" })
+            session = { accountId: "3", profile: { id: "p" } }
+            m.assertTrue(mediaRequests.plan.editable(record, session))
+            session.profile.id = "sibling"
+            m.assertFalse(mediaRequests.plan.editable(record, session))
+            session.profile.id = "p"
+            record.targets = [{ status: "queued" }]
+            m.assertFalse(mediaRequests.plan.editable(record, session))
+            change = mediaRequests.request.pendingOptions("9", { options_offer: "fresh", options: {} })
+            m.assertEqual([change.method, change.path], ["POST", "/api/v2/requests/9/options"])
+            m.assertEqual(change.body, { options_offer: "fresh", options: {} })
+        end sub
+
+        @it("keeps playback reachable while Requests exposes upgrades and permitted selections")
+        sub _()
+            card = { itemType: mediaRequests.cards.REQUEST, mediaType: "movie", tmdbId: 7, requestState: mediaRequests.kind.IN_LIBRARY, libraryItemId: "abc" }
+            m.assertEqual(requestsUi.destination(card, false, true).route, nav.route.REQUEST_DETAIL)
+            title = m.result(7, { availability: "available", library_content_id: "abc", request: { state: "pending" } })
+            detail = m.mapped(mediaRequests.request.detail("movie", 7), title).body
+            detail.loaded = true
+            m.assertEqual(mediaRequests.detail.primary(detail, m.copy()).action, mediaRequests.action.OPEN_IN_LIBRARY)
+            offer = { upgrade: true, selections: [{ id: "2", version: "automatic", status: "pending", requested_by_viewer: false, following: false }], versions: [{ version: "uhd", offer: "4k", options: [], includes: ["standard"] }] }
+            gate = { selections: true, versions: false }
+            items = mediaRequests.plan.menu(offer, gate, false, m.copy())
+            m.assertEqual(items.Count(), 1)
+            m.assertEqual(items[0].selection.id, "2")
+            gate.versions = true
+            items = mediaRequests.plan.menu(offer, gate, false, m.copy())
+            m.assertEqual(items.Count(), 2)
+            m.assertEqual(items[1].version, "uhd")
+            m.assertTrue(Instr(1, items[1].title, "Standard") > 0)
+        end sub
+
+        @it("only submits movie defaults on the first attempt, never after a stale offer")
+        sub _()
+            detail = { mediaType: "movie", body: { title: "Movie" } }
+            offer = { offer: "ticket", options: [{ key: "profile", default: "a", choices: [{ value: "a" }] }] }
+            m.assertEqual(mediaRequests.plan.quickCreate(detail, offer, false).options, { profile: "a" })
+            m.assertInvalid(mediaRequests.plan.quickCreate(detail, offer, true))
+            detail.mediaType = "series"
+            m.assertInvalid(mediaRequests.plan.quickCreate(detail, offer, false))
+            detail.mediaType = "movie"
+            offer.options[0].default = ""
+            m.assertInvalid(mediaRequests.plan.quickCreate(detail, offer, false))
+        end sub
+
+        @it("keeps separate focus IDs and version captions for two requests for the same movie")
+        sub _()
+            standard = m.record("a", "pending", { requested_version: "standard", title: "Test" })
+            other = m.record("b", "pending", { requested_version: "uhd", title: "Test" })
+            row = m.mapped(mediaRequests.request.mine("See all"), { items: [standard, other] }).content
+            m.assertNotEqual(row.getChild(0).id, row.getChild(1).id)
+            m.assertNotEqual(row.getChild(0).captionDetail, row.getChild(1).captionDetail)
+        end sub
+
         @describe("the gate (request_status_ok.json)")
 
         @it("shows Requests only when the server has them on, allows this account, and is available")
         sub _()
             body = tests.catalogData.fixture("request_status_ok")
-            m.assertEqual(mediaRequests.state.gate(body), { available: true, followSupported: true })
+            m.assertEqual(mediaRequests.state.gate(body), { available: true, followSupported: true, selections: false, versions: false, settings: false })
             for each change in [{ allowed: false }, { allowed: invalid }, { state: "disabled" }, { state: "not_configured" }, { requests_enabled: false }]
                 changed = {}
                 changed.Append(body)
                 changed.Append(change)
                 if change.DoesExist("allowed") and change.allowed = invalid then changed.Delete("allowed")
-                m.assertEqual(mediaRequests.state.gate(changed), { available: false, followSupported: false }, FormatJson(change))
+                m.assertEqual(mediaRequests.state.gate(changed), { available: false, followSupported: false, selections: false, versions: false, settings: false }, FormatJson(change))
             end for
             m.assertInvalid(mediaRequests.state.gate("no"))
         end sub
@@ -79,7 +216,7 @@ namespace tests
         sub _()
             out = m.mapped(mediaRequests.request.status(), tests.catalogData.fixture("request_status_ok"))
             m.assertTrue(out.ok)
-            m.assertEqual(out.body, { available: true, followSupported: true })
+            m.assertEqual(out.body, { available: true, followSupported: true, selections: false, versions: false, settings: false })
         end sub
 
         @describe("display state (tvOS's RequestDisplayState)")
@@ -421,7 +558,7 @@ namespace tests
         sub _()
             body = { items: [m.record("a", "pending"), m.record("bb", "cancelled")], page: { has_more: true, next_cursor: "c" } }
             out = m.mapped(mediaRequests.request.mine("See all"), body)
-            m.assertEqual(m.ids(out.content), [mediaRequests.cards.titleId("movie", 101), catalog.cards.MORE_ID])
+            m.assertEqual(m.ids(out.content), ["request:record:a", catalog.cards.MORE_ID])
             card = out.content.getChild(0)
             m.assertEqual([card.captionDetail, card.statusTint, card.requestState, card.requestId], ["Pending", mediaRequests.state.TINT_PENDING, mediaRequests.kind.PENDING, "a"])
             m.assertEqual(card.audioGuideText, "Title a, 2020, Pending")

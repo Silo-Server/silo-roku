@@ -1,3 +1,4 @@
+import "pkg:/components/screens/requests/planPicker.bs"
 import "pkg:/components/theme/detail.bs"
 import "pkg:/components/theme/helpers.bs"
 import "pkg:/components/theme/requests.bs"
@@ -45,6 +46,10 @@ sub init()
     m.zone = ZONE_ACTIONS
     m.lowTier = false
     m.params = {}
+    m.planBusy = false
+    m.reviewRequired = false
+    m.picker = invalid
+    m.picked = invalid
     ' mediaRequests.map.detail's summary once read, and the viewer's own request
     ' for the title (a MediaRequest) once read.
     m.detail = invalid
@@ -55,6 +60,7 @@ sub init()
     ' read shows what the server has.
     m.submitting = false
     m.unconfirmed = false
+    m.uncertainUpgrade = false
     m.cancelHeld = false
     m.cancelling = false
     m.following = false
@@ -95,7 +101,7 @@ sub onRelease()
     ' A create or cancel still out may already have reached the server:
     ' the Requests page reads its rows again when next shown.
     for each entry in m.pending
-        if entry.kind = "create" or entry.kind = "cancel" then requestsUi.changed()
+        if entry.kind = "create" or entry.kind = "cancel" or entry.kind = "save" or entry.kind = "selection" then requestsUi.changed()
     end for
     cancelPending()
 end sub
@@ -113,6 +119,10 @@ sub start(restore as Dynamic)
     m.hero.lowTier = m.lowTier
     m.actions.lowTier = m.lowTier
     m.similar.lowTier = m.lowTier
+    m.gate = requestsUi.storedGate(requestsUi.currentKey())
+    m.profileId = ""
+    session = api.session.current()
+    if session <> invalid and util.isObject(session.profile) then m.profileId = util.text(session.profile.id)
     m.recordId = util.text(m.params.requestId)
     if util.isObject(restore)
         if util.text(restore.zone) <> "" then m.zone = restore.zone
@@ -142,12 +152,11 @@ sub loadDetail()
     send(mediaRequests.request.detail(mediaType, Int(tmdbId), m.lowTier), { kind: "detail" })
 end sub
 
-' The viewer's own request for the title: the active one the title names
-' when this account made it, else the one the card was (an ended request,
-' which Request Again replaces).
+' A card or create response identifies one exact request. Another
+' selection on the title may be the one its summary happens to name.
 sub loadRecord()
     id = m.recordId
-    if m.detail <> invalid and util.isObject(m.detail.request) and util.text(m.detail.request.request_id) <> "" then id = m.detail.request.request_id
+    if id = "" and m.detail <> invalid and util.isObject(m.detail.request) then id = util.text(m.detail.request.request_id)
     if id = "" then return
     cancelKind("record")
     send(mediaRequests.request.record(id), { kind: "record", id: id })
@@ -177,6 +186,12 @@ sub onResult(event as Object)
         onDetail(result, handle.content)
     else if entry.kind = "record"
         onRecord(entry, result)
+    else if entry.kind = "offer"
+        onOffer(entry, result)
+    else if entry.kind = "save"
+        onSaved(entry, result)
+    else if entry.kind = "selection"
+        onSelection(entry, result)
     else if entry.kind = "create"
         onCreated(result)
     else if entry.kind = "cancel"
@@ -203,7 +218,7 @@ sub onDetail(result as Object, content as Dynamic)
     m.detail = result.body
     ' A read that shows the request releases an unsure create, as tvOS's
     ' next load does.
-    if m.detail.kind <> "" then m.unconfirmed = false
+    if m.detail.kind <> "" and not m.uncertainUpgrade then m.unconfirmed = false
     m.hero.placeholders = false
     m.hero.content = m.detail.hero
     showBackdrop(m.detail.backdropUri)
@@ -212,7 +227,7 @@ sub onDetail(result as Object, content as Dynamic)
     updateActions()
     ' The row has buttons now: focus goes to it (or to the zone the page
     ' was left in), unless the viewer is already in More like this.
-    if m.top.visible and not m.status.visible and not m.similar.isInFocusChain() then focusZone(m.zone)
+    if m.top.visible and not m.status.visible and not m.similar.isInFocusChain() and m.picker = invalid then focusZone(m.zone)
     loadRecord()
 end sub
 
@@ -265,7 +280,11 @@ sub updateActions()
     m.primary = primary
     items = [{ key: primary.action, label: primary.label, pill: true, glyph: primaryGlyph(primary), speech: primary.label }]
     m.following = util.isTrue(m.detail.request.following)
-    if mediaRequests.detail.canFollow(requestsUi.followSupported(requestsUi.currentKey()), m.detail.kind, m.detail.request)
+    selections = m.gate <> invalid and util.isTrue(m.gate.selections)
+    if planEnabled() and not m.unconfirmed
+        items.Push({ key: "plans", label: i18n.text("filters.options"), glyph: theme.detailArt.MORE })
+    end if
+    if not selections and mediaRequests.detail.canFollow(requestsUi.followSupported(requestsUi.currentKey()), m.detail.kind, m.detail.request)
         label = i18n.text("requests.action.notify")
         glyph = theme.requestsArt.BELL
         if m.following
@@ -274,7 +293,7 @@ sub updateActions()
         end if
         items.Push({ key: mediaRequests.action.NOTIFY, label: label, glyph: glyph })
     end if
-    if mediaRequests.detail.canCancel(m.record, m.cancelHeld or m.cancelling) then items.Push({ key: mediaRequests.action.CANCEL, label: i18n.text("requests.action.cancel"), glyph: theme.requestsArt.XMARK })
+    if not selections and mediaRequests.detail.canCancel(m.record, m.cancelHeld or m.cancelling, m.profileId) then items.Push({ key: mediaRequests.action.CANCEL, label: i18n.text("requests.action.cancel"), glyph: theme.requestsArt.XMARK })
     m.actions.buttons = { items: items, primaryWidth: theme.detail.PLAY_WIDTH }
     updateStrip()
     layout()
@@ -291,9 +310,16 @@ function primaryGlyph(primary as Object) as String
 end function
 
 sub onAction()
+    if m.planBusy or m.submitting or m.cancelling or m.picker <> invalid then return
     key = m.actions.activated
     if key = mediaRequests.action.REQUEST or key = mediaRequests.action.REQUEST_AGAIN
-        create()
+        if planEnabled()
+            readPlan(true)
+        else
+            create(m.detail.body)
+        end if
+    else if key = "plans"
+        readPlan(false)
     else if key = mediaRequests.action.OPEN_IN_LIBRARY
         nav.push(nav.route.DETAIL, { itemId: m.detail.libraryContentId })
     else if key = mediaRequests.action.NOTIFY
@@ -303,15 +329,16 @@ sub onAction()
     end if
 end sub
 
-' One press requests the title (no seasons: the server picks every aired
-' season the library lacks). Never sent twice: the button says
-' Requesting… until the answer.
-sub create()
-    if m.submitting or m.detail = invalid or not util.isObject(m.detail.body) then return
+' Submit the chosen plan once. Legacy servers receive the bare title.
+sub create(body as Dynamic)
+    if m.submitting or m.unconfirmed or not util.isObject(body) then return
+    cancelKind("record")
+    m.reviewRequired = false
+    m.uncertainUpgrade = m.detail.kind <> "" or m.detail.libraryContentId <> ""
     m.submitting = true
     showNotice("")
     updateActions()
-    send(mediaRequests.request.create(m.detail.body), { kind: "create" })
+    send(mediaRequests.request.create(body), { kind: "create" })
 end sub
 
 sub onCreated(result as Object)
@@ -333,6 +360,12 @@ sub onCreated(result as Object)
         showNotice(i18n.text("requests.notice.unconfirmedCreate"))
         requestsUi.changed()
     else
+        if planEnabled() and (result.status = 409 or result.status = 422)
+            m.reviewRequired = true
+            updateActions()
+            if m.top.visible then readPlan(false)
+            return
+        end if
         showNotice(mediaRequests.detail.failureMessage(result, "requests.error.create", m.copy))
         if mediaRequests.detail.reprobes(result) then reprobe()
     end if
@@ -412,6 +445,8 @@ end sub
 
 sub onStatus(result as Object)
     requestsUi.remember(m.statusKey, result)
+    m.gate = requestsUi.storedGate(m.statusKey)
+    updateActions()
     if requestsUi.resolved(m.statusKey) and not requestsUi.available(m.statusKey) then nav.switchTab(nav.route.HOME, {})
 end sub
 
@@ -419,7 +454,7 @@ sub onSimilarChosen()
     if m.similarContent = invalid then return
     card = m.similarContent.getChild(m.similar.chosen)
     if card = invalid then return
-    target = requestsUi.destination(card, m.lowTier)
+    target = requestsUi.destination(card, m.lowTier, requestsUi.selectionsEnabled())
     if target <> invalid then nav.push(target.route, target.params)
 end sub
 

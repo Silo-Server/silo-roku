@@ -2812,7 +2812,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | tvOS and Android TV skip the studio, network, and genre rows | They show as rows of brand cards, and a brand opens its titles (a genre's movies) | The contract has a client draw a brand row from its brand list; the web does (assumption AG-403) |
 | The hub reads every page of the account's requests, and fails whole if either read fails | "Your requests" reads the 50 newest, loads as its own row, and is left out when its read fails; See all opens the rest in My Requests | One page of 50 bounds the row's memory (plan section 4.8); one row's failure does not hide Discover (assumption AG-404) |
 | My Requests (`.mine`) groups the requests in rows by In progress, Needs you, and Available; tvOS reaches it only from iOS | A grid of every request, newest first, opened from See all on "Your requests" | A cursor-paged list cannot be grouped without reading it all; the row on the hub already groups the newest (assumption AG-405) |
-| A long press on one of the viewer's pending requests offers Cancel Request | Options (*) does | Roku has no press and hold (as the card menu, section 5.3) |
+| A long press on one of the viewer's pending requests offers Cancel Request | Options (*) does on older servers. With independent selections, open the title and use Options to choose the exact request | Roku has no press and hold (as the card menu, section 5.3) |
 | The first Discover row carries the eyebrow "DISCOVER" over its title | Each row shows its title alone | A `RowList` row has one label (assumption AG-409) |
 | The hero shows a request's stage on the four-step track, and the request page an eyebrow ("Not in your library", "Requested") | The hero shows the stage as its badge; the request page's status strip has the track; no eyebrow | The hero's badge line is the place for a short status; the library hero has no eyebrow (assumption AG-409) |
 | The request page finds the viewer's request among every page of `GET /api/v2/requests/mine` | It reads `GET /api/v2/requests/{id}`: the request the title names, or the one the opened card was | One small read in place of up to 100 pages; Request Again needs the ended request, which only a card of it names (assumption AG-407) |
@@ -2937,7 +2937,8 @@ and `request-discover-rows.md`). The pure decisions are
 
   OK on a title or request opens its request page, or its library page
   when it is in the library and the server names the item
-  (`library_content_id`). Options (*) on one of the viewer's pending
+  (`library_content_id`) without supporting independent selections. On
+  those older servers, Options (*) on one of the viewer's pending
   requests offers Cancel Request (`POST /api/v2/requests/{id}/cancel`); a
   refusal shows as the notice line. While the page has nothing else it
   shows the spinner over "Loading Requests"; with no rows, "Nothing here
@@ -2960,9 +2961,8 @@ and `request-discover-rows.md`). The pure decisions are
   genres, the synopsis, and "Directed by" or "Created by" (two creators).
   The card's text and backdrop paint it before the read. Below it the
   action row:
-  - the primary pill: **Request** (one press; no seasons, quality, or 4K
-    choice, so the server requests every aired season the library lacks
-    and the qualities its policy gives); **Request Again** after the
+  - the primary pill: **Request** (one press for movies with valid defaults,
+    or for any title on a server without request plans); **Request Again** after the
     viewer's own request was declined or failed; **Requesting…** while the
     request is out; **Open in Library** once the title is there; else the
     status, which does nothing: "Requested · Pending", "Queued for
@@ -2975,6 +2975,24 @@ and `request-discover-rows.md`). The pure decisions are
     server supports following; the line under the row then says "We'll
     let you know when it's available." or "Notification turned off.";
   - **Cancel Request** while the viewer's own request waits for approval.
+
+  When the status offers settings, versions or independent selections,
+  **Options** opens the shared scrolling picker. The page reads offers
+  only for the selected title. Automatic uses the top-level defaults.
+  Explicit choices use their own token for both intent and settings.
+  The picker lists mandatory companions, approval requirements, editable
+  fields and locked profiles by copy. For a series, choose seasons and
+  continue to reload the offer for that exact set. Upgrades require an
+  explicit version and, for series, named seasons from that version.
+  Expired offers require another confirmation.
+
+  With independent selections, the picker lists existing requests even
+  without permission to add a version. Notify and cancel follow each
+  selection's own flags and ID. Open in Library stays available. Settings
+  lets the initiating profile revise an unsent pending request. Per-copy
+  status distinguishes an ended copy from a failed download. On servers
+  without selection actions a queued request can be cancelled only when
+  `can_withdraw_prepared` is true.
 
   The viewer's own request is read from `GET /api/v2/requests/{id}`: the
   request the title names (`request_id`, given only to the account that
@@ -2998,7 +3016,8 @@ and `request-discover-rows.md`). The pure decisions are
   available".
 - **Search** (section 5.6) adds a fourth segment, **Request**, while the
   server offers Requests: it searches `GET /api/v2/requests/search?q=&media_type=all`
-  page by page, leaving out titles the library has, into the same grid.
+  page by page into the same grid. It includes titles the library has
+  only when the server supports independent selections.
   OK opens the title's request page. With nothing found it says "No titles
   to request match your search."
 - **Images.** The server sends TMDB image paths; the client puts TMDB's
@@ -3521,6 +3540,10 @@ The first release consumes:
   `GET /api/v2/requests/detail/{media_type}/{tmdb_id}`;
   `GET /api/v2/requests/mine` (`limit` up to 50, cursor) and
   `GET /api/v2/requests/{id}`; `POST /api/v2/requests`;
+  `GET /api/v2/requests/options/{media_type}/{tmdb_id}` with optional
+  `seasons`, `GET` and `POST /api/v2/requests/{id}/options`,
+  `PUT` and `DELETE /api/v2/requests/selections/{id}/follow`,
+  `POST /api/v2/requests/selections/{id}/cancel`,
   `POST /api/v2/requests/{id}/cancel`; and `PUT` and `DELETE
   /api/v2/requests/follows/{media_type}/{tmdb_id}`;
 - `GET /api/v2/subtitles/providers/status` for whether Search Subtitles…
