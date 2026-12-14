@@ -2910,11 +2910,12 @@ and `request-discover-rows.md`). The pure decisions are
   - **Your requests**: the account's 50 newest requests
     (`GET /api/v2/requests/mine?limit=50`), in tvOS's order: in progress
     (pending, approved, queued, downloading, partly in the library), then
-    needing the viewer (declined, failed), then in the library, newest
-    first within each, without the cancelled. A card shows the poster and,
+    needing the viewer (declined, failed or ended by an administrator),
+    then in the library, newest first within each. Viewer withdrawals
+    are hidden. A card shows the poster and,
     under the title, a dot in the state's colour and the stage
     ("Pending", "Queued", "Downloading", "Partly in library", "Adding to
-    library", "In library", "Declined", "Failed"). The row ends in See
+    library", "In library", "Declined", "Failed", "Ended"). The row ends in See
     all, which opens My Requests, when the account has more. The row loads
     on its own, so a failed read leaves it out rather than failing the
     page; with no requests it is left out.
