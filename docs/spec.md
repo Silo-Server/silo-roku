@@ -3324,6 +3324,12 @@ Past the budget, the least recently used accounts lose their profile lists,
 then their sessions (they stay, needing to sign in again), then go. At most
 eight servers and twelve accounts are kept.
 
+With a saved pairing or Sync inbox, the writer preserves all saved sessions,
+paired profiles and queued work. Before rotating credentials, Roku checks
+that two replacement tokens of 4,096 bytes each would fit. If space is
+tight, it keeps the existing refresh token valid by deferring the request.
+A viewer may need to remove an unused account before refreshing can resume.
+
 **Migration.** Main moves layout 1 (one session per server, in `silo` and
 `silo.servers`) to layout 2 before the scene starts, with no network: each
 server with a saved account becomes an account with a new `localAccountId`,

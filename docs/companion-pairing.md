@@ -32,9 +32,12 @@ Roku advertises `_silopair-roku._tcp` instead and speaks the same messages
 over plain TCP. Phones browse both types and connect to the Roku one without
 TLS.
 
-This loses nothing. The PSK is public (it ships in every app), so TLS gave
-only opportunistic confidentiality, and no message carries a token: the
-server delivers tokens to the TV over HTTPS. What keeps a LAN impostor from
+Anyone observing traffic on the local network can read the plain TCP
+pairing messages. These messages carry no session tokens. The server sends
+tokens directly to the TV over HTTPS or plain HTTP, depending on the
+selected server URL. With HTTP, observers can also read the tokens.
+
+What keeps a LAN impostor from
 having a phone approve its own device request is the code the TV shows,
 which the person compares with the code the phone reads from the server, the
 session binding that lets one comparison cover a session's later requests
