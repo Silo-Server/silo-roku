@@ -20,6 +20,100 @@ namespace tests
 
         @describe("Inbox")
 
+        @it("keeps password and ordinary code sign-ins independent after the only paired session expires")
+        sub _()
+            for each method in ["signIn", "deviceStart"]
+                saved = tests.sessions.signedIn()
+                scope = m.scope("person-1")
+                saved.paired = scope
+                loop = tests.sessions.create(saved)
+                tests.sessions.send(loop, { requestId: "first", path: "/api/v2/a", auth: "account" })
+                tests.sessions.respond(loop, "first", 401, tests.sessions.fixture("token_refresh_required"))
+                refresh = tests.sessions.runningId(loop, "/api/v2/auth/refresh")
+                m.assertEqual(loop.running[refresh].headers["X-Silo-Device-Id"], scope.device)
+                tests.sessions.respond(loop, refresh, 401, tests.sessions.fixture("refresh_session_revoked"))
+                expired = loop.persisted.Peek()
+                m.assertEqual(expired.paired, scope)
+                m.assertEqual(expired.accessToken, "")
+                loop = tests.sessions.create(expired)
+                m.assertEqual(api.auth.coordinator.view(loop.session).deviceId, "device-1")
+                tests.sessions.send(loop, { requestId: "start", session: method, username: "laura", password: "pw", deviceName: "Room" })
+                m.assertEqual(loop.running.start.headers["X-Silo-Device-Id"], "device-1")
+                if method = "signIn"
+                    tests.sessions.respond(loop, "start", 200, tests.sessions.fixture("login_ok"))
+                else
+                    tests.sessions.respond(loop, "start", 201, { device_code: "device", user_code: "12345678" })
+                    tests.sessions.send(loop, { requestId: "poll", session: "devicePoll" })
+                    m.assertEqual(loop.running.poll.headers["X-Silo-Device-Id"], "device-1")
+                    tests.sessions.respond(loop, "poll", 200, { status: "approved", tokens: tests.sessions.fixture("login_ok") })
+                end if
+                restored = loop.persisted.Peek()
+                m.assertInvalid(restored.paired)
+                m.assertTrue(restored.accountId <> "1")
+                m.assertEqual(restored.accounts[0].paired, scope)
+                mailbox = m.mailbox()
+                restored.sync.boxes.Push(mailbox)
+                state = api.auth.coordinator.create(restored, tests.sessions.facts())
+                read = api.auth.coordinator.syncFetch(state, tests.sessions.NOW)[0].request
+                api.auth.coordinator.settled(state, read, { ok: false, status: 404, body: { error: { code: "not_found" } } }, tests.sessions.NOW)
+                m.assertEqual(restored.sync.boxes.Count(), 0)
+                m.assertEqual(restored.accessToken, "acc")
+                api.auth.coordinator.syncPrune(state, scope, tests.sessions.NOW)
+                reopened = storage.decode(storage.encode(restored), storage.encodeAccounts(restored))
+                m.assertEqual(reopened.accounts.Count(), 0)
+                m.assertEqual(reopened.accessToken, "acc")
+                m.assertInvalid(reopened.paired)
+                m.assertEqual(reopened.sync.logout.Count(), 0)
+            end for
+        end sub
+
+        @it("reads a later removal through a failed registry flush and retries the frozen note after recovery")
+        sub _()
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            offer = m.invitation(mailbox)
+            api.auth.inbox.readPage(mailbox, [m.entry(mailbox, 1, offer)], tests.sessions.NOW)
+            mailbox.offers[0].expires = 2147000000
+            api.auth.inbox.refill(mailbox)
+            api.auth.inbox.prepareAck(mailbox, true)
+            body = { "through": 0, "note": api.auth.inbox.note(mailbox) }
+            removed = { "type": "removeServer", "serverId": offer.serverId, "accountId": offer.accountId, "joinId": offer.joinId, "issuedAt": offer.issuedAt }
+            task = CreateObject("roSGNode", "ApiTaskProbe")
+            result = task.callFunc("probeBlockedAck", { saved: saved, url: mailbox.store + "/v1/inboxes/" + mailbox.id + "?after=1&v=2", removal: m.entry(mailbox, 2, removed) })
+            m.assertTrue(result.dirty)
+            m.assertTrue(result.read)
+            m.assertEqual([result.offers, result.waiting, result.active], [0, 0, 0])
+            m.assertTrue(result.recovered)
+            m.assertEqual(result.retry, body)
+        end sub
+
+        @it("protects all saved logins when a token grows without a hosted inbox")
+        sub _()
+            for each pairedActive in [true, false]
+                saved = tests.sessions.signedIn()
+                for each id in ["second", "third"]
+                    account = storage.newAccount(id, saved.origin, tests.sessions.NOW)
+                    account.serverUserId = id
+                    account.accessToken = string(4096, "a")
+                    account.refreshToken = string(4096, "r")
+                    saved.accounts.Push(account)
+                end for
+                if pairedActive then saved.paired = m.scope("person-1") else saved.accounts[1].paired = m.scope("person-1", "third")
+                m.assertTrue(storage.canKeepAll(saved, tests.sessions.NOW))
+                m.assertInvalid(storage.encodeAccounts(saved).sync)
+                task = CreateObject("roSGNode", "ApiTaskProbe")
+                result = task.callFunc("probeOversizeRefresh", saved)
+                m.assertTrue(result.dirty)
+                m.assertEqual(result.writes, 0)
+                m.assertEqual(result.notice.type, "storageFull")
+                m.assertEqual(result.restored.accessToken, "acc")
+                m.assertEqual(result.restored.accounts.Count(), 2)
+                m.assertEqual(result.restored.accounts[1].refreshToken, string(4096, "r"))
+                m.assertTrue(storage.hasPairedAccount(result.restored))
+            end for
+        end sub
+
         @it("processes removals after a gap and suppresses only the removed join")
         sub _()
             mailbox = m.mailbox()

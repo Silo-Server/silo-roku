@@ -3298,7 +3298,10 @@ and applied here to Roku).
 
 **Sync on a shared TV.** The setup receiver creates a fresh TV device ID.
 Each paired session retains this ID, deployment, account and join time.
-Manual sessions have independent local account IDs. A successful push
+Manual sessions have independent local account IDs. Password and ordinary
+device code logins use the installation ID even when the selected paired
+account has expired. Renew paired access with a new phone approval.
+A successful push
 installs the returned account and checks the actual serialized budget
 before reporting success. Official sessions inherit the server’s permissions,
 including administrator permissions.
@@ -3343,7 +3346,10 @@ open. A full inbox update stays on the service when it would displace
 another login. The viewer sees a storage warning and affected sessions
 stop locally. Their logout jobs can proceed while the service retains
 the unacknowledged removals. After space becomes available, Roku reads
-the entries again and saves the new cursor and removal history.
+the entries again and saves the new cursor and removal history. A failed
+registry flush blocks acknowledgements while inbox reads continue. Every
+write with paired accounts checks that all sessions fit, including when
+Sync is off or the last inbox has closed.
 
 
 **Migration.** Main moves layout 1 (one session per server, in `silo` and
