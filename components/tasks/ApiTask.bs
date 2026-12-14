@@ -348,8 +348,8 @@ sub apply(decisions as Object)
         kind = decision.kind
         if kind = "submit"
             op = m.session.ops[decision.request.requestId]
-            if op <> invalid and op.kind = "syncAck" and m.accountsStore.dirty
-                ' Keep the note pending until the registry commits. Settle the
+            if op <> invalid and (op.kind = "syncAck" or op.kind = "syncRedeem") and m.accountsStore.dirty
+                ' Keep notes and approvals pending until the registry commits. Settle the
                 ' skipped write so the inbox still reads later removals.
                 settle(decision.request, api.response.failure(decision.request, "limit_reached"))
             else
@@ -359,7 +359,7 @@ sub apply(decisions as Object)
             execute(api.scheduler.finish(m.scheduler, decision.result.requestId, clockMs()), decision.result)
         else if kind = "reply"
             result = decision.result
-            if (m.store.dirty or m.accountsStore.dirty) and result.ok and util.isObject(result.body) and (result.body.status = "approved" or result.body.fingerprints <> invalid)
+            if (m.store.dirty or m.accountsStore.dirty) and result.ok and util.isObject(result.body) and ((result.body.status = "approved" and result.body.accountId = invalid) or result.body.fingerprints <> invalid)
                 result = api.response.failure(result, "limit_reached")
             end if
             deliver(result)
@@ -585,13 +585,51 @@ end sub
 ' a catalog request's nodes (source/catalog/map.bs).
 sub settle(request as Object, result as Object)
     if api.auth.coordinator.owns(m.session, request.requestId)
-        apply(api.auth.coordinator.settled(m.session, request, result, nowSeconds()))
+        op = m.session.ops[request.requestId]
+        if op.kind = "companionPoll" and result.ok and util.isObject(result.body) and result.body.status = "approved"
+            apply(settleApproval(request, result))
+        else
+            apply(api.auth.coordinator.settled(m.session, request, result, nowSeconds()))
+        end if
     else if playback.worker.owns(m.worker, request.requestId)
         runWorker(playback.worker.settled(m.worker, request, result, workerEnv()))
     else
         deliver(catalog.map.apply(request, result))
     end if
 end sub
+
+' Stage a companion approval before publishing, switching servers or
+' withdrawing the previous login. Keep pending inbox operations attached
+' to their original mailboxes. Only the attempt itself ends on failure.
+function settleApproval(request as Object, result as Object) as Object
+    now = nowSeconds()
+    op = m.session.ops[request.requestId]
+    staged = {}
+    staged.Append(m.session)
+    staged.saved = ParseJson(FormatJson(m.session.saved))
+    staged.saved.sync = m.session.saved.sync
+    staged.ops = {}
+    staged.ops.Append(m.session.ops)
+    staged.verified = {}
+    staged.verified.Append(m.session.verified)
+    if m.session.companionPairing <> invalid then staged.companionPairing = ParseJson(FormatJson(m.session.companionPairing))
+    actions = api.auth.coordinator.settled(staged, request, result, now)
+    for i = 0 to actions.Count() - 1
+        if actions[i].kind <> "persist" then continue for
+        raw = storage.encodeAccounts(staged.saved, now)
+        if not storage.save(m.accountsStore, raw, workerMs()) or not storage.save(m.store, storage.encode(staged.saved), workerMs())
+            m.session.ops.Delete(request.requestId)
+            m.session.companion = invalid
+            ' A section may already contain some of the attempted writes.
+            persist()
+            return [api.auth.coordinator.reply(api.response.failure(op.input, "limit_reached"))]
+        end if
+        actions.Delete(i)
+        exit for
+    end for
+    m.session = staged
+    return actions
+end function
 
 ' A download's budget (api.response.limit), from the memory the app has
 ' free as it starts: tmp:/ files count as the app's memory (Roku's File

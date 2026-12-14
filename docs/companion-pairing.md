@@ -138,6 +138,12 @@ another check each minute, so an intervening removal can dismiss it.
 The UI receives a local offer ID and display labels. The server and the
 TV receive the device code and binding proof over HTTPS.
 
+Before collecting a single use approval, Roku checks that it can save
+the largest supported token pair. If storage is full, the offer stays
+available for retry until it expires. If the join disappears or the
+login no longer fits while the poll runs, Roku queues a server logout
+for the issued session. A consumed code requires a fresh invitation.
+
 The read cursor can move beyond an offer once the TV has saved it. An
 acknowledgement stops before that offer until the viewer accepts, declines
 or the offer expires. A stored note keeps its counter and IV across
@@ -151,6 +157,8 @@ retires spent reservations only after every live invitation on the page
 has claimed its secret. The TV then sends the replenished stock.
 Keep up to 16 retired secrets for 30 days in case a second phone sends
 a delayed invitation. Those secrets stay out of all later stock notes.
+At that limit, save the remaining requested fingerprints and retry their
+retirement on later inbox reads as reservations expire or are claimed.
 
 ### 4.3 Discovery v1
 

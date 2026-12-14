@@ -1,3 +1,19 @@
+import "pkg:/source/auth/accounts.bs"
+import "pkg:/source/auth/binding.bs"
+import "pkg:/source/auth/companion.bs"
+import "pkg:/source/auth/coordinator.bs"
+import "pkg:/source/auth/inbox.bs"
+import "pkg:/source/auth/profiles.bs"
+import "pkg:/source/auth/server.bs"
+import "pkg:/source/auth/sharedProfiles.bs"
+import "pkg:/source/auth/tvSync.bs"
+import "pkg:/source/control/pairing.bs"
+import "pkg:/source/control/sealed.bs"
+import "pkg:/source/control/syncCrypto.bs"
+import "pkg:/source/storage/registry.bs"
+import "pkg:/source/tests/helpers/sessions.bs"
+import "pkg:/source/util/values.bs"
+
 namespace tests
     @suite("TV Sync accounts")
     class TvSyncTests extends rooibos.BaseTestSuite
@@ -64,6 +80,115 @@ namespace tests
                 m.assertEqual(reopened.accessToken, "acc")
                 m.assertInvalid(reopened.paired)
                 m.assertEqual(reopened.sync.logout.Count(), 0)
+            end for
+        end sub
+
+        @it("defers retirement at capacity and resumes after a delayed invitation claims its secret")
+        sub _()
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            offer = m.invitation(mailbox)
+            now = api.auth.inbox.timeOf(offer.issuedAt)
+            hashes = []
+            for seq = 1 to 5
+                hashes = api.auth.inbox.fingerprints(mailbox)
+                refresh = { "type": "refreshFingerprints", "issuedAt": offer.issuedAt, "expiresAt": offer.expiresAt, "fingerprints": hashes }
+                api.auth.inbox.readPage(mailbox, [m.entry(mailbox, seq, refresh)], now)
+                api.auth.inbox.refill(mailbox)
+            end for
+            restored = storage.decode(storage.encode(saved), storage.encodeAccounts(saved, now))
+            mailbox = restored.sync.boxes[0]
+            m.assertEqual(mailbox.retired.Count(), 16)
+            m.assertEqual(mailbox.deferred.Count(), 4)
+            m.assertEqual(api.auth.inbox.fingerprints(mailbox), hashes)
+            api.auth.inbox.readPage(mailbox, [m.entry(mailbox, 6, offer)], now + 1)
+            m.assertEqual(mailbox.offers.Count(), 1)
+            m.assertEqual(mailbox.retired.Count(), 16)
+            m.assertEqual(mailbox.deferred.Count(), 3)
+            m.assertEqual(mailbox.stock.Count(), 3)
+            api.auth.inbox.refill(mailbox)
+            state = api.auth.coordinator.create(restored, tests.sessions.facts())
+            later = now + api.auth.inbox.LIFETIME
+            mailbox.acked = mailbox.after
+            actions = api.auth.coordinator.syncFetch(state, later)
+            api.auth.coordinator.settled(state, actions.Peek().request, { ok: true, body: { entries: [] } }, later)
+            m.assertInvalid(mailbox.deferred)
+            m.assertEqual(mailbox.stock.Count(), 4)
+            for each hash in api.auth.inbox.fingerprints(mailbox)
+                m.assertFalse(util.contains(hashes, hash))
+            end for
+        end sub
+
+        @it("leaves a redemption pending until a failed accounts flush recovers")
+        sub _()
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            offer = m.invitation(mailbox)
+            api.auth.inbox.addOffer(mailbox, m.scope("person-1"), offer, tests.sessions.NOW)
+            mailbox.offers[0].expires = 2147000000
+            task = CreateObject("roSGNode", "ApiTaskProbe")
+            result = task.callFunc("probeBlockedRedeem", saved)
+            m.assertEqual([result.queued, result.pending, result.active, result.ops], [0, 1, 0, 0])
+            m.assertEqual(result.retry, saved.origin + "/api/v2/auth/device/poll")
+        end sub
+
+        @it("sizes the reapproved account with its remembered profile and the installer's proof reset")
+        sub _()
+            now = tests.sessions.NOW
+            for each active in [true, false]
+                saved = tests.sessions.signedIn()
+                saved.paired = m.scope("person-1")
+                saved.accountId = string(120, "i")
+                saved.profileId = string(110, "p")
+                saved.profiles = [{ id: saved.profileId, name: "Sam", hasPin: true }]
+                saved.profileTokens = [{ id: saved.profileId, token: string(2048, "x") }]
+                if not active
+                    saved.accounts.Push(storage.activeAccount(saved, now))
+                    storage.unpack(saved, invalid)
+                end if
+                state = api.auth.coordinator.create(saved, tests.sessions.facts())
+                tokens = { accessToken: string(1024, "a"), refreshToken: "new", expiresIn: 3600 }
+                user = { id: "1", username: "Sam" }
+                trial = api.auth.coordinator.create(ParseJson(FormatJson(saved)), tests.sessions.facts())
+                api.auth.coordinator.installAccount(trial, user, tokens, now, m.scope("person-1"))
+                m.assertEqual(trial.saved.profileTokens.Count(), 0)
+                trial.saved.sync.relay = "x"
+                trial.saved.profiles = []
+                room = storage.ACCOUNTS_BUDGET_BYTES - storage.bytes(storage.encodeAccounts(trial.saved, now)) + 1
+                saved.sync.relay = string(room, "x")
+                m.assertTrue(api.auth.coordinator.fitsApproval(state, saved.origin, m.scope("person-1"), user, tokens, now))
+                saved.sync.relay += "x"
+                m.assertFalse(api.auth.coordinator.fitsApproval(state, saved.origin, m.scope("person-1"), user, tokens, now))
+            end for
+        end sub
+
+        @it("counts Sync before a manual push and rolls back a refused companion approval")
+        sub _()
+            task = CreateObject("roSGNode", "ApiTaskProbe")
+            for each failure in ["size", "accounts", "main", "none"]
+                saved = tests.sessions.signedIn()
+                saved.sync.relay = "https://sync.example"
+                tokens = { access_token: string(4096, "x"), refresh_token: string(4096, "y"), expires_in: 3600, user: { id: "2", username: "Sam" } }
+                if failure = "size"
+                    saved.sync.relay = string(15000, "s")
+                    m.assertTrue(storage.canKeepAll(saved, tests.sessions.NOW))
+                    m.assertFalse(storage.roomForSignIn(saved, {}, saved.origin, tests.sessions.NOW))
+                end if
+                outcome = task.callFunc("probeApproval", { saved: saved, tokens: tokens, fail: failure })
+                if failure = "none"
+                    m.assertTrue(outcome.result.ok)
+                    m.assertEqual(outcome.initial.serverUserId, "2")
+                    m.assertEqual(outcome.signIns, 1)
+                else
+                    m.assertEqual(outcome.result.error.kind, "limit_reached")
+                    m.assertEqual([outcome.signIns, outcome.actions], [0, 1])
+                    for each record in [outcome.saved, outcome.initial, outcome.restored]
+                        m.assertEqual(record.accessToken, "acc")
+                        m.assertEqual(record.accounts.Count(), 0)
+                    end for
+                end if
             end for
         end sub
 
@@ -422,6 +547,47 @@ namespace tests
             m.assertEqual(state.ops.Count(), 0)
         end sub
 
+        @it("keeps the code unspent while full and logs out a session that cannot be installed after polling")
+        sub _()
+            now = tests.sessions.NOW
+            for each removed in [false, true]
+                saved = tests.sessions.signedIn()
+                mailbox = m.mailbox()
+                saved.sync.boxes.Push(mailbox)
+                api.auth.inbox.addOffer(mailbox, m.scope("person-1"), m.invitation(mailbox), now)
+                offer = mailbox.offers[0]
+                state = api.auth.coordinator.create(saved, tests.sessions.facts())
+                state.redeeming[offer.id] = true
+                op = { kind: "syncIdentity", origin: saved.origin, serverId: offer.paired.server, mailbox: mailbox, offer: offer, index: 0 }
+                saved.sync.relay = string(15000, "s")
+                actions = api.auth.coordinator.syncRedeem(state, op, { ok: true }, now)
+                m.assertEqual(actions[0].kind, "publish")
+                m.assertEqual(api.auth.coordinator.syncView(state).type, "storageFull")
+                m.assertEqual([state.ops.Count(), state.redeeming.Count(), mailbox.offers.Count()], [0, 0, 1])
+                saved.sync.relay = ""
+                state.redeeming[offer.id] = true
+                poll = api.auth.coordinator.syncRedeem(state, op, { ok: true }, now)[0].request
+                m.assertEqual(poll.body.device_code, offer.code)
+                if removed
+                    mailbox.offers.Clear()
+                else
+                    saved.sync.relay = string(15000, "s")
+                end if
+                tokens = { access_token: string(4096, "a"), refresh_token: string(4096, "r"), expires_in: 3600, user: { id: "1" } }
+                actions = api.auth.coordinator.settled(state, poll, { ok: true, status: 200, body: { status: "approved", tokens: tokens } }, now)
+                m.assertEqual(saved.accessToken, "acc")
+                m.assertEqual(saved.sync.logout.Count(), 1)
+                m.assertEqual(actions[0].kind, "persist")
+                info = actions[1].request
+                identity = api.auth.coordinator.settled(state, info, { ok: true, body: tests.sessions.systemInfo() }, now)[0].request
+                logout = api.auth.coordinator.settled(state, identity, { ok: true, body: { server_id: "srv-1" } }, now)[0].request
+                credentials = api.auth.coordinator.credentials(state, logout, logout.url)
+                m.assertEqual(credentials.headers.Authorization, "Bearer " + tokens.access_token)
+                api.auth.coordinator.settled(state, logout, { ok: true, status: 204 }, now)
+                m.assertEqual(saved.sync.logout.Count(), 0)
+            end for
+        end sub
+
         @it("redeems a saved invitation only after verifying the deployment and consumes it once")
         sub _()
             saved = tests.sessions.signedIn()
@@ -493,7 +659,7 @@ namespace tests
             m.assertTrue(storage.bytes(raw) <= storage.ACCOUNTS_BUDGET_BYTES)
             state = api.auth.coordinator.create(restored, tests.sessions.facts())
             tokens = { accessToken: string(4096, "x"), refreshToken: string(4096, "y"), expiresIn: 3600 }
-            m.assertFalse(api.auth.coordinator.fitsPairedAccount(state, saved.origin, m.scope("person-3"), { id: "new" }, tokens, now))
+            m.assertFalse(api.auth.coordinator.fitsApproval(state, saved.origin, m.scope("person-3"), { id: "new" }, tokens, now))
             m.assertEqual(restored.accessToken, "acc")
         end sub
         @it("drops only the closed inbox and leaves server credentials intact")

@@ -169,6 +169,7 @@ namespace api.auth.coordinator
             if fits
                 ' Preserve object identity for in-flight redemptions.
                 mailbox.Delete("declining")
+                mailbox.Delete("deferred")
                 mailbox.Append(staged)
                 state.inboxFull.Delete(mailbox.id)
             else if not state.inboxFull.DoesExist(mailbox.id)
@@ -315,6 +316,7 @@ namespace api.auth.coordinator
         if op.kind = "syncRead" or op.kind = "syncAck" then return syncPage(state, op, result, now)
         if op.offer <> invalid and offerIndex(op.mailbox, op.offer.id) < 0
             state.redeeming.Delete(op.offer.id)
+            if op.kind = "syncRedeem" then return discardApproval(state, op, result, now)
             return []
         end if
         if op.kind = "syncInfo"
@@ -356,10 +358,38 @@ namespace api.auth.coordinator
         return []
     end function
 
+    ' Polling consumes an approved device code. Leave the saved offer
+    ' available for retry unless a login at the registry bounds fits.
+    function roomForOffer(state as Object, op as Object, now as Integer) as Boolean
+        id = op.offer.paired.account
+        if id = "" then id = string(storage.MAX_ID_BYTES, "u")
+        user = { id: id, username: string(storage.MAX_NAME_BYTES, "n") }
+        tokens = { accessToken: string(storage.MAX_TOKEN_BYTES, "a"), refreshToken: string(storage.MAX_TOKEN_BYTES, "r"), expiresIn: 3600 }
+        return fitsApproval(state, op.origin, op.offer.paired, user, tokens, now)
+    end function
+
+    ' The offer may have been removed or storage may have changed during
+    ' the poll. Retain only a logout job for an unusable issued session.
+    function discardApproval(state as Object, op as Object, result as Object, now as Integer) as Object
+        if not result.ok or not util.isObject(result.body) or result.body.status <> "approved" then return []
+        tokens = parseTokens({ ok: true, body: result.body.tokens })
+        if tokens = invalid then return []
+        work = { id: storage.newAccountId(), origin: op.origin, paired: op.offer.paired }
+        setAccountTokens(work, tokens, now)
+        state.saved.sync.logout.Push(work)
+        state.loggingOut[work.id] = true
+        return [persist(), syncCheck(state, { logout: work }, work.origin)]
+    end function
+
     function syncRedeem(state as Object, op as Object, result as Object, now as Integer) as Object
         offer = op.offer
         index = offerIndex(op.mailbox, offer.id)
         if op.kind = "syncIdentity" and op.serverId = offer.paired.server and offer.expires > now
+            if not roomForOffer(state, op, now)
+                state.redeeming.Delete(offer.id)
+                state.syncNotices.Push({ id: storage.newAccountId(), type: "storageFull" })
+                return [publish()]
+            end if
             body = { device_code: offer.code, binding_secret: offer.secret }
             return [syncRequest(state, "syncRedeem", { method: "POST", url: op.origin + DEVICE_POLL_PATH, body: body }, op)]
         end if
@@ -379,7 +409,7 @@ namespace api.auth.coordinator
             user = body.tokens.user
             tokens = parseTokens({ ok: true, body: body.tokens })
             if tokens <> invalid and util.isObject(user) and nonEmpty(user.id) and (offer.paired.account = "" or offer.paired.account = user.id)
-                if fitsPairedAccount(state, op.origin, offer.paired, user, tokens, now)
+                if fitsApproval(state, op.origin, offer.paired, user, tokens, now)
                     actions = installSignIn(state, op.origin, op.check, user, tokens, now, offer.paired)
                     actions.Append(syncOfferHandled(state, op.mailbox))
                     actions.Push(publish())
@@ -389,7 +419,8 @@ namespace api.auth.coordinator
             end if
         end if
         state.syncNotices.Push({ id: storage.newAccountId(), type: notice })
-        actions = syncOfferHandled(state, op.mailbox)
+        actions = discardApproval(state, op, result, now)
+        actions.Append(syncOfferHandled(state, op.mailbox))
         actions.Push(publish())
         return actions
     end function
