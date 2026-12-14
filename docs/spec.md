@@ -2381,7 +2381,7 @@ Subtitles tab (criterion 4.8).
   and sends it as `start_position`; Play on a saved position of 30 seconds or
   less starts there too, as both existing apps do. With no saved position, or
   one within 5 seconds of the end, the start omits `start_position`.
-- **Starts on a growing copy remux.** Roku treats a copy remux's playlist
+- **Starts on a copy remux.** Roku treats a copy remux's playlist
   that is still growing (`EVENT`, no `ENDLIST`) as live and ignores its
   `#EXT-X-START`. It joins at the start of the segment holding the smaller
   of two points: the listed duration less a hold-back (18 s, or three
@@ -2401,8 +2401,8 @@ Subtitles tab (criterion 4.8).
   starts at segment 0 (spike A5).
 
   Roku does honour a `PlayStart` of 10 s or more at its segment once the
-  playlist reaches past it. So a `seek_reanchor` on a copy remux to a
-  target of 10 s or more asks for its stream 10 s before the target,
+  playlist reaches past it. So a `seek_reanchor` on a growing copy remux
+  to a target of 10 s or more asks for its stream 10 s before the target,
   starts the load at the target, and assigns the content 1.5 s after the
   plan's answer with the node stopped (W0-2 again: 14 of 14 within 1.06 s
   of the target, the segment's start at or before it). The join cap holds
@@ -2416,28 +2416,41 @@ Subtitles tab (criterion 4.8).
   would be joined up to 10 s past it. A `seek_reanchor` to 0 starts the
   load at 0.
 
-  When Roku starts a copy remux's start or reload more than 3 seconds past
-  its start, the player reanchors there with the lead-in, once, when the
-  start is 10 s or more in. On a growing copy remux whose start is under
-  10 s, a lead-in load's included, it logs the late start and plays on,
-  with no reanchor and no seek back, since neither can land. The one
-  exception is a load whose stream starts past 0 and that plays more than
-  3 s past 10 s, such as a resume 8 s in on a stream from its 8 s keyframe
-  that Roku joined 8 s in, at 16 s: it reanchors once, and the stream from
-  0 lands about 10 s in. Another HLS
-  load is sought back there once, and a lead-in load Roku opened more
-  than 3 seconds short of its start is sought forward to it once. Each
-  seek logs whether it landed within 3 seconds of the start, from the
-  first position once the node plays again after the seek's rebuffering,
-  or 3 seconds after the seek (Roku reports position 0 while it
-  rebuffers, run 10). These seeks are not the viewer's: playback does not
-  count as seeking meanwhile, and a seek the viewer makes replaces them.
-  Roku does not honour `#EXT-X-START` on a growing playlist (A1), so the
-  complete playlist is the server's fix. A Watch Party's correction reload on a
-  copy remux asks for no lead-in and checks no start: it aims ahead of the
-  room and holds wherever Roku opens it (watch-party.md section 7.5),
-  since on production the lead-in opened at the stream's origin (section
-  9.6).
+  **Complete copy playlists.** The server reports `can_seek_anywhere` for
+  a complete copy from the start. A resume has a seek window from the
+  stream origin to the playlist end. When another track outlasts the video
+  by more than a segment, a copy from the start has a window from zero to
+  the playlist end. Roku seeks locally inside the window and asks for the
+  exact target outside it. It corrects late starts with a local seek.
+  Watch Party uses corrections in place only for unrestricted copies
+  (watch-party.md section 7.5).
+
+  An older server or a copy without a plan leaves the window end out and
+  sets `can_seek_anywhere` to false. The current playlist determines
+  whether Roku asks for a lead-in. If the new playlist is complete, Roku
+  skips the hold. If it grows, Roku still checks for a late start.
+
+  When Roku starts a growing copy remux's start or reload more than 3
+  seconds past its start, the player reanchors there with the lead-in,
+  once, when the start is 10 s or more in. On a growing copy remux whose
+  start is under 10 s, a lead-in load's included, it logs the late start
+  and plays on, with no reanchor and no seek back, since neither can land.
+  The one exception is a load whose stream starts past 0 and that plays
+  more than 3 s past 10 s, such as a resume 8 s in on a stream from its 8
+  s keyframe that Roku joined 8 s in, at 16 s: it reanchors once, and the
+  stream from 0 lands about 10 s in. Another HLS load is sought back there
+  once, and a lead-in load Roku opened more than 3 seconds short of its
+  start is sought forward to it once. Each seek logs whether it landed
+  within 3 seconds of the start, from the first position once the node
+  plays again after the seek's rebuffering, or 3 seconds after the seek
+  (Roku reports position 0 while it rebuffers, run 10). These seeks are
+  not the viewer's: playback does not count as seeking meanwhile, and a
+  seek the viewer makes replaces them. Roku does not honour `#EXT-X-START`
+  on a growing playlist (A1), so the complete playlist is the server's
+  fix. A Watch Party's correction reload on a growing copy remux asks for
+  no lead-in and checks no start: it aims ahead of the room and holds
+  wherever Roku opens it (watch-party.md section 7.5), since on production
+  the lead-in opened at the stream's origin (section 9.6).
 - **Waiting and errors.** The spinner shows while the player buffers, and
   the Reconnecting card while recovery (section 9.6) runs. A failure shows,
   centred, a 40 px warning triangle in `#B00020`, the message in 26 px
@@ -3854,9 +3867,10 @@ credential:
 A renewal refreshes the token through the single-flight coordinator and
 reloads the current plan at the current position, or sends a
 `seek_reanchor` there when the timeline does not allow a local reload (a
-copy remux) or the credential is a proxy's path token. It excludes no route,
+copy remux on a growing playlist, or outside a complete one's window) or
+the credential is a proxy's path token. It excludes no route,
 is not the plan's one transport reopen, and its rebuffering is not a stall
-for Auto quality (section 9.7). On a copy remux the reanchor is the
+for Auto quality (section 9.7). On a growing copy remux the reanchor is the
 lead-in one (section 5.7): its stream starts 10 s before the position and
 the load at the position's segment. A local reload of the playing
 remux's own playlist is not used instead: Roku's start on a playlist that
