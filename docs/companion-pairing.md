@@ -143,7 +143,14 @@ acknowledgement stops before that offer until the viewer accepts, declines
 or the offer expires. A stored note keeps its counter and IV across
 retries. Removal matches pairing, deployment, account and join. The TV
 ends access locally as soon as it reads the notice, and retries a server
-logout that could not complete.
+logout that could not complete. Even a lost acknowledgement permits a
+read for removals. An explicit decline publishes the fingerprint in a
+new sealed note, including when an older unanswered offer holds the
+cursor. Retain the latest 16 decisions. A refreshFingerprints request
+retires spent reservations only after every live invitation on the page
+has claimed its secret. The TV then sends the replenished stock.
+Keep up to 16 retired secrets for 30 days in case a second phone sends
+a delayed invitation. Those secrets stay out of all later stock notes.
 
 ### 4.3 Discovery v1
 

@@ -3307,7 +3307,9 @@ The picker groups matching `sync_id` values within the selected pairing.
 Other pairings are available from Change Account. Each server retains local
 profile IDs, libraries, restrictions, progress and PIN proofs. A viewer's
 PIN is verified separately on matching accounts. An unavailable server or
-rejected PIN leaves that profile locked there.
+rejected PIN leaves that profile locked there. Roku names each account and
+server awaiting verification. Choose the account to retry. The TV does
+not automatically resubmit the PIN.
 
 **Storage.** Registry layout 2. `silo` holds the device's values (origin of
 the active server, installation ID, pairing key, Profile Selection, last
@@ -3336,6 +3338,12 @@ the TV processes matching removals and retains failed sign-outs for retry.
 A removal names one pairing, server, user and join. A new join has a new
 timestamp. Accepting an invitation checks the origin and deployment before
 redeeming its device code. An invitation expires within thirty days.
+The TV rechecks the inbox before redemption and retries failed reads while
+open. A full inbox update stays on the service when it would displace
+another login. The viewer sees a storage warning and affected sessions
+stop locally. Their logout jobs can proceed while the service retains
+the unacknowledged removals. After space becomes available, Roku reads
+the entries again and saves the new cursor and removal history.
 
 
 **Migration.** Main moves layout 1 (one session per server, in `silo` and

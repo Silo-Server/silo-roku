@@ -6,6 +6,9 @@ import "pkg:/source/storage/registry.bs"
 ' proof. A reserved secret moves into the pending offer, out of the stock.
 namespace api.auth.inbox
     const STOCK = 4
+    ' Keep at most four rounds of old reservations for delayed offers.
+    const MAX_RETIRED = 16
+    const LIFETIME = 2592000
 
     function createBox(input as Object, device as String) as Object
         mailbox = { device: device, id: input.id, token: input.token, key: input.key, store: input.store, after: 0, through: 0, acked: 0, last: "0000000000000000", note: 0, iv: "", stock: [], offers: [], removed: [] }
@@ -27,15 +30,31 @@ namespace api.auth.inbox
         return hashes
     end function
 
-    ' A phone can withdraw an unused approval as soon as its entry is
-    ' acknowledged. Read past a saved prompt for removals but hold the
-    ' acknowledgement before that position until the viewer answers.
+    ' An earlier offer can hold the acknowledgement position. A decline
+    ' still needs a new note. Keep the note already in flight immutable.
+    sub decline(mailbox as Object, offer as Object)
+        if mailbox.declining = invalid then mailbox.declining = []
+        hash = api.auth.binding.forSecret(silocontrol.sealed.fromBase64url(offer.secret)).binding
+        mailbox.declining.Push(hash)
+    end sub
+
+    ' Read past pending offers for removals but acknowledge only up to
+    ' the first unanswered offer. The phone can then withdraw spent codes.
     function prepareAck(mailbox as Object, stockChanged = false as Boolean) as Boolean
         if mailbox.iv <> "" then return false
         through = mailbox.after
         for each offer in mailbox.offers
             if offer.position > 0 and offer.position <= through then through = offer.position - 1
         end for
+        if type(mailbox.declining) = "roArray"
+            if mailbox.declined = invalid then mailbox.declined = []
+            mailbox.declined.Append(mailbox.declining)
+            mailbox.Delete("declining")
+            while mailbox.declined.Count() > 16
+                mailbox.declined.Shift()
+            end while
+            stockChanged = true
+        end if
         if through <= mailbox.acked and not stockChanged then return false
         mailbox.through = through
         mailbox.note += 1
@@ -45,7 +64,9 @@ namespace api.auth.inbox
 
     function note(mailbox as Object) as String
         keys = silocontrol.syncCrypto.inbox(mailbox.key, mailbox.id)
-        text = FormatJson({ "type": "fingerprints", "fingerprints": fingerprints(mailbox) })
+        message = { "type": "fingerprints", "fingerprints": fingerprints(mailbox) }
+        if type(mailbox.declined) = "roArray" then message.AddReplace("declined", mailbox.declined)
+        text = FormatJson(message)
         body = silocontrol.syncCrypto.seal(keys.note, mailbox.note, text, true, silocontrol.sealed.fromBase64url(mailbox.iv))
         if body = invalid then return ""
         return silocontrol.sealed.base64url(body)
@@ -66,12 +87,17 @@ namespace api.auth.inbox
         return { device: mailbox.device, server: entry.serverId, account: util.text(entry.accountId), joined: util.text(entry.joinId) }
     end function
 
-    function validOffer(entry as Object, now as Integer) as Boolean
+    function inLifetime(entry as Object, now as Integer) as Boolean
         if not silocontrol.pairing.validTime(entry.expiresAt) or not silocontrol.pairing.validTime(entry.issuedAt) then return false
         expires = timeOf(entry.expiresAt)
         issued = timeOf(entry.issuedAt)
-        if expires <= now or entry.expiresAt <= entry.issuedAt or expires - issued > 2592000 then return false
-        if expires - issued = 2592000 and Mid(entry.expiresAt, 21, 3) > Mid(entry.issuedAt, 21, 3) then return false
+        if expires <= now or entry.expiresAt <= entry.issuedAt or expires - issued > LIFETIME then return false
+        if expires - issued = LIFETIME and Mid(entry.expiresAt, 21, 3) > Mid(entry.issuedAt, 21, 3) then return false
+        return true
+    end function
+
+    function validOffer(entry as Object, now as Integer) as Boolean
+        if not inLifetime(entry, now) then return false
         if not util.isString(entry.deviceCode) or entry.deviceCode = "" or not silocontrol.syncCrypto.valid(entry.fingerprint, 32) then return false
         if type(entry.endpoints) <> "roArray" or entry.endpoints.Count() = 0 then return false
         for each ep in entry.endpoints
@@ -89,10 +115,14 @@ namespace api.auth.inbox
         return false
     end function
 
-    sub removeJoin(mailbox as Object, scope as Object)
+    sub cancelOffers(mailbox as Object, scope as Object)
         for i = mailbox.offers.Count() - 1 to 0 step -1
             if storage.samePairing(mailbox.offers[i].paired, scope) then mailbox.offers.Delete(i)
         end for
+    end sub
+
+    sub removeJoin(mailbox as Object, scope as Object)
+        cancelOffers(mailbox, scope)
         if removed(mailbox, scope) then return
         for i = mailbox.removed.Count() - 1 to 0 step -1
             prior = mailbox.removed[i]
@@ -101,42 +131,72 @@ namespace api.auth.inbox
         mailbox.removed.Push({ server: scope.server, account: scope.account, joined: scope.joined })
     end sub
 
-    sub addOffer(mailbox as Object, scope as Object, entry as Object, now as Integer)
-        if removed(mailbox, scope) or not validOffer(entry, now) then return
+    function reserve(mailbox as Object, hash as String, now as Integer) as Dynamic
         hashes = fingerprints(mailbox)
         for i = 0 to hashes.Count() - 1
-            if hashes[i] = entry.fingerprint
+            if hashes[i] = hash
                 secret = mailbox.stock[i]
                 mailbox.stock.Delete(i)
-                for j = mailbox.offers.Count() - 1 to 0 step -1
-                    if storage.samePairing(mailbox.offers[j].paired, scope) then mailbox.offers.Delete(j)
-                end for
-                choices = []
-                for each ep in entry.endpoints
-                    base = api.request.baseUrl(ep.url)
-                    if base <> invalid and Left(base, 8) = "https://" then choices.Push(base)
-                end for
-                if choices.Count() = 0 then return
-                mailbox.offers.Push({ id: storage.newAccountId(), position: mailbox.after, paired: scope, code: entry.deviceCode, secret: secret, endpoints: choices, name: util.text(entry.serverName), account: util.text(entry.accountName), expires: timeOf(entry.expiresAt) })
-                return
+                return secret
             end if
         end for
+        if type(mailbox.retired) = "roArray"
+            for i = 0 to mailbox.retired.Count() - 1
+                prior = mailbox.retired[i]
+                if prior.until > now and api.auth.binding.forSecret(silocontrol.sealed.fromBase64url(prior.secret)).binding = hash
+                    mailbox.retired.Delete(i)
+                    return prior.secret
+                end if
+            end for
+        end if
+        return invalid
+    end function
+
+    sub addOffer(mailbox as Object, scope as Object, entry as Object, now as Integer)
+        if not silocontrol.syncCrypto.valid(entry.fingerprint, 32) then return
+        secret = reserve(mailbox, entry.fingerprint, now)
+        if secret = invalid or removed(mailbox, scope) or not validOffer(entry, now) then return
+        choices = []
+        for each ep in entry.endpoints
+            base = api.request.baseUrl(ep.url)
+            if base <> invalid and Left(base, 8) = "https://" then choices.Push(base)
+        end for
+        if choices.Count() = 0 then return
+        cancelOffers(mailbox, scope)
+        mailbox.offers.Push({ id: storage.newAccountId(), position: mailbox.after, paired: scope, code: entry.deviceCode, secret: secret, endpoints: choices, name: util.text(entry.serverName), account: util.text(entry.accountName), expires: timeOf(entry.expiresAt) })
     end sub
+
+    ' Retire reservations whose offers never arrived. Apply after all
+    ' offers have moved their secrets out of stock, in either entry order.
+    function refreshRequest(entry as Object, now as Integer) as Boolean
+        if not inLifetime(entry, now) or type(entry.fingerprints) <> "roArray" then return false
+        if entry.fingerprints.Count() = 0 or entry.fingerprints.Count() > 16 then return false
+        seen = []
+        for each hash in entry.fingerprints
+            if not silocontrol.syncCrypto.valid(hash, 32) or util.contains(seen, hash) then return false
+            seen.Push(hash)
+        end for
+        return true
+    end function
 
     ' Walk the whole page before publishing a prompt. Invalid ciphertext
     ' occupies a queue position but cannot advance the authenticated counter.
     function readPage(mailbox as Object, entries as Object, now as Integer) as Object
         keys = silocontrol.syncCrypto.inbox(mailbox.key, mailbox.id)
         removals = []
+        retire = []
         for each row in entries
-            if not util.isObject(row) or not silocontrol.protocol.isInteger(row.position) or row.position <= mailbox.after then exit for
+            if not util.isObject(row) or not silocontrol.protocol.isInteger(row.position) or row.position <= mailbox.after then continue for
             mailbox.after = row.position
             if silocontrol.syncCrypto.valid(row.entry, silocontrol.syncCrypto.ENTRY_BYTES)
                 opened = silocontrol.syncCrypto.open(keys.entry, silocontrol.sealed.fromBase64url(row.entry), true)
                 if opened <> invalid and opened.counter > mailbox.last and opened.counter <= "001fffffffffffff" and Left(opened.text, 1) = "{"
                     entry = ParseJson(opened.text)
                     scope = scopeOf(mailbox, entry)
-                    if scope <> invalid
+                    if util.isObject(entry) and entry.type = "refreshFingerprints" and refreshRequest(entry, now)
+                        mailbox.last = opened.counter
+                        retire.Append(entry.fingerprints)
+                    else if scope <> invalid
                         mailbox.last = opened.counter
                         if entry.type = "removeServer"
                             removeJoin(mailbox, scope)
@@ -148,6 +208,17 @@ namespace api.auth.inbox
                 end if
             end if
         end for
+        if retire.Count() > 0
+            if mailbox.retired = invalid then mailbox.retired = []
+            hashes = fingerprints(mailbox)
+            for i = hashes.Count() - 1 to 0 step -1
+                if mailbox.retired.Count() >= MAX_RETIRED then exit for
+                if util.contains(retire, hashes[i])
+                    mailbox.retired.Push({ secret: mailbox.stock[i], until: now + LIFETIME })
+                    mailbox.stock.Delete(i)
+                end if
+            end for
+        end if
         return removals
     end function
 end namespace

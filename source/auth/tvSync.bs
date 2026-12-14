@@ -33,9 +33,9 @@ namespace api.auth.coordinator
     end function
 
     function syncView(state as Object) as Dynamic
-        if state.syncNotice <> invalid then return state.syncNotice
+        if state.syncNotices.Count() > 0 then return state.syncNotices[0]
         for each mailbox in state.saved.sync.boxes
-            if state.inboxReady.DoesExist(mailbox.id)
+            if state.inboxReady.DoesExist(mailbox.id) and not state.pendingAccept.DoesExist(mailbox.id)
                 for each offer in mailbox.offers
                     if not state.redeeming.DoesExist(offer.id)
                         account = offer.account
@@ -49,9 +49,9 @@ namespace api.auth.coordinator
     end function
 
     function hasSyncWork(state as Object) as Boolean
-        if state.saved.sync.logout.Count() > 0 then return true
+        if state.saved.sync.logout.Count() > 0 or state.inboxFull.Count() > 0 then return true
         for each mailbox in state.saved.sync.boxes
-            if mailbox.iv <> "" or mailbox.offers.Count() > 0 or mailbox.acked < mailbox.after then return true
+            if not state.inboxReady.DoesExist(mailbox.id) or mailbox.iv <> "" or mailbox.offers.Count() > 0 or mailbox.acked < mailbox.after then return true
         end for
         return false
     end function
@@ -62,10 +62,10 @@ namespace api.auth.coordinator
         return submit(build(state, {}, fields, work))
     end function
 
-    function boxRequest(state as Object, mailbox as Object) as Object
+    function boxRequest(state as Object, mailbox as Object, readOnly = false as Boolean) as Object
         url = mailbox.store + "/v1/inboxes/" + mailbox.id
         headers = { "Sync-Inbox-Token": mailbox.token }
-        if mailbox.iv <> ""
+        if mailbox.iv <> "" and not readOnly
             body = { "through": mailbox.through, "note": api.auth.inbox.note(mailbox) }
             return syncRequest(state, "syncAck", { method: "POST", url: url + "/ack?v=2", headers: headers, body: body }, { mailbox: mailbox, after: mailbox.after })
         end if
@@ -84,6 +84,14 @@ namespace api.auth.coordinator
         actions = []
         for each mailbox in state.saved.sync.boxes
             if not syncBusy(state, mailbox)
+                if type(mailbox.retired) = "roArray"
+                    for i = mailbox.retired.Count() - 1 to 0 step -1
+                        if mailbox.retired[i].until <= now
+                            mailbox.retired.Delete(i)
+                            actions.Push(persist())
+                        end if
+                    end for
+                end if
                 for i = mailbox.offers.Count() - 1 to 0 step -1
                     if mailbox.offers[i].expires <= now
                         mailbox.offers.Delete(i)
@@ -146,9 +154,30 @@ namespace api.auth.coordinator
             end if
             actions.Push(forgetAccount(account))
             dropEmptyServers(state)
-            state.syncNotice = { id: storage.newAccountId(), type: "removed", account: account.username, server: account.origin }
+            state.syncNotices.Push({ id: storage.newAccountId(), type: "removed", account: account.username, server: account.origin })
         end for
         return actions
+    end function
+
+    function keepPage(state as Object, mailbox as Object, staged as Object, now as Integer) as Boolean
+        boxes = state.saved.sync.boxes
+        for i = 0 to boxes.Count() - 1
+            if boxes[i].id <> mailbox.id then continue for
+            boxes[i] = staged
+            fits = storage.canKeepAll(state.saved, now)
+            boxes[i] = mailbox
+            if fits
+                ' Preserve object identity for in-flight redemptions.
+                mailbox.Delete("declining")
+                mailbox.Append(staged)
+                state.inboxFull.Delete(mailbox.id)
+            else if not state.inboxFull.DoesExist(mailbox.id)
+                state.inboxFull[mailbox.id] = true
+                state.syncNotices.Push({ id: storage.newAccountId(), type: "storageFull" })
+            end if
+            return fits
+        end for
+        return false
     end function
 
     function syncPage(state as Object, op as Object, result as Object, now as Integer) as Object
@@ -163,42 +192,59 @@ namespace api.auth.coordinator
                 if boxes[i].id = mailbox.id then boxes.Delete(i)
             end for
             state.inboxReady.Delete(mailbox.id)
+            state.inboxFull.Delete(mailbox.id)
+            state.pendingAccept.Delete(mailbox.id)
             return [persist(), publish()]
         end if
         if op.kind = "syncAck"
-            if not result.ok then return []
+            ' A lost note reply must never prevent a later removal. Read
+            ' past the cursor but leave the pending note frozen for retry.
+            if not result.ok then return [boxRequest(state, mailbox, true)]
             mailbox.acked = mailbox.through
             mailbox.iv = ""
             api.auth.inbox.prepareAck(mailbox)
             return [persist(), boxRequest(state, mailbox)]
         end if
-        if result.ok <> true or not util.isObject(result.body) or type(result.body.entries) <> "roArray" then return []
-        state.inboxReady[mailbox.id] = true
-        previous = ParseJson(FormatJson(mailbox))
-        removals = api.auth.inbox.readPage(mailbox, result.body.entries, now)
-        if previous.after = mailbox.after
-            if api.auth.inbox.prepareAck(mailbox) then return [persist(), publish(), boxRequest(state, mailbox)]
+        accepted = state.pendingAccept[mailbox.id]
+        state.pendingAccept.Delete(mailbox.id)
+        if result.ok <> true or not util.isObject(result.body) or type(result.body.entries) <> "roArray"
+            state.inboxReady.Delete(mailbox.id)
             return [publish()]
         end if
+        state.inboxReady[mailbox.id] = true
+        ' Stage the page separately. No cursor, stock or note can change
+        ' until the resulting record fits alongside all other logins.
+        staged = ParseJson(FormatJson(mailbox))
+        removals = api.auth.inbox.readPage(staged, result.body.entries, now)
         actions = []
         for each scope in removals
             actions.Append(syncPrune(state, scope, now))
         end for
-        stockChanged = mailbox.stock.Count() < api.auth.inbox.STOCK
-        api.auth.inbox.refill(mailbox)
-        api.auth.inbox.prepareAck(mailbox, stockChanged)
-        if not storage.canKeepAll(state.saved, now)
-            ' Leave the page on the service for another try. Removals take
-            ' effect immediately even when an invitation cannot fit.
-            mailbox.Append(previous)
-            for each scope in removals
-                api.auth.inbox.removeJoin(mailbox, scope)
-            end for
-            actions.Append([persist(), publish()])
-            return actions
+        sendAck = false
+        changed = staged.after <> mailbox.after
+        if mailbox.iv = ""
+            stockChanged = staged.stock.Count() < api.auth.inbox.STOCK
+            api.auth.inbox.refill(staged)
+            if api.auth.inbox.prepareAck(staged, stockChanged) then changed = true
+            if changed and keepPage(state, mailbox, staged, now) then sendAck = mailbox.iv <> ""
         end if
-        actions.Append([persist(), publish()])
-        if mailbox.iv <> "" then actions.Push(boxRequest(state, mailbox))
+        ' A full registry or a pending note leaves the page on the service
+        ' for replay. Stop using affected logins and suppress saved prompts
+        ' now. The unacknowledged page retains the removal tombstones.
+        for each scope in removals
+            api.auth.inbox.cancelOffers(mailbox, scope)
+        end for
+        if changed then actions.Unshift(persist())
+        if accepted <> invalid
+            index = offerIndex(mailbox, accepted)
+            if index >= 0 and mailbox.offers[index].expires > now
+                offer = mailbox.offers[index]
+                state.redeeming[offer.id] = true
+                actions.Push(syncCheck(state, { mailbox: mailbox, offer: offer, index: 0 }, offer.endpoints[0]))
+            end if
+        end if
+        actions.Push(publish())
+        if sendAck then actions.Push(boxRequest(state, mailbox))
         for each work in state.saved.sync.logout
             if not state.loggingOut.DoesExist(work.id)
                 state.loggingOut[work.id] = true
@@ -217,19 +263,21 @@ namespace api.auth.coordinator
 
     function syncChoice(state as Object, input as Object, now as Integer) as Object
         actions = [reply(succeeded(input, {}))]
-        if state.syncNotice <> invalid and input.id = state.syncNotice.id
-            state.syncNotice = invalid
+        if state.syncNotices.Count() > 0 and input.id = state.syncNotices[0].id
+            state.syncNotices.Shift()
             actions.Push(publish())
             return actions
         end if
         for each mailbox in state.saved.sync.boxes
             index = offerIndex(mailbox, input.id)
-            if index >= 0 and not state.redeeming.DoesExist(input.id)
+            if index >= 0 and not state.pendingAccept.DoesExist(mailbox.id) and not state.redeeming.DoesExist(input.id)
                 offer = mailbox.offers[index]
                 if util.isTrue(input.accept) and offer.expires > now
-                    state.redeeming[offer.id] = true
-                    actions.Push(syncCheck(state, { mailbox: mailbox, offer: offer, index: 0 }, offer.endpoints[0]))
+                    ' Check the store again before redeeming a saved offer.
+                    state.pendingAccept[mailbox.id] = offer.id
+                    if not syncBusy(state, mailbox) then actions.Push(boxRequest(state, mailbox))
                 else
+                    if not util.isTrue(input.accept) and offer.expires > now then api.auth.inbox.decline(mailbox, offer)
                     mailbox.offers.Delete(index)
                     actions.Append(syncOfferHandled(state, mailbox))
                 end if
@@ -326,17 +374,21 @@ namespace api.auth.coordinator
         end if
         op.mailbox.offers.Delete(index)
         body = result.body
+        notice = "ended"
         if result.ok and util.isObject(body) and body.status = "approved" and not util.isTrue(body.temporary) and util.isObject(body.tokens)
             user = body.tokens.user
             tokens = parseTokens({ ok: true, body: body.tokens })
-            if tokens <> invalid and util.isObject(user) and nonEmpty(user.id) and (offer.paired.account = "" or offer.paired.account = user.id) and fitsPairedAccount(state, op.origin, offer.paired, user, tokens, now)
-                actions = installSignIn(state, op.origin, op.check, user, tokens, now, offer.paired)
-                actions.Append(syncOfferHandled(state, op.mailbox))
-                actions.Push(publish())
-                return actions
+            if tokens <> invalid and util.isObject(user) and nonEmpty(user.id) and (offer.paired.account = "" or offer.paired.account = user.id)
+                if fitsPairedAccount(state, op.origin, offer.paired, user, tokens, now)
+                    actions = installSignIn(state, op.origin, op.check, user, tokens, now, offer.paired)
+                    actions.Append(syncOfferHandled(state, op.mailbox))
+                    actions.Push(publish())
+                    return actions
+                end if
+                notice = "storageFull"
             end if
         end if
-        state.syncNotice = { id: storage.newAccountId(), type: "ended" }
+        state.syncNotices.Push({ id: storage.newAccountId(), type: notice })
         actions = syncOfferHandled(state, op.mailbox)
         actions.Push(publish())
         return actions
