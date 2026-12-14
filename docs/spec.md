@@ -3350,11 +3350,15 @@ days. Roku spends the fingerprint of an ambiguous invitation and continues
 reading. Earlier builds filtered the endpoint list before saving it, so
 pending invitations from those builds need a fresh invitation from the
 phone. Existing sign-ins keep their pairing.
-The profile picker, Change Account and Settings › Accounts show
-Invitations for this TV while an offer is available. Opening it names
+Setup, sign-in, the profile picker, Change Account and Settings › Accounts
+show Invitations for this TV while an offer is available. On setup and
+sign-in, press Up from the first row to review it. Opening it names
 the account and server. Accept starts verification. Decline permanently
 rejects that invitation. Later and Back defer it until wake or launch.
-An incoming offer leaves focus and playback alone.
+An incoming offer leaves focus and playback alone. If a viewer is signed
+in when approval arrives, Roku saves the new login in Change Account.
+The viewer chooses when to switch. When the last login has expired,
+accepting an invitation opens the new login through normal profile selection.
 The TV rechecks the inbox before redemption and retries failed reads while
 open. A full inbox update stays on the service when it would displace
 another login. The viewer sees a storage warning and affected sessions

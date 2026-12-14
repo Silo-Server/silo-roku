@@ -78,8 +78,8 @@ It advertises through the app's own mDNS responder (as SiloControl does,
     4 KB each, so a session of large sign-ins can be refused sooner
     (section 4).
 - The listener takes the first free port of 52827–52836, else any port.
-- Leaving the screen stops the receiver and sends goodbye records, so phones
-  withdraw the offer.
+- Leaving the screen stops an unused receiver and sends goodbye records.
+  An approved phone can finish its exchange in the background (section 5).
 
 SiloControl's receiver (`_silocast-roku._tcp`) runs only while signed in, so
 the two never advertise at once.
@@ -281,15 +281,16 @@ one, and a card on the right for each step.
    after a password sign-in (`installAccount`: the saved account with the
    poll's `tokens.user.id` on that server takes them, otherwise a new one),
    with the server saved as the Roku's server, and the phone gets
-   `serverResult signedIn`. The screen says "Signed in" ("{account} is
-   signed in on {server}. Finishing up…", with the account that signed in)
-   and waits for the phone's next push (step 2 again, without asking
-   consent), its `done`, its close, or an idle timeout of 10 seconds
-   for v1 and 180 seconds for v2 while the phone can still add an inbox.
-   Back ends the exchange too. The Roku then opens the destination directly.
-   - v2 or a single v1 account opens the usual profile picker or Home,
-     respecting profile selection and PIN requirements.
-   - With several v1 accounts, the first one becomes the open account
+   `serverResult signedIn`. The Roku immediately releases the screen to
+   normal profile selection, including PIN checks and automatic entry to
+   Home. The receiver waits in the background for the phone's next push,
+   `done`, disconnect or timeout (10 seconds for v1 and 180 seconds for
+   v2 while the phone can still add an inbox).
+   - An additional push from the same phone can continue setup from the
+     new account's picker or Home. Playback and a different viewer keep
+     their screens.
+   - With several v1 accounts, if the viewer is still in setup or on the
+     last login's picker or Home, the first account opens at completion
      (`useAccount` with its picker waiting for the viewer, which closes
      its profile if it also signed in last and opened one), so it is
      marked Current and Back from Change Account opens its picker; then
