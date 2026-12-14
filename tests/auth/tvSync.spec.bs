@@ -684,6 +684,95 @@ namespace tests
             end for
         end sub
 
+        @it("retires ambiguous or insecure invitations without holding the inbox cursor")
+        sub _()
+            mailbox = m.mailbox()
+            now = tests.sessions.NOW
+            good = { url: "https://silo.example", kind: "public" }
+            other = { url: "https://other.example", kind: "local" }
+            plain = { url: "http://silo.example", kind: "public" }
+            position = 0
+            for each routes in [[good, other], [plain, good], [good, good], [plain], [], [{ url: "https://bad:65536", kind: "public" }], [{ url: "https://silo.example/path/%2E.", kind: "public" }]]
+                entry = m.invitation(mailbox)
+                entry.endpoints = routes
+                position += 1
+                api.auth.inbox.readPage(mailbox, [m.entry(mailbox, position, entry)], now)
+                m.assertEqual(mailbox.offers.Count(), 0)
+                m.assertInvalid(api.auth.inbox.reserve(mailbox, entry.fingerprint, now))
+                api.auth.inbox.refill(mailbox)
+            end for
+            m.assertTrue(api.auth.inbox.prepareAck(mailbox))
+            m.assertEqual(mailbox.through, position)
+            m.assertInvalid(mailbox.declined)
+        end sub
+
+        @it("releases legacy offers after restart while retrying the exact frozen note first")
+        sub _()
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            now = tests.sessions.NOW
+            for each id in ["filtered", "multiple", "current"]
+                mailbox.after += 1
+                api.auth.inbox.addOffer(mailbox, m.scope("person-1", id), m.invitation(mailbox), now)
+                offer = mailbox.offers.Peek()
+                if id <> "current" then offer.Delete("routeBound")
+                if id = "multiple" then offer.endpoints.Push("https://other.example")
+                api.auth.inbox.refill(mailbox)
+            end for
+            m.assertTrue(api.auth.inbox.prepareAck(mailbox, true))
+            frozen = api.auth.inbox.note(mailbox)
+            reopened = storage.decode(storage.encode(saved), storage.encodeAccounts(saved, now))
+            mailbox = reopened.sync.boxes[0]
+            state = api.auth.coordinator.create(reopened, tests.sessions.facts())
+            actions = api.auth.coordinator.syncFetch(state, now)
+            m.assertEqual(mailbox.offers.Count(), 1)
+            m.assertEqual(mailbox.offers[0].paired.account, "current")
+            m.assertEqual(reopened.accessToken, "acc")
+            m.assertEqual(actions[0].kind, "persist")
+            retry = actions.Peek().request
+            m.assertEqual([retry.body.through, retry.body.note], [0, frozen])
+            actions = api.auth.coordinator.settled(state, retry, { ok: true, status: 204 }, now)
+            ack = actions.Peek().request
+            m.assertEqual(ack.body.through, 2)
+            read = api.auth.coordinator.settled(state, ack, { ok: true, status: 204 }, now).Peek().request
+            api.auth.coordinator.settled(state, read, { ok: true, body: { entries: [] } }, now)
+            m.assertEqual(api.auth.coordinator.syncView(state).id, mailbox.offers[0].id)
+            m.assertInvalid(mailbox.declined)
+        end sub
+
+        @it("checks and polls only the preapproval base including its proxy path")
+        sub _()
+            now = tests.sessions.NOW
+            saved = tests.sessions.signedIn()
+            mailbox = m.mailbox()
+            saved.sync.boxes.Push(mailbox)
+            state = api.auth.coordinator.create(saved, tests.sessions.facts())
+            route = "https://other.example:8443/proxy/My%20Library"
+            invite = m.invitation(mailbox)
+            invite.endpoints[0].url = route
+            api.auth.inbox.addOffer(mailbox, m.scope("person-1"), invite, now)
+            api.auth.inbox.refill(mailbox)
+            choice = { id: mailbox.offers[0].id, accept: true }
+            for each reachable in [false, true]
+                read = api.auth.coordinator.syncChoice(state, choice, now)[1].request
+                info = api.auth.coordinator.settled(state, read, { ok: true, body: { entries: [] } }, now)[0].request
+                m.assertEqual(info.url, route + "/api/v2/system/info")
+                if not reachable
+                    api.auth.coordinator.settled(state, info, { ok: false, status: 503 }, now)
+                    m.assertEqual(state.ops.Count(), 0)
+                    m.assertEqual(mailbox.offers.Count(), 1)
+                else
+                    identity = api.auth.coordinator.settled(state, info, { ok: true, body: tests.sessions.systemInfo("https://other.example:8443") }, now)[0].request
+                    m.assertEqual(identity.url, route + "/api/v2/system/identity")
+                    poll = api.auth.coordinator.settled(state, identity, { ok: true, body: { server_id: "srv-1" } }, now)[0].request
+                    m.assertEqual(poll.url, route + "/api/v2/auth/device/poll")
+                    m.assertInvalid(api.auth.coordinator.credentials(state, poll, poll.url).error)
+                    m.assertEqual(api.auth.coordinator.credentials(state, poll, "https://other.example:8443/api/v2/auth/device/poll").error, "invalid_request")
+                end if
+            end for
+        end sub
+
         @it("redeems a saved invitation only after verifying the deployment and consumes it once")
         sub _()
             saved = tests.sessions.signedIn()

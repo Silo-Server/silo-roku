@@ -136,7 +136,17 @@ ApiTask saves four spare secrets before returning their fingerprints.
 The TV reads each inbox at launch and on return. A pending prompt triggers
 another check each minute, so an intervening removal can dismiss it.
 The UI receives a local offer ID and display labels. The server and the
-TV receive the device code and binding proof over HTTPS.
+TV receive the device code and binding proof over HTTPS. The phone sends
+one endpoint in each inbox invitation, the HTTPS base that issued the
+approval. The origin check, deployment check and poll use that base and
+its path prefix. A failed check can be retried there. The server and proxy
+must serve those routes without redirects (assumption A-14).
+
+Older Roku builds filtered the endpoint list before saving pending
+invitations. Roku retires those offers on upgrade because it cannot verify
+which route issued the approval. The phone can send a fresh invitation.
+Roku spends those fingerprints and advances the acknowledgement up to
+the next unanswered invitation.
 
 Before collecting a single use approval, Roku checks that it can save
 the largest supported token pair. If storage is full, the offer stays

@@ -3339,8 +3339,15 @@ phone may withdraw an approval once its entry is acknowledged.
 Every boot and return fetches each inbox. Before publishing invitations
 the TV processes matching removals and retains failed sign-outs for retry.
 A removal names one pairing, server, user and join. A new join has a new
-timestamp. Accepting an invitation checks the origin and deployment before
-redeeming its device code. An invitation expires within thirty days.
+timestamp. Each inbox invitation supplies exactly one HTTPS base URL,
+including any proxy path, where the phone obtained approval. Roku checks
+the reported request origin and deployment and polls only at that base.
+The server and proxy must serve these requests directly because Roku follows
+redirects automatically (section 7.1). An invitation expires within thirty
+days. Roku spends the fingerprint of an ambiguous invitation and continues
+reading. Earlier builds filtered the endpoint list before saving it, so
+pending invitations from those builds need a fresh invitation from the
+phone. Existing sign-ins keep their pairing.
 The TV rechecks the inbox before redemption and retries failed reads while
 open. A full inbox update stays on the service when it would displace
 another login. The viewer sees a storage warning and affected sessions
