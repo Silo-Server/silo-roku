@@ -1,6 +1,11 @@
 # Watch Party for Roku
 
-**Status:** Built. The room core (section 11: the room task, its rules,
+**December update.** Section 4 includes the optional upgrades for the
+episode picker, lobby and synchronized playback. Earlier device runs
+below cover the original behavior. Repeat the mixed client checks in
+section 12 for the upgraded protocol.
+
+**Original release.** The room core (section 11: the room task, its rules,
 and the routes), AppScene's wiring, the player's part, and the screens
 (section 4: the page, lobby, ballot, invitation, options, picker, the
 room panel, and the entry points) are tested headless (section 12.2) and
@@ -20,7 +25,7 @@ file as a guest; and the host's "Return everyone to lobby" at the end
 of the file, never shown because the server returned the room to the
 lobby within 2 s of the end. Section 13 lists what is open.
 
-**Last updated:** 2026-11-01
+**Last updated:** 2026-12-14
 
 **Companion to:** [`spec.md`](spec.md) (product and platform rules). This
 document says how the Roku app takes part in a Silo Watch Party: a room of
@@ -146,7 +151,11 @@ Optional capabilities change the UI as on tvOS: `staged_selection` (hosting
 needs it; without it a host's pick plays at once), `lobby_ready`,
 `selection_mode_switch`, `stop_playback`, `vote_host_override`, `picker`,
 `member_state` with `max_member_state_ids`, and the playback feature
-`watch_party_source_fallback_v1`.
+`watch_party_source_fallback_v1`. The optional `party_upgrades` capability
+enables the room countdown, shared bookmarks, private dismissals, activity
+and explicit seek permissions. The client sends the device autoplay
+preference on each upgraded socket so the room can stage the next episode
+when the device requires a manual start.
 
 The capabilities are read at sign-in, on a server or profile change, when
 the Watch Party page opens without a party, and on Check Again. A failed
@@ -167,9 +176,9 @@ code 30, ballot poster 220×330, pill buttons 76 tall (29 SemiBold primary,
   party, after History and before the divider (tvOS `TVTopMenuBar.swift`
   1191-1206; the slot `source/home/shell.bs` reserves). It opens the Watch
   Party page.
-- **Movie detail More**: the last item. "Watch Party" when not in a party or
-  when managing a host-pick room; "Suggest to Party" otherwise. It carries
-  the detail page's chosen version's file.
+- **Movie detail More** offers Watch Party to create a room or stage an
+  item as host. During playback the host action reads Play for everyone.
+  Other viewers see Suggest to Party. The action carries the selected file.
 - **Series detail More**: the same item for the episode the action row names
   (spec section 5.6), shown when there is one.
 - **Card Options (`*`)**: none. tvOS's episode-rail context item has no Roku
@@ -265,7 +274,9 @@ back.
     "Suggest a title"; secondary "Suggest";
   - lobby, manager, host pick: "Choose a title", "Start for everyone" once
     staged (disabled while a pick is unconfirmed), or "Change title";
-    secondary "Change title" beside Start;
+    secondary "Change title" beside Start. With a shared bookmark the
+    focused action becomes Resume at the displayed time. Left reaches
+    Start from beginning and Change title. Play uses the focused default.
   - lobby, guest with `lobby_ready`: "I'm ready" / "You're ready" (with
     "tap to undo"), sending `lobby_ready`; vote rooms add "Suggest a title";
   - playing, manager, host pick: secondary "Choose something else".
@@ -324,16 +335,21 @@ guest) there is no QR and no scan line. Back closes it.
 Search and Close in its top strip. Shelves, empty ones left out, movies,
 series, and episodes only:
 
-1. "Continue Together": `GET /rooms/{id}/picker` `continue_together`
-   (needs `picker`);
-2. "On Your Watchlists": `watchlist_union`, or without `picker`
+1. Continue Together uses `shared_history` from `GET /rooms/{id}/picker`.
+   A shared card names the movie or episode and its shared position. A
+   completed episode can advance the card to its successor. Only when
+   the array is absent does the app use the older `continue_together`.
+2. Continue Watching uses this profile's personal Home resume and Next Up
+   cards. The party receives only items the user chooses to share. Cards
+   matching a shared pick and its position appear once.
+3. "On Your Watchlists": `watchlist_union`, or without `picker`
    `GET /api/v2/catalog?type=video&limit=40&source=watchlist`;
-3. up to four Home discovery rows from `GET /api/v2/home/sections`,
+4. up to four Home discovery rows from `GET /api/v2/home/sections`,
    leaving out tvOS's excluded types (recently added and released, new to
    library, continue watching, next up, next in series, watchlist,
    favorites, activity, because you watched, recommended for you, similar
    users, taste match, forgotten favorites);
-4. "Recently Added Movies" and "Recently Added Series":
+5. "Recently Added Movies" and "Recently Added Series":
    `GET /api/v2/catalog?type={movie|series}&limit=24&sort=-added_at`.
 
 Empty: "Nothing to pick from yet" / "Search for a title, or add something
@@ -341,9 +357,23 @@ to a watchlist.", focus on Search. Search uses the app's Search page
 keyboard and grid ("Search movies and series…", "No results" / "Try a
 different search term"), without audiobooks.
 
-Choosing: an episode or movie opens the confirm page; a series with a
-group `next_up` opens the confirm page for that episode; another series
-opens the episode browser ("WATCH PARTY · CHOOSE AN EPISODE" or "…
+In upgraded rooms Options (*) on a shared or personal card focuses Hide
+for me in the top strip. OK requests the dismissal for the current
+profile. When the server confirms it, focus stays on Undo, including
+when the last card disappears. A failed change shows a notice and keeps
+the previous action available for retry. Home history and other profiles
+keep their own state.
+
+When a host is choosing a title in a lobby with staged selection and
+`party_upgrades`, a series opens on the group's episode or the catalog's
+suggested episode. Select on an episode stages it immediately. The rail
+shows Who's Seen It for its focused card, reading one page at a time up
+to `max_member_state_ids`. If staging fails, confirmation uses the same
+request so Back restores the history for the whole page. Suggestions,
+movies and changes during playback still open the confirm page. On older
+servers an episode or a group `next_up` opens that page too. Other series
+open the episode browser
+("WATCH PARTY · CHOOSE AN EPISODE" or "…
 SUGGEST AN EPISODE", the series title, season tabs, the episode rail, the
 focused episode's line and overview under spoiler rules, "No episodes in
 this season" with "Reload episodes").
@@ -355,20 +385,29 @@ party" (`PUT /staged-selection`, lobby with `staged_selection`), or "Play
 for everyone" (`PUT /selection`). "See all episodes" opens the browser
 when the choice belongs to a series. Success closes the picker.
 
-**Who's Seen It** (needs `member_state`): `POST /rooms/{id}/member-state
-{content_ids:[id]}` when the confirm page opens; "Checking viewing
-history…", then a row per connected member: "Watched", "In progress",
-"Not watched", or "No viewing history", with " · Watchlist" when it is on
-theirs. Error: "Could not load member watch history. {error}".
+**Who's Seen It** requires `member_state`. For a title outside the current
+episode page, confirmation sends `POST /rooms/{id}/member-state
+{content_ids:[id]}`. The page shows "Checking viewing history…" and then
+one row per connected member with "Watched", "In progress", "Not watched"
+or "No viewing history". It adds " · Watchlist" for members who saved it.
+If the read fails, the page shows "Could not load member watch history.
+{error}".
 
 ### 4.9 Party options and ending
 
 Options opens "Party options" (a 900-wide card over a 62% scrim; focus on
 Close; Back closes it). A manager sees "Who chooses" ("Everyone votes" /
 "Host chooses"; lobby with `selection_mode_switch`), "Playback controls"
-("Guests can play and pause" / "Host only"), "Return everyone to lobby"
+("Host only" or "Everyone"), "Play next episode automatically" for
+rooms where the host chooses, "Return everyone to lobby"
 (playing with `stop_playback`), and "End party for everyone". Everyone sees
 "Leave party" and "Close".
+
+Everyone grants play, pause, seek and manual marker skips. A saved
+"Guests can play and pause" setting stays limited until the host chooses
+Everyone explicitly. Older servers retain the existing toggle. Autoplay
+is on by default for upgraded host rooms and is independent of solo
+playback preferences.
 
 End party asks "End this party for everyone?" (Cancel, End Party) through
 the app's `ConfirmDialog` and sends `DELETE /rooms/{id}`. Leave party closes the socket and
@@ -395,18 +434,30 @@ keeps the room open for two minutes.
   seeks for the room (until the seek's real landing shows, and through a
   barrier's muted roll, section 7.4), or this member is syncing. It
   replaces the buffering-quality pill, which a party never shows.
-- **Off in a party:** Up Next, autoplay, On Deck, and next-episode
+- **Activity** shows one small card in the upper left for 2.5 seconds,
+  naming who joined, left, paused, resumed, jumped to a time or skipped a
+  segment. New actions replace older cards. Focus stays where it was.
+- **Off in a party:** solo Up Next, solo autoplay, On Deck, and next-episode
   controls; auto-skip of intros, recaps, and credits; the buffering-quality
   pill and every quality step-down; network-change replans; the version
   menu; Shuffle; voice commands other than play and pause, which follow the
   permissions below.
 - **Permissions:** play and pause follow `self_can_control_transport`;
   seeking (scrubbing, skip, Replay, chapters, voice seeks, Skip Intro and
-  the other skip buttons) is the host's alone. Allowed actions become
+  the other skip buttons) follows `self_can_seek`. Without that field only
+  the host can seek. Allowed actions become
   `transport_request`; a seek holds the scrubber on its target until the
   room's command runs. A refused press shows "Only the host can seek." or
   "Only the host can play or pause." for 3 s (section 10).
-- **End of file:** the player pauses at the end with no Up Next; the
+- **Next episode.** At the end of an episode the server can send a new
+  selection with a ten second countdown. Every member sees the episode,
+  time and ready count as playback prepares under the cover. Only the host
+  sees Play now, Cancel and Change title. Change title opens the picker
+  when the matching cancellation returns to the lobby. Back cancels for
+  the host and opens the panel for a guest. A countdown at zero says Preparing until the server acts.
+  A manual start or a room with an older player can return to the lobby
+  with the next episode staged.
+- **End of file:** the player pauses until the room acts. The
   manager's panel offers "Return everyone to lobby" (with `stop_playback`)
   in place of "Return to playback", and a guest's offers neither. The room
   returning to the lobby closes the panel and the player, and the Watch
@@ -432,8 +483,7 @@ the party's or another title's (one opened before this device joined;
 playing another title in a party leaves it, section 9), which stops, so
 no video plays on beneath it; a Watch Party page just beneath that
 player goes with it, so two never stack. A sign-out, profile switch, or
-server switch leaves the party silently, and so does playing another
-title (section 9).
+server switch leaves the party silently. Local Play asks first (section 9).
 
 ## 5. Server contract
 
@@ -472,12 +522,34 @@ replay them after a `401` refresh or a timeout (spec section 6.4).
 `state_report {session_id, position_seconds, is_paused, command_id?,
 is_ready?}`, `ready {session_id, command_id?, position_seconds,
 is_paused}`, `buffering {session_id, position_seconds, is_paused}`,
-`transport_request {action, position_seconds?, is_paused}`,
+`transport_request {action, position_seconds?, is_paused, intent?}`,
 `lobby_ready {ready}`, `ping {client_sent_at}`. Server to client:
 `snapshot {room}`, `transport_command {command}`, `pong {client_sent_at,
 server_received_at, server_sent_at}`, `suggestions_update {suggestions}`,
 `room_closed {reason}`, `connection_replaced {reason}`, and `error {code,
 message}`, after which the socket stays open.
+
+With `party_upgrades`, send `party_features {preparation}` at each open.
+`party_options` carries `auto_advance` or both `guest_control_policy` and
+`guests_can_seek`. A shared bookmark uses `party_start {resume:true}`.
+`advance_action {transition_id,action}` accepts `play_now` and `cancel`.
+`hide_together` and `hide_personal` carry `content_id`, `hidden` and a
+unique `request_id`. The picker waits for a `party_result` matching the
+action and request ID. After 2.5 seconds without a receipt, it checks
+`shared_history` or `hidden_personal` on a fresh picker read, waiting for
+reconnection if needed. It never resends the change by itself. Seek requests
+can add `intent` of `skip_intro` or `skip_recap`. A `room_activity` frame
+provides `event_id`, `actor_name`, `action` and optional `position_seconds`.
+The client ignores duplicates and preparatory events.
+
+Upgraded snapshots can include `self_can_seek`, `guests_can_seek`,
+`auto_advance`, `resume_position_seconds` and `up_next`. A pending room
+has phase `playing` with playback state `waiting`. The `up_next` object
+names the transition, `starts_at`, `ready_count` and `participant_count`.
+On reconnect, the room GET and socket greeting can show a lobby with
+`preparation_pending: true` until the server reads `party_features`.
+A device that supports preparation keeps the current player through
+these responses. A confirmed lobby ends playback.
 
 **Snapshots.** A snapshot older by `generation` than the one held is
 dropped; an equal one from the socket wins. `selection_revision` changes
@@ -859,6 +931,19 @@ file fails with "The Watch Party's selected media version is
 unavailable." and stops its session; so does a watch projection that does
 not list the room's file.
 
+When preparing the next episode the normal start additionally sends
+`watch_party_preparation {room_id,transition_id}`. The player mutes the
+Video node and covers the picture before loading. A first frame followed
+by a confirmed pause qualifies the player for readiness. A paused node
+that has never played cannot report ready. The countdown uses server
+time. Only the room's scheduled command uncovers and resumes the loaded
+video. The first advancing position after release sends
+`party_started {session_id}` for the attached session. If a seek or reload
+intervenes, the player waits for movement from the settled position on
+the current load. Progress reports and local viewing updates wait for
+this point. Cancellation closes the prepared session through the existing
+player exit path.
+
 ### 8.2 Sessions
 
 A new `selection_revision`, a replan, or a reload makes a new playback
@@ -877,7 +962,7 @@ reason}`. The room moves every member to a new revision.
 
 - **SiloControl.** A phone controlling the Roku during a party gets the
   room's permissions: play and pause per `self_can_control_transport`,
-  seek for the host only, through `transport_request`. Launch, replace,
+  seek per `self_can_seek`, through `transport_request`. Launch, replace,
   and play-next are refused with "This Watch Party does not allow this
   playback action." A phone's Stop leaves the party, as on tvOS
   (`PlayerViewModel.swift:10323`). The rules go in
@@ -886,15 +971,10 @@ reason}`. The room moves every member to a new revision.
   Roku requires a deep link to play at once (criterion 5.2), and the room
   cannot play another title for one member. tvOS has no equivalent to
   compare.
-- **A title played in the app.** In a party, in any phase, every title
-  the viewer plays that is not the room's own leaves the party first and
-  then plays, as a deep link does: a detail page's Play, Resume, or
-  Start Over, an episode, Trailers & More, a card's Options Play or
-  Resume (Home, a library, Search, a person page), Shuffle, and Up
-  Next's next episode or On Deck item in a player opened before this
-  device joined. Trailers and extras are ordinary titles too. The leave
-  is silent, as an identity change's is; the room's own player is
-  unaffected. tvOS keeps the membership (section 10).
+- **A title played in the app.** Local Play, Resume, Start Over and Shuffle
+  ask before leaving a room. Cancel restores focus. Confirm leaves and
+  starts the requested title if the same room and page are still active.
+  Direct to Play links and the room's own player proceed immediately.
 - **Profile, server, sign-out.** Each leaves the party first. Room
   updates the task published before a leave (another title's, a deep
   link's, or an identity change's) open no party player afterwards:
@@ -930,7 +1010,9 @@ reason}`. The room moves every member to a new revision.
 | Pill buttons carry SF Symbols (play, plus, checkmark) | Play on Start and Return to playback, a check or plus on the confirm button; the others none | The app's glyph set (`images/detail`, `images/firstrun`) |
 | The picker's shelves sit under a Skyline hero | The shelves alone, under the top strip | The hero belongs to Home's feed; section 4.8 names the shelves only |
 | The lobby shows every member's seat | As many seats as fit left of the buttons | tvOS's row has no scroll on a TV either; a Roku draws no overflow |
-| Playing another title in the app keeps the membership (`AppRouter.presentWatchParty`); the room's player takes its place when the room plays | Playing any title but the room's leaves the party first, then plays (section 9) | The owner chose that leaving the room's title for another one leaves the party, as a deep link does (2026-11-01) |
+| Buffering the next episode | Pause only after the first frame under a muted opaque cover | Roku Video provides no reliable playable range and can stall if paused during open |
+| Hide for me | Options (*) or the visible action in the picker | Roku remotes provide a dedicated Options key |
+| Direct to Play | A deep link leaves the party and opens playback immediately | Roku criterion 5.2 |
 
 ## 11. Components
 
@@ -1166,7 +1248,7 @@ The player's part:
   confirm.
 - Samples go to the task on every chrome refresh when what the task
   decides from changed, and at least every 500 ms (a 250 ms timer).
-- Off in a party: Up Next, autoplay, On Deck, and the Auto-play next
+- Off in a party: solo Up Next, solo autoplay, On Deck, and the Auto-play next
   toggle; auto-skip of recaps and credits; the intro's automatic skip
   (tvOS's `introSkipMode`: the pill for a member who may seek, none for
   one who may not); the buffering card and quality step-downs (the
@@ -1174,7 +1256,7 @@ The player's part:
   `learned_limit: "ignore"`). The Roku player has no network-change
   replans or version menu to turn off; a party intent never shuffles.
 - Every seek (scrub, skips, Replay, chapters, voice, the skip pills)
-  passes `commitSeek`, and play and pause `togglePause`, so each becomes a
+  passes `partyTransport`, and play and pause `togglePause`, so each becomes a
   `transportRequest` the player checks against `sync.canSeek` and
   `sync.canPlayPause` first. A refused press shows its notice for 3 s,
   after the scrub UI it may have shown.

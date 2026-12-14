@@ -1,4 +1,5 @@
 import "pkg:/source/api/watchParty.bs"
+import "pkg:/source/playback/media.bs"
 import "pkg:/source/util/values.bs"
 import "pkg:/source/watchparty/clock.bs"
 import "pkg:/source/watchparty/connection.bs"
@@ -45,6 +46,8 @@ namespace watchparty.session
     ' to open counts as closed: a handshake that never answers, or a closed
     ' event Roku never posted.
     const OPEN_TIMEOUT_MS = 15000
+    ' Servers without party_result still expose private changes on GET.
+    const HIDE_CONFIRM_MS = 2500
     ' A suggestions_update is followed by a read this much later, so a burst
     ' of frames costs one read (tvOS).
     const SUGGESTION_READ_DELAY_MS = 200
@@ -55,7 +58,7 @@ namespace watchparty.session
     const FALLBACK_REASONS = "|no_alternate_version|hdr_transcode_unsupported|subtitle_conversion_unsupported|transcoding_disabled|"
     ' Mutations one at a time, as tvOS's isBusy.
     const BUSY_KINDS = "|create|join|rejoin|select|stage|playNow|start|stop|policy|mode|promote|end|suggest|vote|unvote|removeSuggestion|"
-    const HOST_KINDS = "|end|stop|policy|mode|"
+    const HOST_KINDS = "|end|stop|policy|mode|autoAdvance|advanceAction|resume|"
 
     ' The state for one app run. webSocket says CreateObject("roWebSocket")
     ' gave an object; recentText is the recent party section's text.
@@ -63,6 +66,7 @@ namespace watchparty.session
         s = {
             identity: { server: "", account: "", profile: "", borrowed: false },
             webSocket: webSocket,
+            deviceAutoplay: true,
             support: { room: invalid, playback: invalid, etag: "", pending: 0, checking: false, evaluation: invalid, failed: false },
             recent: watchparty.recent.decode(recentText, wallSeconds(env)),
             party: invalid,
@@ -208,6 +212,12 @@ namespace watchparty.session
             memberStateAnswer(s, pending, envelope, out)
         else if purpose = "picker"
             pickerAnswer(s, pending, envelope, out)
+        else if purpose = "verifyHide"
+            pendingHide = s.party.pendingHide
+            if pendingHide <> invalid and pendingHide.requestId = pending.requestId
+                confirmed = envelope.ok and pickerConfirms(pendingHide.input, envelope.body)
+                finishHide(s, confirmed, out, errorKey(envelope))
+            end if
         else if purpose = "sourceFallback"
             if envelope.ok then roomAnswer(s, envelope.body, out, env)
             result(out, pending.input, envelope.ok, errorKey(envelope))
@@ -249,6 +259,7 @@ namespace watchparty.session
             trace(out, "info", "room socket open", { roomId: party.roomId, epoch: party.conn.epoch })
             ' Suggestions are not replayed on a new socket (section 4.5).
             scheduleSuggestions(party, env.now, 0)
+            if features(s).partyUpgrades then out.Push({ kind: "send", text: FormatJson({ type: "party_features", preparation: s.deviceAutoplay }) })
             pingIfDue(s, out, env)
             runSync(s, out, env)
         else if kind = "text"
@@ -281,6 +292,11 @@ namespace watchparty.session
                 socketEnded(s, out, env)
             end if
             pingIfDue(s, out, env)
+            pending = party.pendingHide
+            if party.conn.writable and pending <> invalid and pending.verifyAt <> invalid and env.now >= pending.verifyAt
+                pending.verifyAt = invalid
+                request(s, out, "verifyHide", api.watchParty.picker(party.roomId, party.proof), { engagement: party.engagement, requestId: pending.requestId })
+            end if
             if party.reads.dueAt <> invalid and env.now >= party.reads.dueAt and not party.reads.running then startSuggestionsRead(s, out)
             runSync(s, out, env)
         end if
@@ -296,6 +312,7 @@ namespace watchparty.session
         if party.conn.step = "socket" and party.conn.openDueAt <> invalid then wake = earliest(wake, party.conn.openDueAt - env.now)
         if party.reads.dueAt <> invalid and not party.reads.running then wake = earliest(wake, party.reads.dueAt - env.now)
         if party.conn.writable
+            if party.pendingHide <> invalid and party.pendingHide.verifyAt <> invalid then wake = earliest(wake, party.pendingHide.verifyAt - env.now)
             interval = watchparty.clock.pingIntervalMs(party.clock, party.connectionSamples)
             if party.lastPingAt = invalid then return 0
             wake = earliest(wake, party.lastPingAt + interval - env.now)
@@ -439,6 +456,7 @@ namespace watchparty.session
         s.nextTag = s.nextTag + 1
         s.party = {
             engagement: s.nextTag,
+            activityIds: [],
             identity: { server: s.identity.server, account: s.identity.account, profile: s.identity.profile },
             roomId: body.room.roomId,
             proof: body.proof,
@@ -455,7 +473,8 @@ namespace watchparty.session
             title: { contentId: "", title: "", unavailable: false },
             selectionPending: false,
             memberState: { loading: false, contentIds: [], members: [], items: [], errorKey: "" },
-            picker: { loading: false, members: [], continueTogether: [], watchlistUnion: [], errorKey: "" },
+            picker: { engagement: s.nextTag, loading: false, members: [], continueTogether: [], watchlistUnion: [], errorKey: "" },
+            pendingHide: invalid,
             error: ""
         }
         s.dirty.suggestions = true
@@ -609,6 +628,16 @@ namespace watchparty.session
             watchparty.votes.receive(party.votes, parsed.items)
             s.dirty.suggestions = true
             scheduleSuggestions(party, env.now, SUGGESTION_READ_DELAY_MS)
+        else if kind = "partyResult"
+            pending = party.pendingHide
+            if pending <> invalid and pending.requestId = parsed.requestId and pending.action = parsed.action then finishHide(s, parsed.ok, out)
+        else if kind = "activity"
+            if not features(s).partyUpgrades or not party.conn.greeted or util.contains(party.activityIds, parsed.eventId) then return
+            party.activityIds.Push(parsed.eventId)
+            if party.activityIds.Count() > 32 then party.activityIds.Shift()
+            if party.held.room.phase = "playing" and party.held.room.upNext = invalid
+                notice(out, "activity", parsed.key, { name: parsed.actorName, time: playback.media.clock(parsed.position) }, "")
+            end if
         else if kind = "closed"
             endParty(s, "ended", out)
         else if kind = "replaced"
@@ -658,8 +687,17 @@ namespace watchparty.session
     sub acceptRoom(s as Object, incoming as Object, fromSocket as Boolean, out as Object, env as Object, answering = false as Boolean)
         party = s.party
         previous = party.held.room
+        ' The reconnect GET and socket greeting can hide a countdown until
+        ' the server reads party_features. Keep the existing player there.
+        if util.isTrue(incoming.preparationPending) and previous <> invalid and previous.phase = "playing" and s.deviceAutoplay and features(s).partyUpgrades then return
         if not watchparty.room.accept(party.held, incoming, fromSocket) then return
         if answering then party.snapshotSeq = party.snapshotSeq + 1
+        ' Change title opens the picker only once the matching cancellation
+        ' returns the room to the lobby. It cannot replace a later episode.
+        pick = party.pickAfter
+        if pick <> invalid
+            if incoming.selectedContentId <> pick.contentId or incoming.selectionRevision > pick.revision + 1 or (incoming.phase = "playing" and incoming.selectionRevision <> pick.revision) then party.pickAfter = invalid
+        end if
         if incoming.phase = "ended"
             endParty(s, "ended", out)
             return
@@ -752,6 +790,8 @@ namespace watchparty.session
                 return
             end if
             mutate(s, input, api.watchParty.stop(party.roomId, party.proof), out)
+        else if kind = "autoAdvance" or kind = "advanceAction" or kind = "resume" or kind = "hideTogether" or kind = "hidePersonal" or (kind = "policy" and caps.partyUpgrades)
+            upgradedCommand(s, input, out, env)
         else if kind = "policy"
             mutate(s, input, api.watchParty.policy(party.roomId, party.proof, util.text(input.policy)), out)
         else if kind = "mode"
@@ -769,14 +809,12 @@ namespace watchparty.session
         else if kind = "memberState"
             queryMemberState(s, input, out)
         else if kind = "picker"
+            party.pickAfter = invalid
             if not caps.picker
                 result(out, input, false, "watchParty.error.unavailable")
                 return
             end if
-            party.picker.loading = true
-            party.picker.errorKey = ""
-            s.dirty.picker = true
-            request(s, out, "picker", api.watchParty.picker(party.roomId, party.proof), { engagement: party.engagement, input: input })
+            queryPicker(s, input, out)
         else if kind = "lobbyReady"
             if room = invalid or room.phase <> "lobby" or not caps.lobbyReady or not party.conn.writable
                 result(out, input, false, "watchParty.connection.reconnecting")
@@ -784,6 +822,10 @@ namespace watchparty.session
             end if
             out.Push({ kind: "send", text: watchparty.wire.lobbyReady(util.isTrue(input.ready)) })
             result(out, input, true, "")
+        else if kind = "partyStarted"
+            if caps.partyUpgrades and party.conn.writable and room <> invalid and room.phase = "playing" and room.upNext = invalid and room.selectionRevision = input.revision and room.attachedSessionId = input.sessionId and util.text(input.sessionId) <> ""
+                out.Push({ kind: "send", text: FormatJson({ type: "party_started", session_id: input.sessionId }) })
+            end if
         else if kind = "transportRequest"
             transport(s, input, out, env)
         else if kind = "refreshSuggestions"
@@ -795,6 +837,48 @@ namespace watchparty.session
         else
             result(out, input, false, "watchParty.error.generic")
         end if
+    end sub
+
+    ' The server checks the same authority and transition ID. A command
+    ' queued before a cancellation must not affect the following episode.
+    sub upgradedCommand(s as Object, input as Object, out as Object, env as Object)
+        party = s.party
+        room = party.held.room
+        if not party.conn.writable
+            result(out, input, false, "watchParty.connection.reconnecting")
+            return
+        end if
+        message = invalid
+        if features(s).partyUpgrades and room <> invalid
+            if input.kind = "advanceAction" and util.isObject(room.upNext) and room.upNext.transitionId = input.transitionId
+                if input.action = "cancel" or input.action = "play_now"
+                    message = { type: "advance_action", transition_id: input.transitionId, action: input.action }
+                    party.pickAfter = invalid
+                    if input.action = "cancel" and util.isTrue(input.chooseInstead) then party.pickAfter = { contentId: room.selectedContentId, revision: room.selectionRevision }
+                end if
+            else if input.kind = "autoAdvance"
+                message = { type: "party_options", auto_advance: util.isTrue(input.enabled) }
+            else if input.kind = "policy"
+                message = { type: "party_options", guest_control_policy: input.policy, guests_can_seek: input.policy = "guest_play_pause" }
+            else if input.kind = "resume" and room.phase = "lobby" and room.selectionMode = "host_pick" and room.selectedContentId = input.contentId and room.resumePositionSeconds > 0
+                message = { type: "party_start", resume: true }
+            else if (input.kind = "hideTogether" or input.kind = "hidePersonal") and util.text(input.contentId) <> ""
+                if party.pendingHide <> invalid or party.picker.loading or (input.engagement <> invalid and input.engagement <> party.engagement)
+                    result(out, input, false, "watchParty.error.generic")
+                    return
+                end if
+                s.nextTag++
+                message = { type: "hide_together", request_id: "hide-" + s.nextTag.ToStr(), content_id: input.contentId, hidden: util.isTrue(input.hidden) }
+                if input.kind = "hidePersonal" then message.type = "hide_personal"
+                party.pendingHide = { requestId: message.request_id, action: message.type, input: input, verifyAt: env.now + HIDE_CONFIRM_MS, refresh: invalid }
+            end if
+        end if
+        if message = invalid
+            result(out, input, false, "watchParty.error.forbidden")
+            return
+        end if
+        out.Push({ kind: "send", text: FormatJson(message) })
+        if message.request_id = invalid then result(out, input, true, "")
     end sub
 
     ' A host's pick (section 4.1): staged in a lobby that supports it,
@@ -1060,6 +1144,45 @@ namespace watchparty.session
         end if
     end sub
 
+    ' Reopening the picker while Hide or Undo is outstanding must read
+    ' the shelves after that change, even if the original screen closed.
+    sub queryPicker(s as Object, input as Object, out as Object)
+        party = s.party
+        if party.pendingHide <> invalid
+            party.pendingHide.refresh = input
+            return
+        end if
+        party.picker.loading = true
+        party.picker.errorKey = ""
+        s.dirty.picker = true
+        request(s, out, "picker", api.watchParty.picker(party.roomId, party.proof), { engagement: party.engagement, input: input })
+    end sub
+
+    sub finishHide(s as Object, ok as Boolean, out as Object, key = "" as String)
+        pending = s.party.pendingHide
+        s.party.pendingHide = invalid
+        if not ok and key = "" then key = "watchParty.error.generic"
+        result(out, pending.input, ok, key)
+        if pending.refresh <> invalid then queryPicker(s, pending.refresh, out)
+    end sub
+
+    ' Inspect only the affected private row. The server omits an empty
+    ' hidden_personal list. Older inferred overlaps cannot confirm a hide.
+    function pickerConfirms(input as Object, body as Dynamic) as Boolean
+        if not util.isObject(body) then return false
+        if input.kind = "hidePersonal"
+            if not body.DoesExist("hidden_personal") then return type(body.shared_history) = "roArray" and not input.hidden
+            if type(body.hidden_personal) <> "roArray" then return false
+            return util.contains(body.hidden_personal, input.contentId) = input.hidden
+        end if
+        if type(body.shared_history) <> "roArray" then return false
+        for each row in body.shared_history
+            if not util.isObject(row) or not util.isObject(row.item) or util.text(row.item.content_id) = "" then return false
+            if row.item.content_id = input.contentId then return not input.hidden
+        end for
+        return input.hidden
+    end function
+
     sub pickerAnswer(s as Object, pending as Object, envelope as Object, out as Object)
         picker = s.party.picker
         picker.loading = false
@@ -1067,7 +1190,14 @@ namespace watchparty.session
         if envelope.ok and util.isObject(envelope.body)
             body = envelope.body
             picker.members = members(body.members)
-            picker.continueTogether = pickerRows(body.continue_together)
+            picker.hiddenPersonal = []
+            if type(body.hidden_personal) = "roArray" then picker.hiddenPersonal = body.hidden_personal
+            picker.shared = type(body.shared_history) = "roArray"
+            if picker.shared
+                picker.continueTogether = pickerRows(body.shared_history)
+            else
+                picker.continueTogether = pickerRows(body.continue_together)
+            end if
             picker.watchlistUnion = pickerRows(body.watchlist_union)
             result(out, pending.input, true, "")
         else
@@ -1114,7 +1244,9 @@ namespace watchparty.session
             if util.isObject(raw) and util.isObject(raw.item)
                 nextUp = invalid
                 if util.isObject(raw.next_up) then nextUp = { contentId: watchparty.wire.idText(raw.next_up.content_id), seasonNumber: raw.next_up.season_number, episodeNumber: raw.next_up.episode_number, title: util.text(raw.next_up.title), memberCount: raw.next_up.member_count }
-                out.Push({ item: raw.item, members: members(raw.members), nextUp: nextUp })
+                row = { item: raw.item, members: members(raw.members), nextUp: nextUp }
+                if util.isNumber(raw.resume_position_seconds) then row.resumePositionSeconds = watchparty.wire.finite(raw.resume_position_seconds)
+                out.Push(row)
             end if
         end for
         return out
@@ -1126,7 +1258,9 @@ namespace watchparty.session
         party = s.party
         action = util.text(input.action)
         position = input.position
-        answer = watchparty.sync.request(party.sync, syncContext(s, env), action, position, util.isTrue(input.paused))
+        intent = ""
+        if features(s).partyUpgrades then intent = util.text(input.intent)
+        answer = watchparty.sync.request(party.sync, syncContext(s, env), action, position, util.isTrue(input.paused), intent)
         out.Append(answer.actions)
         if answer.result = "denied"
             key = "watchParty.player.hostOnlyPlayPause"
@@ -1249,6 +1383,7 @@ namespace watchparty.session
         changed(s, merged, "recent", recentView(s))
         if party <> invalid
             view = watchparty.sync.view(party.sync, syncContext(s, env))
+            if party.pickAfter <> invalid and room.phase = "lobby" and room.selectionRevision = party.pickAfter.revision + 1 then view.chooseInstead = room.selectionRevision
             view.selectionPending = party.selectionPending
             view.atEnd = party.sample <> invalid and party.sample.atEnd
             view.title = party.title

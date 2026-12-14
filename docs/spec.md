@@ -217,9 +217,12 @@ Platform:
   playback, launches titles, and hands off its profile
   ([`silocontrol.md`](silocontrol.md)), on in every build since 2026-10-25
   (decision D-7, section 15);
-- Watch Party at tvOS parity: hosting and joining rooms, host-pick and
-  vote rooms, the party picker, and playback in step with the room, on
-  Roku OS 16 or later, on in every build (decision D-10,
+- Watch Party on Roku OS 16 or later. Host or join, choose a title or
+  vote, then watch in sync. Servers advertising `party_upgrades` support
+  shared bookmarks, personal picks, manual skips for permitted guests,
+  activity notices and a countdown that prepares the next episode. Roku
+  honors the device autoplay setting and confirms a paused first frame
+  because Video exposes no reliable buffered range (decision D-10,
   [`watch-party.md`](watch-party.md)).
 
 Section 5 describes how each of these looks and behaves.
