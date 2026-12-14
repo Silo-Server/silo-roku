@@ -3745,8 +3745,11 @@ no per-build or per-cohort switches (decision D-7 of
   profile covers both), are inferred rather than probed. HEVC levels above
   5.1 are recorded but never counted;
 - audio: AAC and MP3, AC-3 and E-AC-3 when every container passes, FLAC,
-  Opus, and `pcm_s16le` and `pcm_s24le` when their probes pass (one `pcm`
-  answer covers both: `CanDecodeAudio` takes no bit depth). DTS is not
+  and `pcm_s16le` and `pcm_s24le` when their probes pass (one `pcm`
+  answer covers both: `CanDecodeAudio` takes no bit depth). A positive
+  Opus probe establishes no surround support. Roku advertises Opus only
+  with `codec_channel_ceilings_v1`, limiting it to two channels on
+  `original_http` because a 7.1 track can play silently (#163). DTS is not
   claimed until the server matches DTS variants (implementation plan S-8),
   because it would send a DTS-HD MA or DTS:X source as `dts`; DTS 5.1
   passthrough is still probed and names the output context. TrueHD, MLP, and
