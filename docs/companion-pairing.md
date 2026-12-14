@@ -357,6 +357,39 @@ uses, on every server.
   since its key would come from the same UUIDs. Whether `GetRandomUUID()` is
   cryptographically secure is unconfirmed.
 
+### 5.2 Recovery after an interrupted setup
+
+The Roku can finish signing in before the phone sends the optional
+`tvInbox`. If setup stops there or the inbox cannot be saved, the account
+can still play. It cannot receive offers or removal notices through that
+inbox. Starting setup again creates a new pairing and cannot reconnect
+the old account to an inbox.
+
+1. On the phone, remove the old TV pairing from Sync if it appears there.
+   For accounts in Sync, the phone saves the session binding before
+   approval. If the account still belongs to the same join and the phone
+   has permission to end other sessions, it can revoke the matching
+   session even without an inbox. Removing a pairing can affect several
+   accounts signed in during that setup.
+2. Check the account’s sessions on the server while online. If the phone
+   lacks the binding or cannot complete removal, use the account’s session
+   controls to end the old Roku session. Deleting an inbox alone leaves
+   server access active.
+3. On Roku, open **Settings → Accounts**, choose the affected account
+   under its server and confirm **Sign Out**. **Remove Server** signs out
+   every account on that server. If two rows look alike, verify which
+   session expired before choosing a row. Pair again if needed.
+
+### 5.3 Release rollback
+
+Roll back only to a build that reads and preserves Sync records. A build
+from before Sync can rewrite the accounts registry at launch. One save
+can keep the logins while discarding the pairing identifiers, inboxes
+and pending logouts. Upgrading again cannot reconstruct which logins
+came from a phone. If that happened, follow the recovery steps above
+for each affected pairing. Keep manual sign-ins separate even when the
+server and username match.
+
 ## 6. Components
 
 | Piece | Where |
