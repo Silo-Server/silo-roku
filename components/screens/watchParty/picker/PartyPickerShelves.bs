@@ -23,6 +23,11 @@ sub shelvesInit()
     m.shelves.observeField("rowItemFocused", "onShelfFocused")
     title = m.top.findNode("pickerTitle")
     title.setFields({ font: theme.font(theme.textStyle.TAB_LABEL), color: theme.color.WHITE, translation: [theme.size.SIDE_INSET, BAR_TOP], height: BAR_HEIGHT, vertAlign: "center" })
+    m.dismissButton = m.top.findNode("dismissButton")
+    m.hiddenPicks = {}
+    m.hiddenRow = ""
+    m.lastHidden = ""
+    m.hideId = ""
     m.searchButton = m.top.findNode("searchButton")
     m.closeButton = m.top.findNode("closeButton")
     m.searchButton.setFields({ icon: theme.watchPartyArt.SEARCH, text: i18n.text("watchParty.picker.search") })
@@ -32,7 +37,7 @@ sub shelvesInit()
     m.spinner = m.top.findNode("spinner")
     m.spinner.centre = [960, 600]
     ' Each source's cards, as CardContent nodes, and the reads still out.
-    m.sources = { continueTogether: [], watchlist: [], home: [], recentMovies: [], recentSeries: [] }
+    m.sources = { continueTogether: [], hiddenPersonal: {}, watchlist: [], home: [], recentMovies: [], recentSeries: [] }
     m.shelfLoads = {}
     ' Where focus is on the page: "list", "search", or "close"; the card it
     ' was on ({ row, card } IDs); whether the viewer has moved it.
@@ -69,6 +74,9 @@ sub layoutStrip()
     m.closeButton.translation = [endX - m.closeButton.measuredWidth, BAR_TOP + (BAR_HEIGHT - theme.watchParty.BUTTON_HEIGHT) \ 2]
     endX = endX - m.closeButton.measuredWidth - CIRCLE_GAP
     m.searchButton.translation = [endX - m.searchButton.measuredWidth, BAR_TOP + (BAR_HEIGHT - theme.watchParty.BUTTON_HEIGHT) \ 2]
+    if m.dismissButton.visible
+        m.dismissButton.translation = [m.searchButton.translation[0] - CIRCLE_GAP - m.dismissButton.measuredWidth, m.searchButton.translation[1]]
+    end if
 end sub
 
 ' The room's picker output landed: its rows as cards.
@@ -76,20 +84,35 @@ sub shelvesPicker()
     picker = m.state.picker
     if not util.isObject(picker) or util.isTrue(picker.loading) or m.shelfLoads.picker <> true then return
     m.shelfLoads.picker = false
-    m.sources.continueTogether = pickerCards(picker.continueTogether)
+    if type(picker.hiddenPersonal) = "roArray"
+        for each id in picker.hiddenPersonal
+            if util.text(id) <> "" then m.sources.hiddenPersonal[id] = true
+        end for
+    end if
+    m.sources.continueTogether = pickerCards(picker.continueTogether, util.isTrue(picker.shared))
     m.sources.watchlist = pickerCards(picker.watchlistUnion)
     rebuildShelves()
 end sub
 
 ' The picker output's rows ({ item, members, nextUp }) as poster cards.
-function pickerCards(rows as Dynamic) as Object
+function pickerCards(rows as Dynamic, shared = false as Boolean) as Object
     out = []
     if type(rows) <> "roArray" then return out
     ' The picker's items come from the open server; its root-relative
     ' artwork resolves against that server's origin.
     m.copy.origin = partyServerOrigin()
     for each row in rows
-        fields = catalog.cards.fromItem(row.item, catalog.shape.POSTER, m.copy)
+        item = row.item
+        shape = catalog.shape.POSTER
+        if shared
+            if util.text(item.content_id) = "" or m.hiddenPicks[item.content_id] = true then continue for
+            shape = catalog.shape.LANDSCAPE
+            item = {}
+            item.Append(row.item)
+            item.position_seconds = row.resumePositionSeconds
+            if not util.isNumber(item.duration_seconds) and util.isNumber(item.runtime) then item.duration_seconds = item.runtime * 60
+        end if
+        fields = catalog.cards.fromItem(item, shape, m.copy)
         if fields <> invalid
             card = CreateObject("roSGNode", "CardContent")
             card.setFields(fields)
@@ -125,7 +148,11 @@ end function
 
 ' The shelves from every source landed so far, focus kept on its card.
 sub rebuildShelves()
-    shelves = watchparty.picker.shelves(m.sources)
+    inputs = {}
+    inputs.Append(m.sources)
+    ' Avoid briefly displaying hidden picks before the room response lands.
+    if util.isTrue(pickerFeatures().partyUpgrades) and m.shelfLoads.picker = true then inputs.home = []
+    shelves = watchparty.picker.shelves(inputs)
     root = CreateObject("roSGNode", "ContentNode")
     sizes = []
     spacings = []
@@ -137,8 +164,9 @@ sub rebuildShelves()
         row = root.createChild("RowContent")
         title = shelf.title
         if shelf.titleKey <> "" then title = i18n.text(shelf.titleKey)
-        geometry = theme.browse.rowLayout(true, m.top.lowTier)
-        row.setFields({ id: shelf.id, title: title, shape: catalog.shape.POSTER, captionStyle: "row", lowTier: m.top.lowTier, cardRing: m.top.lowTier, cardRoom: geometry.room })
+        shape = shelf.cards[0].shape
+        geometry = theme.browse.rowLayout(shape = catalog.shape.POSTER, m.top.lowTier)
+        row.setFields({ id: shelf.id, title: title, shape: shape, captionStyle: "row", lowTier: m.top.lowTier, cardRing: m.top.lowTier, cardRoom: geometry.room })
         for each card in shelf.cards
             ' A card moves from the tree it came in (or the last shelves).
             row.appendChild(card)
@@ -155,6 +183,8 @@ sub rebuildShelves()
     m.empty.visible = not loading and shelves.Count() = 0
     m.shelves.visible = shelves.Count() > 0
     if shelves.Count() = 0
+        m.shelfFocus = invalid
+        refreshHide()
         m.shelves.content = invalid
         if m.shelfZone = "list" then m.shelfZone = "search"
         if currentPage() = "shelves" and m.top.isInFocusChain() then shelvesFocus()
@@ -166,12 +196,13 @@ sub rebuildShelves()
     target = shelfTarget(root)
     ' Until the viewer moves, focus is the first shelf's first card, even
     ' when a shelf that sorts above the focused one arrives later.
-    if target[0] > 0 or target[1] > 0 or not m.shelfMoved
+    if target[0] > 0 or target[1] > 0 or not m.shelfMoved or m.shelfFocus = invalid
         ' The jump's own focus change is not the viewer's move.
         row = root.getChild(target[0])
         if row <> invalid and row.getChild(target[1]) <> invalid then m.shelfFocus = { row: row.id, card: row.getChild(target[1]).id }
         m.shelves.jumpToRowItem = target
     end if
+    refreshHide()
     if not m.shelfMoved and m.shelfZone <> "list"
         ' Cards that arrive before the viewer moved take focus, as on tvOS.
         m.shelfZone = "list"
@@ -204,6 +235,58 @@ sub onShelfFocused()
     if card = invalid then return
     if m.shelfFocus <> invalid and (m.shelfFocus.row <> row.id or m.shelfFocus.card <> card.id) and m.shelves.hasFocus() then m.shelfMoved = true
     m.shelfFocus = { row: row.id, card: card.id }
+    refreshHide()
+end sub
+
+sub refreshHide()
+    m.hideId = ""
+    if util.isTrue(pickerFeatures().partyUpgrades) and util.isObject(m.state.picker) and m.shelfFocus <> invalid
+        if m.shelfFocus.row = "personal" or (m.shelfFocus.row = "together" and util.isTrue(m.state.picker.shared)) then m.hideId = m.shelfFocus.card
+    end if
+    if m.lastHidden <> ""
+        m.dismissButton.text = i18n.text("watchParty.next.undo")
+    else
+        m.dismissButton.text = i18n.text("watchParty.next.hide")
+    end if
+    m.dismissButton.visible = m.lastHidden <> "" or m.hideId <> ""
+    layoutStrip()
+end sub
+
+' The star key opens the visible action. A second press of OK confirms it.
+' Undo remains available even when the last card disappeared.
+sub toggleHidden()
+    if not m.dismissButton.visible then return
+    hiding = m.lastHidden = ""
+    id = m.lastHidden
+    if hiding then id = m.hideId
+    if id = "" then return
+    if not util.isObject(m.state.connection) or m.state.connection.state <> "connected"
+        speak(i18n.text("watchParty.connection.reconnecting"))
+        return
+    end if
+    if hiding then m.hiddenRow = m.shelfFocus.row
+    target = m.hiddenPicks
+    kind = "hideTogether"
+    if m.hiddenRow = "personal"
+        target = m.sources.hiddenPersonal
+        kind = "hidePersonal"
+    end if
+    partySend({ kind: kind, contentId: id, hidden: hiding })
+    if hiding
+        target[id] = true
+        m.lastHidden = id
+        m.shelfFocus = invalid
+        speak(i18n.text("watchParty.next.hidden") + ". " + i18n.text("watchParty.next.undo"))
+    else
+        target.Delete(id)
+        m.lastHidden = ""
+        m.shelfFocus = { row: m.hiddenRow, card: id }
+    end if
+    m.shelfMoved = true
+    m.shelfZone = "list"
+    if m.hiddenRow = "together" then m.sources.continueTogether = pickerCards(m.state.picker.continueTogether, true)
+    rebuildShelves()
+    if hiding then moveStrip("dismiss")
 end sub
 
 sub onShelfSelected()
@@ -227,6 +310,7 @@ end sub
 
 sub restyleStrip()
     here = currentPage() = "shelves" and m.top.isInFocusChain()
+    m.dismissButton.highlighted = here and m.shelfZone = "dismiss"
     m.searchButton.highlighted = here and m.shelfZone = "search"
     m.closeButton.highlighted = here and m.shelfZone = "close"
     layoutStrip()
@@ -236,23 +320,34 @@ end sub
 ' shelves; Left and Right move between Search and Close.
 function shelvesKey(key as String) as Boolean
     if m.shelfZone = "list"
-        if key = "up"
+        if key = "options" and m.dismissButton.visible
+            m.shelfMoved = true
+            moveStrip("dismiss")
+        else if key = "up"
             m.shelfMoved = true
             moveStrip("search")
         end if
         return true
     end if
     if key = "OK"
-        if m.shelfZone = "search"
+        if m.shelfZone = "dismiss"
+            toggleHidden()
+        else if m.shelfZone = "search"
             pushPage("search")
         else
             m.top.closed = true
         end if
+    else if key = "left" and m.shelfZone = "search" and m.dismissButton.visible
+        moveStrip("dismiss")
+    else if key = "right" and m.shelfZone = "dismiss"
+        moveStrip("search")
     else if key = "left" and m.shelfZone = "close"
         moveStrip("search")
     else if key = "right" and m.shelfZone = "search"
         moveStrip("close")
     else if key = "down" and m.shelves.content <> invalid
+        m.lastHidden = ""
+        refreshHide()
         m.shelfMoved = true
         m.shelfZone = "list"
         shelvesFocus()
@@ -263,6 +358,7 @@ end function
 sub moveStrip(zone as String)
     m.shelfZone = zone
     shelvesFocus()
+    if zone = "dismiss" then speak(m.dismissButton.text)
     if zone = "search" then speak(m.searchButton.text)
     if zone = "close" then speak(m.closeButton.text)
 end sub

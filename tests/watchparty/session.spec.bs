@@ -97,17 +97,18 @@ namespace tests
             end for
         end sub
 
-        sub supported(h as Object)
+        sub supported(h as Object, upgrades = false as Boolean)
             m.command(h, { kind: "checkSupport" })
             caps = tests.party.fixture("capabilities")
             caps.allowed = true
+            caps.party_upgrades = upgrades
             m.respond(h, "/watch-together/capabilities", 200, caps)
             m.respond(h, "/playback/capabilities", 200, tests.party.fixture("playback_capabilities"))
         end sub
 
         ' Joins room_http's room and opens its socket.
-        sub joined(h as Object)
-            m.supported(h)
+        sub joined(h as Object, upgrades = false as Boolean)
+            m.supported(h, upgrades)
             m.command(h, { kind: "join", code: "k7pq-2m4x", tag: "t1" })
             m.respond(h, "/watch-together/join", 200, tests.party.fixture("room_http"))
             m.respond(h, "/rooms/9f3c1a52-3c4e-4f7b-9a0e-6b2d8c1e7a10", 200, tests.party.fixture("room_http"), "GET")
@@ -676,6 +677,135 @@ namespace tests
             m.assertEqual(m.published(h, "notice").Count(), notices + 1)
         end sub
 
+
+        @describe("continuous playback")
+
+        @it("opts in on the socket and sends only a current host countdown action")
+        sub _()
+            h = m.harness()
+            m.joined(h, true)
+            m.assertEqual(m.sent(h, "party_features"), [{ type: "party_features", preparation: true }])
+            raw = tests.party.fixture("room_http").room
+            raw.playback_state = "waiting"
+            raw.anchor_position_seconds = 0
+            raw.up_next = { transition_id: "t1", starts_at: watchparty.time.formatMs(m.wall() + 10000), ready_count: 1, participant_count: 2 }
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.command(h, { kind: "advanceAction", transitionId: "old", action: "cancel" })
+            m.command(h, { kind: "advanceAction", transitionId: "t1", action: "play_now" })
+            m.assertEqual(m.sent(h, "advance_action"), [{ type: "advance_action", transition_id: "t1", action: "play_now" }])
+            m.assertEqual(h.published.sync.upNext.readyCount, 1)
+            m.assertFalse(h.published.sync.canSeek)
+            m.assertFalse(h.published.sync.canPlayPause)
+            h.s.party.clock.samples = [{ rtt: 12, offset: 0 }]
+            m.advance(h, 1000)
+            m.assertEqual(h.published.sync.upNext.seconds, 9)
+            m.advance(h, 10000)
+            m.assertEqual(h.published.sync.upNext.seconds, 0)
+            m.assertEqual(m.sent(h, "transport_request"), [], "the countdown never starts the local player")
+        end sub
+
+        @it("opens the picker after Change title only when the cancellation reaches the lobby")
+        sub _()
+            h = m.harness()
+            m.joined(h, true)
+            raw = tests.party.fixture("room_http").room
+            raw.playback_state = "waiting"
+            raw.up_next = { transition_id: "next", starts_at: watchparty.time.formatMs(m.wall() + 10000) }
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.command(h, { kind: "advanceAction", transitionId: "next", action: "cancel", chooseInstead: true })
+            m.assertEqual(m.sent(h, "advance_action"), [{ type: "advance_action", transition_id: "next", action: "cancel" }])
+            m.assertInvalid(h.published.sync.chooseInstead)
+            raw.phase = "lobby"
+            raw.playback_state = "idle"
+            raw.selection_revision = raw.selection_revision + 1
+            raw.Delete("up_next")
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.assertEqual(h.published.sync.chooseInstead, raw.selection_revision)
+            m.command(h, { kind: "picker" })
+            m.assertInvalid(h.published.sync.chooseInstead)
+        end sub
+
+        @it("uses adopted seek grants, revokes them and leaves legacy play-pause grants alone")
+        sub _()
+            h = m.harness()
+            m.joined(h, true)
+            raw = tests.party.fixture("room_http").room
+            raw.self_role = "guest"
+            raw.self_can_manage_room = false
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.assertFalse(h.published.sync.canSeek)
+            raw.self_can_seek = true
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.assertTrue(h.published.sync.canSeek)
+            raw.self_can_seek = false
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.assertFalse(h.published.sync.canSeek)
+            m.command(h, { kind: "autoAdvance", enabled: false })
+            m.assertEqual(m.sent(h, "party_options"), [])
+        end sub
+
+        @it("renders the actor of a committed action once and drops unknown events")
+        sub _()
+            h = m.harness()
+            m.joined(h, true)
+            m.snapshot(h)
+            event = { type: "room_activity", event_id: "e1", actor_name: "Eli", action: "seek", position_seconds: 1122 }
+            m.frame(h, FormatJson(event))
+            m.frame(h, FormatJson(event))
+            event.action = "correction"
+            event.event_id = "e2"
+            m.frame(h, FormatJson(event))
+            notices = m.published(h, "notice")
+            m.assertEqual(notices.Count(), 1)
+            m.assertEqual(notices[0].key, "watchParty.activity.seek")
+            m.assertEqual(notices[0].values.name, "Eli")
+            m.assertEqual(notices[0].values.time, "18:42")
+        end sub
+
+        @it("honors an empty shared history instead of showing inferred overlaps")
+        sub _()
+            h = m.harness()
+            m.joined(h, true)
+            m.command(h, { kind: "picker" })
+            m.respond(h, "/picker", 200, { shared_history: [], continue_together: [{ item: { content_id: "other" } }] })
+            m.assertEqual(h.published.picker.continueTogether, [])
+            m.command(h, { kind: "hideTogether", contentId: "movie:foo", hidden: true })
+            m.assertEqual(m.sent(h, "hide_together"), [{ type: "hide_together", content_id: "movie:foo", hidden: true }])
+        end sub
+
+        @it("confirms the current prepared session and keeps a private dismissal out of shared history")
+        sub _()
+            h = m.harness()
+            h.s.deviceAutoplay = false
+            m.joined(h, true)
+            m.assertEqual(m.sent(h, "party_features"), [{ type: "party_features", preparation: false }])
+            raw = tests.party.fixture("room_http").room
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.command(h, { kind: "partyStarted", sessionId: raw.attached_session_id, revision: raw.selection_revision - 1 })
+            m.command(h, { kind: "partyStarted", sessionId: raw.attached_session_id, revision: raw.selection_revision })
+            m.assertEqual(m.sent(h, "party_started"), [{ type: "party_started", session_id: raw.attached_session_id }])
+            m.command(h, { kind: "hidePersonal", contentId: "episode:2", hidden: false })
+            m.assertEqual(m.sent(h, "hide_personal"), [{ type: "hide_personal", content_id: "episode:2", hidden: false }])
+            m.assertEqual(m.sent(h, "hide_together"), [])
+        end sub
+
+        @it("atomically updates the explicit seek grant and resumes the staged bookmark")
+        sub _()
+            h = m.harness()
+            m.joined(h, true)
+            raw = tests.party.fixture("room_http").room
+            raw.phase = "lobby"
+            raw.playback_state = "idle"
+            raw.resume_position_seconds = 31.5
+            raw.selection_mode = "host_pick"
+            m.frame(h, FormatJson({ type: "snapshot", room: raw }))
+            m.command(h, { kind: "policy", policy: "guest_play_pause" })
+            m.command(h, { kind: "autoAdvance", enabled: false })
+            m.assertEqual(m.sent(h, "party_options"), [{ type: "party_options", guest_control_policy: "guest_play_pause", guests_can_seek: true }, { type: "party_options", auto_advance: false }])
+            m.command(h, { kind: "resume", contentId: "episode:old" })
+            m.command(h, { kind: "resume", contentId: raw.selected_content_id })
+            m.assertEqual(m.sent(h, "party_start"), [{ type: "party_start", resume: true }])
+        end sub
     end class
 
 end namespace
