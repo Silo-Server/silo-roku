@@ -772,9 +772,15 @@ their existing HD/FHD assets.
     - Avatar appears when the profile list reports `farm_avatars_supported: true`.
       If that request fails, Try again reloads the list without clearing
       the form. A successful response without the flag hides the row.
-      Choose Animals, Farmers, Harvest, Buildings or Machines with OK, then
-      move down to the pictures. OK previews a picture and marks it with a
-      check. OK again clears it. Changing categories keeps the selection.
+      New Profile requests `GET /api/v2/profiles/avatar-catalog` with account
+      authentication and the applied language tag in `locale`. It displays
+      categories and pictures in server order with the labels the server
+      supplies. An unavailable, empty or malformed catalog falls back to the
+      original 40 presets. Pictures load from the current server under its
+      base path at `/profile-avatars/farm-<id>.png`.
+      Choose a category with OK, then move down to the pictures. OK previews
+      a picture and marks it with a check. OK again clears it. Changing
+      categories keeps the selection.
       A selection sends `avatar: "preset:farm-<id>"` when creating the profile.
       Otherwise the request omits `avatar`.
     - Name: a first-run field, "Profile name", typed with the Roku keyboard,
@@ -3507,7 +3513,8 @@ The first release consumes:
   player (section 5.7);
 - `GET /api/v2/recommendations/discover` for the For You tab's rows, and
   `GET /api/v2/calendar` for the Calendar tab's week (section 5.10);
-- `POST /api/v2/profiles` to create a profile as the household's primary
+- `GET /api/v2/profiles/avatar-catalog` for the localized farm pictures,
+  `POST /api/v2/profiles` to create a profile as the household's primary
   profile, and `GET /api/v2/user/libraries` without profile headers for the
   libraries a child profile may be given (sections 5.4 and 7.3);
 - `GET /api/v2/catalog/themes/capabilities` for whether theme music plays,
