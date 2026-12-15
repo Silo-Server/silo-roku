@@ -217,9 +217,12 @@ Platform:
   playback, launches titles, and hands off its profile
   ([`silocontrol.md`](silocontrol.md)), on in every build since 2026-10-25
   (decision D-7, section 15);
-- Watch Party at tvOS parity: hosting and joining rooms, host-pick and
-  vote rooms, the party picker, and playback in step with the room, on
-  Roku OS 16 or later, on in every build (decision D-10,
+- Watch Party on Roku OS 16 or later. Host or join, choose a title or
+  vote, then watch in sync. Servers advertising `party_upgrades` support
+  shared bookmarks, personal picks, manual skips for permitted guests,
+  activity notices and a countdown that prepares the next episode. Roku
+  honors the device autoplay setting and confirms a paused first frame
+  because Video exposes no reliable buffered range (decision D-10,
   [`watch-party.md`](watch-party.md)).
 
 Section 5 describes how each of these looks and behaves.
@@ -774,9 +777,15 @@ their existing HD/FHD assets.
     - Avatar appears when the profile list reports `farm_avatars_supported: true`.
       If that request fails, Try again reloads the list without clearing
       the form. A successful response without the flag hides the row.
-      Choose Animals, Farmers, Harvest, Buildings or Machines with OK, then
-      move down to the pictures. OK previews a picture and marks it with a
-      check. OK again clears it. Changing categories keeps the selection.
+      New Profile requests `GET /api/v2/profiles/avatar-catalog` with account
+      authentication and the applied language tag in `locale`. It displays
+      categories and pictures in server order with the labels the server
+      supplies. An unavailable, empty or malformed catalog falls back to the
+      original 40 presets. Pictures load from the current server under its
+      base path at `/profile-avatars/farm-<id>.png`.
+      Choose a category with OK, then move down to the pictures. OK previews
+      a picture and marks it with a check. OK again clears it. Changing
+      categories keeps the selection.
       A selection sends `avatar: "preset:farm-<id>"` when creating the profile.
       Otherwise the request omits `avatar`.
     - Name: a first-run field, "Profile name", typed with the Roku keyboard,
@@ -2383,7 +2392,7 @@ Subtitles tab (criterion 4.8).
   and sends it as `start_position`; Play on a saved position of 30 seconds or
   less starts there too, as both existing apps do. With no saved position, or
   one within 5 seconds of the end, the start omits `start_position`.
-- **Starts on a growing copy remux.** Roku treats a copy remux's playlist
+- **Starts on a copy remux.** Roku treats a copy remux's playlist
   that is still growing (`EVENT`, no `ENDLIST`) as live and ignores its
   `#EXT-X-START`. It joins at the start of the segment holding the smaller
   of two points: the listed duration less a hold-back (18 s, or three
@@ -2403,8 +2412,8 @@ Subtitles tab (criterion 4.8).
   starts at segment 0 (spike A5).
 
   Roku does honour a `PlayStart` of 10 s or more at its segment once the
-  playlist reaches past it. So a `seek_reanchor` on a copy remux to a
-  target of 10 s or more asks for its stream 10 s before the target,
+  playlist reaches past it. So a `seek_reanchor` on a growing copy remux
+  to a target of 10 s or more asks for its stream 10 s before the target,
   starts the load at the target, and assigns the content 1.5 s after the
   plan's answer with the node stopped (W0-2 again: 14 of 14 within 1.06 s
   of the target, the segment's start at or before it). The join cap holds
@@ -2418,28 +2427,41 @@ Subtitles tab (criterion 4.8).
   would be joined up to 10 s past it. A `seek_reanchor` to 0 starts the
   load at 0.
 
-  When Roku starts a copy remux's start or reload more than 3 seconds past
-  its start, the player reanchors there with the lead-in, once, when the
-  start is 10 s or more in. On a growing copy remux whose start is under
-  10 s, a lead-in load's included, it logs the late start and plays on,
-  with no reanchor and no seek back, since neither can land. The one
-  exception is a load whose stream starts past 0 and that plays more than
-  3 s past 10 s, such as a resume 8 s in on a stream from its 8 s keyframe
-  that Roku joined 8 s in, at 16 s: it reanchors once, and the stream from
-  0 lands about 10 s in. Another HLS
-  load is sought back there once, and a lead-in load Roku opened more
-  than 3 seconds short of its start is sought forward to it once. Each
-  seek logs whether it landed within 3 seconds of the start, from the
-  first position once the node plays again after the seek's rebuffering,
-  or 3 seconds after the seek (Roku reports position 0 while it
-  rebuffers, run 10). These seeks are not the viewer's: playback does not
-  count as seeking meanwhile, and a seek the viewer makes replaces them.
-  Roku does not honour `#EXT-X-START` on a growing playlist (A1), so the
-  complete playlist is the server's fix. A Watch Party's correction reload on a
-  copy remux asks for no lead-in and checks no start: it aims ahead of the
-  room and holds wherever Roku opens it (watch-party.md section 7.5),
-  since on production the lead-in opened at the stream's origin (section
-  9.6).
+  **Complete copy playlists.** The server reports `can_seek_anywhere` for
+  a complete copy from the start. A resume has a seek window from the
+  stream origin to the playlist end. When another track outlasts the video
+  by more than a segment, a copy from the start has a window from zero to
+  the playlist end. Roku seeks locally inside the window and asks for the
+  exact target outside it. It corrects late starts with a local seek.
+  Watch Party uses corrections in place only for unrestricted copies
+  (watch-party.md section 7.5).
+
+  An older server or a copy without a plan leaves the window end out and
+  sets `can_seek_anywhere` to false. The current playlist determines
+  whether Roku asks for a lead-in. If the new playlist is complete, Roku
+  skips the hold. If it grows, Roku still checks for a late start.
+
+  When Roku starts a growing copy remux's start or reload more than 3
+  seconds past its start, the player reanchors there with the lead-in,
+  once, when the start is 10 s or more in. On a growing copy remux whose
+  start is under 10 s, a lead-in load's included, it logs the late start
+  and plays on, with no reanchor and no seek back, since neither can land.
+  The one exception is a load whose stream starts past 0 and that plays
+  more than 3 s past 10 s, such as a resume 8 s in on a stream from its 8
+  s keyframe that Roku joined 8 s in, at 16 s: it reanchors once, and the
+  stream from 0 lands about 10 s in. Another HLS load is sought back there
+  once, and a lead-in load Roku opened more than 3 seconds short of its
+  start is sought forward to it once. Each seek logs whether it landed
+  within 3 seconds of the start, from the first position once the node
+  plays again after the seek's rebuffering, or 3 seconds after the seek
+  (Roku reports position 0 while it rebuffers, run 10). These seeks are
+  not the viewer's: playback does not count as seeking meanwhile, and a
+  seek the viewer makes replaces them. Roku does not honour `#EXT-X-START`
+  on a growing playlist (A1), so the complete playlist is the server's
+  fix. A Watch Party's correction reload on a growing copy remux asks for
+  no lead-in and checks no start: it aims ahead of the room and holds
+  wherever Roku opens it (watch-party.md section 7.5), since on production
+  the lead-in opened at the stream's origin (section 9.6).
 - **Waiting and errors.** The spinner shows while the player buffers, and
   the Reconnecting card while recovery (section 9.6) runs. A failure shows,
   centred, a 40 px warning triangle in `#B00020`, the message in 26 px
@@ -3161,7 +3183,8 @@ including an older server's 404, goes on:
    until Show a new code; failures back off from the interval to 30 s, and a
    streak of 10 s (getting a code) or 30 s (polling) shows "Can't reach", 60 s
    of 429s "Too many sign-in attempts", while retrying goes on. The code goes
-   on under the Companion screen, whose phone confirms this code
+   on under the Companion screen. A v1 phone confirms this code and
+   a v2 phone starts a separate bound approval
    ([`companion-pairing.md`](companion-pairing.md) section 5). A password
    sign-in stops the polling while it runs and withdraws the code when it
    succeeds; leaving the screen, Change server, or a new code withdraws the
@@ -3179,8 +3202,9 @@ including an older server's 404, goes on:
 4. `GET /api/v2/account/me` validates a restored session.
 5. `POST /api/v2/auth/refresh` rotates both tokens through the centralized
    single-flight coordinator.
-6. Logout calls `POST /api/v2/auth/logout` when reachable and then clears all
-   local credentials regardless of the network result.
+6. Sign out removes local access and calls `POST /api/v2/auth/logout` when
+   reachable. A Sync removal keeps a pending logout until the server
+   confirms the session ended (section 7.5).
 
 Every sign-in sends `X-Silo-Device-Id`, `X-Silo-Device-Name`, and
 `X-Silo-Device-Platform: roku`, so the session appears correctly in the
@@ -3190,14 +3214,15 @@ Roku certification criterion 2.2 requires on-device authentication and
 prohibits off-device sign-in or activation, and Roku's rendezvous-linking
 page says "Only TVE apps may use rendezvous linking". By the project
 owner's decision of 2026-10-29, sign-in with a code (`/api/v2/auth/device/*`)
-leads sign-in in every build anyway, so the Roku matches tvOS; the owner
-accepts that this may fail criterion 2.2 at submission. Browser-based OAuth
+is available in every build. Setup opens with the phone option, and the
+sign-in screen opens with password entry when the server offers it.
+Roku's ruling on criterion 2.2 is still pending. Browser-based OAuth
 sign-in stays excluded. Profile handoff reuses the device login for a
 temporary session; it is on in every build by the project owner's decision
 of 2026-10-25, before Roku confirms it
 ([`silocontrol.md`](silocontrol.md) section 2.3). Companion sign-in, where
-a phone on the network signs a new Roku in with a device login it
-approves, ships in every build too
+a phone approves a device login over discovery, direct QR or the pairing
+relay, ships in every build too
 ([`companion-pairing.md`](companion-pairing.md) section 1). When a password
 sign-in, the code on screen, and a companion approval overlap, the first to
 finish keeps the session: the others' tokens are dropped, and open device
@@ -3208,8 +3233,8 @@ one left behind, and its active account with its tokens, profile tokens,
 and remembered profile. Switching back restores that account after
 `system/info` confirms the origin again, with no new login. Credentials
 go only to the active account's server with screens' requests; a saved
-account's are sent only to end its session or list its profiles, and only
-to an origin `system/info` confirmed in this run. Removing a saved server
+account's credentials can also renew or end its session, list its profiles
+and verify a shared profile PIN on its own confirmed server. Removing a saved server
 signs out of every account on it; each session ends on its server only
 when this run confirmed that origin, otherwise its tokens are just
 forgotten here.
@@ -3332,6 +3357,14 @@ Past the budget, the least recently used accounts lose their profile lists,
 then their sessions (they stay, needing to sign in again), then go. At most
 eight servers and twelve accounts are kept.
 
+With a saved pairing or Sync inbox, Roku preserves all saved sessions,
+paired profiles and queued work. Before refreshing an account, it checks
+that two replacement tokens of 4,096 bytes each would fit for that account
+and each renewal in progress. When space runs low, Roku delays renewal.
+A viewer may need to remove an unused account to free space.
+Password, demo, device and phone sign-ins commit the account and selection
+together before reporting success. The active viewer survives a failed save.
+
 The same 21 KB section includes `sync`, with relay settings, each inbox’s
 store URL, key, reader token, cursor, counters, four unused secrets and
 pending actions. A note stores its IV and sequence for an identical retry.
@@ -3357,6 +3390,7 @@ the account and server. Accept starts verification. Decline permanently
 rejects that invitation. Later and Back defer it until wake or launch.
 An incoming offer leaves focus and playback alone. If a viewer is signed
 in when approval arrives, Roku saves the new login in Change Account.
+The picker and Change Account update as accounts and profiles arrive.
 The viewer chooses when to switch. When the last login has expired,
 accepting an invitation opens the new login through normal profile selection.
 The TV rechecks the inbox before redemption and retries failed reads while
@@ -3547,7 +3581,8 @@ The first release consumes:
   player (section 5.7);
 - `GET /api/v2/recommendations/discover` for the For You tab's rows, and
   `GET /api/v2/calendar` for the Calendar tab's week (section 5.10);
-- `POST /api/v2/profiles` to create a profile as the household's primary
+- `GET /api/v2/profiles/avatar-catalog` for the localized farm pictures,
+  `POST /api/v2/profiles` to create a profile as the household's primary
   profile, and `GET /api/v2/user/libraries` without profile headers for the
   libraries a child profile may be given (sections 5.4 and 7.3);
 - `GET /api/v2/catalog/themes/capabilities` for whether theme music plays,
@@ -3743,8 +3778,11 @@ no per-build or per-cohort switches (decision D-7 of
   profile covers both), are inferred rather than probed. HEVC levels above
   5.1 are recorded but never counted;
 - audio: AAC and MP3, AC-3 and E-AC-3 when every container passes, FLAC,
-  Opus, and `pcm_s16le` and `pcm_s24le` when their probes pass (one `pcm`
-  answer covers both: `CanDecodeAudio` takes no bit depth). DTS is not
+  and `pcm_s16le` and `pcm_s24le` when their probes pass (one `pcm`
+  answer covers both: `CanDecodeAudio` takes no bit depth). A positive
+  Opus probe establishes no surround support. Roku advertises Opus only
+  with `codec_channel_ceilings_v1`, limiting it to two channels on
+  `original_http` because a 7.1 track can play silently (#163). DTS is not
   claimed until the server matches DTS variants (implementation plan S-8),
   because it would send a DTS-HD MA or DTS:X source as `dts`; DTS 5.1
   passthrough is still probed and names the output context. TrueHD, MLP, and
@@ -3865,9 +3903,10 @@ credential:
 A renewal refreshes the token through the single-flight coordinator and
 reloads the current plan at the current position, or sends a
 `seek_reanchor` there when the timeline does not allow a local reload (a
-copy remux) or the credential is a proxy's path token. It excludes no route,
+copy remux on a growing playlist, or outside a complete one's window) or
+the credential is a proxy's path token. It excludes no route,
 is not the plan's one transport reopen, and its rebuffering is not a stall
-for Auto quality (section 9.7). On a copy remux the reanchor is the
+for Auto quality (section 9.7). On a growing copy remux the reanchor is the
 lead-in one (section 5.7): its stream starts 10 s before the position and
 the load at the position's segment. A local reload of the playing
 remux's own playlist is not used instead: Roku's start on a playlist that
@@ -4787,8 +4826,12 @@ Questions for Roku before public submission:
 - Never follow an HTTPS-to-HTTP downgrade as an automatic recovery action.
 - Do not log or display credentials, tokens, PINs, signed query strings,
   media URLs, or complete authenticated response bodies.
-- Sign-out and server changes clear tokens, profile state, and cached personal
-  metadata. Sign-out clears credentials even when the server is offline.
+- Server changes keep saved logins and clear the active viewer's cache.
+  Sign out ends local access even when the server is offline. A Sync
+  removal retains credentials solely to complete the queued logout.
+- The pairing relay and inbox store receive sealed messages and credentials
+  for their own service. Keep server sessions on their issuing servers.
+  Discovery uses plain TCP as described in `companion-pairing.md`.
 - Do not use the Roku serial number, advertising identifier, or household
   account identity as Silo's installation ID.
 - Do not add analytics, crash reporting, advertising, or third-party tracking
@@ -5155,7 +5198,7 @@ allowlist. The following follow-ups are tracked with the server:
 | Public Store or beta-first | Beta-first | Roku policy answers and household testing |
 | Plain LAN HTTP | Allow after the "Connect without encryption?" confirmation | Roku reviewer answer |
 | Password-less (OAuth-only) servers | Explain and stop; no browser sign-in | None; confirm product copy |
-| Device-code sign-in | Leads sign-in in every build, as on tvOS (owner, 2026-10-29; section 7.2) | Roku's ruling on criterion 2.2 at submission: Roku allows rendezvous linking only in TVE apps |
+| Device-code sign-in | Setup leads with phone pairing. Password entry leads on the sign-in screen when available (section 7.2) | Roku's ruling on criterion 2.2 at submission: Roku allows rendezvous linking only in TVE apps |
 | Reviewer test server | Required; owner not yet assigned | An owner and a host |
 | Media authentication | `HttpHeaders` on the `ContentNode` | Milestone 0 header test |
 | Side-loaded subtitles | Advertised (`sidecar_text`); each sidecar is downloaded and shown as a local SRT track (section 9.7) | Section 12.5 matrix on the cohorts other than the Roku TV |

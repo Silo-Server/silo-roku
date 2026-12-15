@@ -15,27 +15,25 @@
 
 Silo for Roku is an app for watching your own movies and TV from a Silo
 server. Silo is self-hosted: you, or someone you trust, run the server, and
-you type its address into the app.
+you can choose it using a phone or enter its address with the remote.
 
-- The app sends your sign-in details, what you browse and search for, and
-  what you watch **only to the Silo server you entered** (or the public Silo
-  demo server at `https://demo.siloserver.org` if you choose **Try the demo**),
-  and to the media and image hosts that server tells it to use.
-- While the server setup screen is open, the app listens for Silo servers
+- The Silo server you choose receives your sign-in details, what you browse
+  and search for, and what you watch. **Try the demo** connects to the public
+  demo server at `https://demo.siloserver.org`. The app can request video
+  and images from hosts the server names.
+- While the server address form is open, the app listens for Silo servers
   advertised on your local Wi‑Fi network (`_silo._tcp.local`) and makes
   unauthenticated identity and server-name checks only to private/link-local
-  IPv4 addresses on your LAN before you pick a server; it sends no account
+  IPv4 addresses on your LAN before you pick a server. It sends no account
   credentials during discovery.
-- The app sends nothing to the Silo project, to [the publisher], or to any
-  other company, except when you choose **Try the demo** (which signs in to the
-  shared demo account on `https://demo.siloserver.org` with an ordinary session
-  that lasts until you sign out or it expires) or choose to send a diagnostics
-  report (see "To Silo Diagnostics" below). It contains no analytics,
-  advertising, or tracking software, and it never sends a report on its own.
-- On the Roku device the app keeps the addresses of the servers you saved, a
-  random installation ID, and the sign-in tokens each server issued. It never stores your
-  password or PIN. Signing out removes the tokens at once, even when the
-  server cannot be reached.
+- The setup and sign-in screens contact a pairing relay to make the QR
+  available. With Sync enabled, the TV also checks an inbox for invitations
+  and removals. See “Phone setup and Sync” below.
+- The app contains no analytics, advertising or tracking software. It sends
+  diagnostic reports only when you choose to send one.
+- The TV stores logins, saved server addresses, profiles and pairing data.
+  It never saves your password or PIN. A remote removal ends access on the
+  TV and can leave a pending request to sign out on the server.
 
 ## Who handles your data
 
@@ -46,22 +44,25 @@ you type its address into the app.
   handle data. This policy covers only what the Roku app does.
 - **Roku** runs the device and its operating system. Roku's own collection is
   covered by Roku's privacy policy, not this one (see "Roku" below).
-- **The publisher** of this app receives no data from it, except a
-  diagnostics report you choose to send, which the Silo project receives
-  through Silo Diagnostics.
+- **The pairing relay and Sync store operators** handle the encrypted
+  messages described below. The Silo project provides the default relay
+  and store. Your setup can use other operators.
+- **Silo Diagnostics** receives reports that you choose to send.
 
 ## What the app stores on your Roku
 
 The app keeps its sign-ins in Roku's registry, readable only by apps signed
-with this app's developer key: one area for the server in use and one for
-the other servers you saved. They hold:
+with this app's developer key. One area holds device settings and another
+holds saved accounts and Sync data.
 
 | Item | Why |
 | --- | --- |
-| The Silo server address you entered, and the server's name once the app has read it | To connect to it at each launch, and to name it in the server list |
-| Up to seven other Silo servers you saved, each with the same items as the server in use (its address and name, account identifier, tokens, remembered profile, and profile tokens) and when you last used it | To switch back to one without signing in again. Its tokens are sent only to that server: once it is the server in use again, or, when you remove it, to end its session there if the app reached that server since it was opened |
+| The Silo server address you chose, and the server's name once the app has read it | To connect to it at each launch, and to name it in the server list |
+| Up to seven other Silo servers you saved, each with the same items as the server in use (its address and name, account identifier, tokens, remembered profile, and profile tokens) and when you last used it | To switch back to one without signing in again. A paired server can also receive requests to list profiles, renew its login, verify a profile PIN or end its session |
 | An installation ID: a random identifier the app makes once on this device | Your server lists this device as one of your signed-in devices with it. It is not the Roku serial number, the Roku advertising ID, or your Roku account |
-| Your Silo account's identifier (not your username) | To reopen the right profile after you sign in again |
+| Your account identifier, username and saved profiles, including names and profile identifiers | To show the account list and profile picker and recognize a shared profile |
+| A separate random identifier for each TV pairing, server and account references, and the time the account joined | To distinguish a phone pairing from other logins and apply removals to the right account |
+| Relay settings, inbox address, keys, spare approval secrets, pending invitations and removal records | To read and respond to invitations and resume work after a restart |
 | The access and refresh tokens your server issued at sign-in, and when they expire | To keep you signed in |
 | The profile last chosen on this device | To reopen it at launch |
 | Up to six profile tokens your server issued after a correct PIN | So a PIN-locked profile does not ask for its PIN every time |
@@ -72,15 +73,14 @@ Silo installation ID), the IDs and references of the last five reports you
 sent, so you can delete them, and a note of the last unexpected exit you
 already reported or declined.
 
-The app does **not** store your password, your PIN, your username, your
-search history, your watch history, or your settings. Your server keeps your
-watch progress and settings; the app reads them when it needs them.
+The app does **not** store your password or PIN. Your server keeps your watch
+progress and settings.
 
 While it runs, the app also writes short-lived files to the Roku's temporary
 storage: server responses while they download (deleted once read),
 downloaded subtitle files (at most a few, deleted as playback moves on), and
 playback requests in transit. Roku clears this storage when the app exits.
-Artwork, catalog details, and your choices on screen stay in memory only.
+The app keeps the artwork it displays in memory.
 
 The app also keeps a diagnostics log of this launch and the one before it
 in Roku's cache storage (`cachefs:`), at most about 1 MB per launch, so a
@@ -94,16 +94,18 @@ device only in a report you send.
 
 ### To your Silo server
 
-Everything below goes only to the server address you entered:
+Each server receives requests for its own accounts.
 
 - **Setup:** a check of the server's version, sent before any credential.
 - **Sign-in:** your username and password as you type them, and the device
   details below. The PIN of a PIN-locked profile is sent to the server to be
-  checked and is never kept.
+  checked and is never kept. When you select a shared profile, each paired
+  server with a matching protected profile can receive that PIN once to
+  check it for its own account.
 - **With every request:** the app's name ("Silo Roku"), version, build, and
   release channel. Signed-in requests also carry your sign-in token, the
-  chosen profile and its PIN token, the installation ID, the device platform
-  ("roku"), and the device name, which is the Roku model's name (for example
+  chosen profile and its PIN token, the installation or pairing ID, the
+  device platform ("roku"), and the Roku model's name (for example
   "Roku Ultra"), not a name you gave the device.
 - **Browsing and searching:** what you open and the words you search for.
   When you start the app from a Roku link to a title, the link's title ID is
@@ -125,7 +127,28 @@ Everything below goes only to the server address you entered:
     a failed stream, and a playback error.
 - **Signing out:** a request to end the session on the server.
 
-The app never changes your settings on the server.
+### Phone setup and Sync
+
+While the TV offers setup by phone, it advertises its name and pairing
+details on the local network and contacts the pairing relay. The default
+is `https://pair.siloserver.org`. The setup QR lets the phone and TV encrypt
+their messages, whether they connect directly or through the relay. The
+relay sees connection information such as the IP address and timing.
+The separate nearby discovery method on Roku uses plain TCP. Someone on
+the same network could read those messages, including an inbox key.
+Use the setup QR on a network you do not trust.
+
+A phone can give the TV an inbox on a Sync store, by default
+`https://syncstore.siloserver.org`. The TV checks it at launch and on
+return, and retries pending work. The store receives an inbox identifier,
+proof of access and encrypted messages. It can see connection information.
+Your Silo server sends account tokens directly to the TV. With an ordinary
+HTTP login anyone who can observe that traffic could read the tokens.
+
+A removal applies to that pairing and account. The TV keeps enough session
+information to retry a failed sign-out. Other saved accounts keep their
+own logins. Signing out of one account can leave the inbox on the TV for
+later invitations.
 
 ### To media and image hosts your server names
 
@@ -184,16 +207,14 @@ contains. Choosing Don't Send, or Back, sends nothing.
 
 ### What the app never does
 
-- It contains no analytics, advertising, or tracking software, and sends
-  nothing to the publisher or any third party except a diagnostics report
-  you choose to send.
+- It contains no analytics, advertising or tracking software.
 - It does not read the Roku advertising ID or the device serial number, and it
   uses no Roku billing. During on-device sign-in, Roku's Request for Information
   prompt may ask whether to pre-fill your Roku account email into the sign-in
   form; if you approve it, the address is kept only in memory in the form and
   sent only to the Silo server you choose to sign in to.
 - It attaches your sign-in token and profile details only to requests
-  addressed to the server you entered, never to a proxy node or image host.
+  addressed to the server that issued them.
   Roku follows a server's redirects on its own, so a server set up to
   redirect those requests to another host would pass them on; Silo servers
   are expected not to.
@@ -207,6 +228,7 @@ contains. Choosing Don't Send, or Back, sends nothing.
 | Action | What the app clears | What stays |
 | --- | --- | --- |
 | Sign out | Sign-in tokens, profile PIN tokens, the account identifier, and the remembered profile, even if the server cannot be reached. If a title was playing, the app first waits up to 10 seconds to send its final position with the old sign-in; anything still unsent is discarded, never sent with another sign-in | The server address and the installation ID, so you can sign in again |
+| Removal through Sync | The matching login and its profile proofs stop working on this TV | Other logins, removal history and any outstanding server logout |
 | Change server (once the new server answers) | Nothing is cleared: the old server is kept in the app's saved servers with its sign-in, so you can switch back without signing in again | The installation ID, and every saved server with its sign-in |
 | Remove a saved server | That server's address, sign-in tokens, profile PIN tokens, account identifier, and remembered profile. Removing the server in use also signs it out, as Sign out does | The installation ID and the other saved servers |
 | Switch profile | Nothing is cleared; the new profile becomes the remembered one | Other profiles' PIN tokens for this sign-in |
@@ -253,9 +275,9 @@ policy depends on something not yet confirmed. Paths are repository-relative.
    follows the code; the spec text should be updated.
 2. **The installation ID is never reset.** It survives sign-out and server
    changes (`source/auth/coordinator.bs`, `endSession`; generated once in
-   `components/tasks/ApiTask.bs`), so every server ever configured on the
-   device receives the same `X-Silo-Device-Id`, and two server operators
-   could match their records. Spec sections 7.4 and 11 allow this. Decide
+   `components/tasks/ApiTask.bs`). Manual logins use the same
+   `X-Silo-Device-Id` across servers. Each phone pairing has its own
+   identifier. Operators of servers in one pairing can match that ID. Spec sections 7.4 and 11 allow this. Decide
    whether a server change should make a new one.
 3. **Artwork URLs are not checked.** Spec section 11 says to accept URLs only
    from the configured server and its plans and to reject schemes other than
@@ -323,8 +345,7 @@ policy depends on something not yet confirmed. Paths are repository-relative.
     email and URL, and whether a terms-of-use document exists.
 13. **Diagnostics reports go to a service the Silo project runs**
     (`components/tasks/DiagnosticsTask.bs`, collector
-    `https://diagnostics.siloserver.org`). The "publisher receives no data"
-    statements now carry that exception; confirm who operates Silo
+    `https://diagnostics.siloserver.org`). Confirm who operates Silo
     Diagnostics and name them here. The collector's own retention (30 days)
     and its Access-protected review inbox are described in the
     silo-diagnostics repository, not here.
@@ -337,3 +358,6 @@ policy depends on something not yet confirmed. Paths are repository-relative.
 15. **The diagnostics log uses `cachefs:`**, which Roku shares among apps
     signed with the same developer key and clears on restart or when it
     needs the space (<https://developer.roku.com/docs/developer-program/getting-started/architecture/file-system.md>).
+16. **Confirm the Sync service disclosures.** Check the relay and store
+    operators, retention of connection records, inbox deletion and the
+    current on-device data lifecycle before publishing this draft.

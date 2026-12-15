@@ -38,6 +38,14 @@ relay routes authenticate and encrypt every message. The Roku asks for
 consent before contacting a server, and the phone compares the sign-in
 code and binding before approval.
 
+The selected server sends the account tokens directly to the TV. With an
+ordinary HTTP connection, someone on the network can read those tokens.
+The TV shows and reads the HTTP warning before accepting the address.
+Version 2 requires HTTPS and an available device login service with
+session binding. The server setting for enrolling app keys controls the
+phone’s access to enrollment. Roku receives a device login and does not
+enroll a key. A phone can set up a local login without an inbox.
+
 ## 3. Discovery
 
 The Roku runs the receiver only while one of these screens is current:
@@ -120,7 +128,8 @@ Choose Advanced on the server screen to enter a custom HTTPS relay. Both
 devices must use the same relay for a remote pairing. An unused session
 lasts two minutes, a connected one five. ControlTask honors the remaining
 time the relay reports, advances the mailbox cursor even past discarded
-frames and retries an unanswered send with the same ciphertext. Direct QR
+frames and retries an unanswered send with the same ciphertext. It waits
+for the relay to accept the final `done` reply before ending setup. Direct QR
 and discovery remain available during a relay outage.
 
 Each QR frame uses the shared Sync suite with directional keys from
@@ -230,9 +239,9 @@ one, and a card on the right for each step.
    closes. Consent covers the rest of the session.
 2. **Check the server.** The pushed address goes through the same checks as a
    typed one (spec section 7.1): `GET /api/v2/system/info` with `api_major`
-   2 and, when the server reports it, `request_origin` equal to the address
-   (a server too old to report it is accepted with a warning, decision D-7
-   in [`implementation-assumptions.md`](implementation-assumptions.md)).
+   2 and `request_origin` matching the address. Version 2 requires the
+   reported origin. Only v1 accepts an older server that omits it, with a
+   warning (decision D-7 in [`implementation-assumptions.md`](implementation-assumptions.md)).
    Failing those is `update_required` (an old server) or `unreachable` (no
    answer). When the push names a `serverIdentity`,
    `GET /api/v2/system/identity` must answer with it, else
@@ -312,13 +321,12 @@ finish", with its reason in tvOS's words and a "Not finished" card) with
 Try again (back to waiting for a phone, or after a sign-in, the end of the
 session) until the person acts or the phone pushes again; the phone gets
 `serverResult failed` with the code. On a new step the highlight
-starts on its first button. While waiting, the server screen opens directly on
-on-device address entry (with LAN server discovery and Try the demo) while
-still advertising `_silopair-roku._tcp` in the background, and the sign-in
-screen opens directly on password entry while keeping the device-code loop
-running in the background (showing "Have Silo on your phone? Open it on the
-same Wi‑Fi to sign in this TV." when the viewer opens "Use your phone
-instead", spec section 5.4).
+starts on its first button. First run shows the setup QR and nearby
+instructions. Choose Use the remote to enter an address, find servers
+on the network or try the demo. The TV keeps advertising
+`_silopair-roku._tcp`. The sign-in screen offers password entry first
+when available and polls the server's device code in the background
+when supported (spec section 5.4).
 
 Tokens, device codes, the binding secret, and the poll answer stay inside
 the auth coordinator (`ApiTask`); the receiver and screens see only the

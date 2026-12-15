@@ -212,7 +212,7 @@ namespace api.auth.coordinator
     '     profiles }],
     '     launch: { behavior, asks, chooseAccount, afterSignIn, offer:
     '       invalid | { id, name, hasPin, isChild, avatarUrl } } }
-    ' reason says why the last session ended. deviceId is the installation ID
+    ' reason says why the last session ended. deviceId is the active pairing or installation ID
     ' (X-Silo-Device-Id), which the SiloControl receiver advertises. verification names the open
     ' profile whose token the server refused: it needs its PIN again, and
     ' until then no profile shows as open, so the app returns to the profile
@@ -254,7 +254,7 @@ namespace api.auth.coordinator
         check = currentOriginCheck(state)
         deviceId = state.saved.deviceId
         if state.saved.paired <> invalid and state.saved.accessToken <> "" then deviceId = state.saved.paired.device
-        return { hasSyncWork: hasSyncWork(state), syncDueAt: nextReplenishment(state), syncPrompt: syncView(state), sharedFaces: sharedFaces(state), relay: state.saved.sync.relay, status: status, origin: state.saved.origin, accountId: state.saved.accountId, username: state.saved.username, accountScope: accountScope(state), signInAsked: state.signInAsked, accounts: accountsView(state), rememberedProfileId: state.saved.profileId, maxProfiles: state.saved.maxProfiles, profile: active, verification: state.verification, originStatus: check.status, originProblem: check.problem, reason: state.reason, deviceId: deviceId, borrowed: borrowedView(state), borrowedReason: state.borrowedReason, serverName: state.saved.serverName, servers: serversView(state), launch: { behavior: state.saved.launchBehavior, asks: state.launchAsks, chooseAccount: state.chooseAccount, afterSignIn: state.afterSignIn, offer: state.offer } }
+        return { hasSyncWork: hasSyncWork(state), syncDueAt: nextReplenishment(state), syncPrompt: syncView(state), sharedFaces: sharedFaces(state), sharedProfilesMissing: sharedProfilesMissing(state), relay: state.saved.sync.relay, status: status, origin: state.saved.origin, accountId: state.saved.accountId, username: state.saved.username, accountScope: accountScope(state), signInAsked: state.signInAsked, accounts: accountsView(state), rememberedProfileId: state.saved.profileId, maxProfiles: state.saved.maxProfiles, profile: active, verification: state.verification, originStatus: check.status, originProblem: check.problem, reason: state.reason, deviceId: deviceId, borrowed: borrowedView(state), borrowedReason: state.borrowedReason, serverName: state.saved.serverName, servers: serversView(state), launch: { behavior: state.saved.launchBehavior, asks: state.launchAsks, chooseAccount: state.chooseAccount, afterSignIn: state.afterSignIn, offer: state.offer } }
     end function
 
     function serversView(state as Object) as Object
@@ -425,11 +425,10 @@ namespace api.auth.coordinator
         if sensitive and not originConfirmed(state, expected) and not leaving(state, op) then return { headers: {}, error: originError(state) }
         out = {}
         if sameOrigin then out.Append(api.auth.headers.identity(state.facts, sensitive))
-        if sameOrigin and state.saved.paired <> invalid and sensitive
-            ' The selected row can be an expired pairing. Manual logins use
-            ' the installation identity from the first request.
-            if request.auth <> "none" or (op <> invalid and op.kind = "refresh") then out["X-Silo-Device-Id"] = state.saved.paired.device
-        end if
+        ' Login uses the installation ID even with a paired row selected.
+        ' A logout follows the departing row across viewer changes.
+        if sameOrigin and state.saved.paired <> invalid and (request.auth <> "none" or (op <> invalid and op.kind = "refresh")) then out["X-Silo-Device-Id"] = state.saved.paired.device
+        if sameOrigin and op <> invalid and op.paired <> invalid and (op.kind = "logout" or op.kind = "logoutRefresh") then out["X-Silo-Device-Id"] = op.paired.device
         if sameOrigin and Left(util.text(request.path), 17) = "/api/v2/settings/" then out["X-Silo-Client-Family"] = "tv"
         if op <> invalid and op.kind = "logout" then out.Append(api.auth.headers.account(op.accessToken))
         if request.auth = "none" then return { headers: out, error: invalid }
@@ -515,7 +514,7 @@ namespace api.auth.coordinator
         if op.kind = "logoutRefresh"
             tokens = parseTokens(result)
             if tokens = invalid then return []
-            return [submit(logoutRequest(state, op.origin, tokens.accessToken))]
+            return [submit(logoutRequest(state, op.origin, tokens.accessToken, op.paired))]
         end if
         return []
     end function
@@ -524,7 +523,7 @@ namespace api.auth.coordinator
     ' check, ending the session when it changes.
     ' Its origin is checked before the first credential goes there.
     function useServer(state as Object, origin as String, now = 0 as Integer) as Object
-        if origin = state.saved.origin then return []
+        if origin = state.saved.origin or not fitsServer(state, origin, now) then return []
         ' A companion withdrawal goes after the change cancels every request.
         withdraw = endSignInAttempts(state)
         decisions = switchServer(state, origin, now)
@@ -576,9 +575,9 @@ namespace api.auth.coordinator
         decisions.Append([persist(), publish(), reply(succeeded(input, {}))])
         if access = "" or origin = "" then return decisions
         if isExpired and refresh <> ""
-            decisions.Append(submitConfidential(state, build(state, { owner: "" }, { method: "POST", path: REFRESH_PATH, body: { refresh_token: refresh }, timeoutMs: LOGOUT_TIMEOUT_MS }, { kind: "logoutRefresh", origin: origin })))
+            decisions.Append(submitConfidential(state, build(state, { owner: "" }, { method: "POST", path: REFRESH_PATH, body: { refresh_token: refresh }, timeoutMs: LOGOUT_TIMEOUT_MS }, { kind: "logoutRefresh", paired: removed.paired, origin: origin })))
         else
-            decisions.Append(submitConfidential(state, logoutRequest(state, origin, access)))
+            decisions.Append(submitConfidential(state, logoutRequest(state, origin, access, removed.paired)))
         end if
         return decisions
     end function
@@ -676,7 +675,10 @@ namespace api.auth.coordinator
             return decisions
         end if
         decisions = []
-        if state.refreshing = invalid and mediaRefreshDue(state, input, now) then decisions = startRefresh(state, api.scheduler.LANE_PLAYBACK, expired(state, now))
+        if state.refreshing = invalid and mediaRefreshDue(state, input, now)
+            decisions = startRefresh(state, api.scheduler.LANE_PLAYBACK, expired(state, now))
+            if state.refreshing = invalid and (expired(state, now) or util.isTrue(input.refresh)) then return [reply(api.response.failure(input, "limit_reached"))]
+        end if
         if state.refreshing = invalid
             decisions.Push(mediaReply(state, input))
             return decisions
@@ -879,9 +881,9 @@ namespace api.auth.coordinator
     function endRemoteSession(state as Object, server as Object, now as Integer) as Object
         if server.accessToken = "" or server.origin = "" or state.verified[server.origin] <> true then return []
         if server.expiresAt > 0 and now >= server.expiresAt - EXPIRY_MARGIN_SECONDS and server.refreshToken <> ""
-            return [submit(build(state, { owner: "" }, { method: "POST", url: server.origin + REFRESH_PATH, body: { refresh_token: server.refreshToken }, timeoutMs: LOGOUT_TIMEOUT_MS }, { kind: "logoutRefresh", origin: server.origin }))]
+            return [submit(build(state, { owner: "" }, { method: "POST", url: server.origin + REFRESH_PATH, body: { refresh_token: server.refreshToken }, timeoutMs: LOGOUT_TIMEOUT_MS }, { kind: "logoutRefresh", paired: server.paired, origin: server.origin }))]
         end if
-        return [submit(logoutRequest(state, server.origin, server.accessToken))]
+        return [submit(logoutRequest(state, server.origin, server.accessToken, server.paired))]
     end function
 
     ' Whether op ends a session on a server other than the configured one
@@ -1014,8 +1016,19 @@ namespace api.auth.coordinator
         return commitServer(state, input, op.origin, op.check, result.status, now)
     end function
 
+    ' Simulate the switch before changing the active viewer. A full list
+    ' can push a server out of the accounts section and block every save.
+    function fitsServer(state as Object, origin as String, now as Integer) as Boolean
+        saved = state.saved
+        if saved.origin = origin or (not storage.hasSync(saved) and not storage.hasPairedAccount(saved)) then return true
+        trial = create(storage.copyAccounts(saved), state.facts)
+        switchServer(trial, origin, now)
+        return storage.canKeepAll(trial.saved, now)
+    end function
+
     function commitServer(state as Object, target as Object, origin as String, check as Object, status as Integer, now as Integer) as Object
         changed = origin <> state.saved.origin
+        if not fitsServer(state, origin, now) then return [reply(api.response.failure(target, "limit_reached"))]
         answer = succeeded(target, { origin: origin, changed: changed }, status)
         decisions = []
         if changed
@@ -1048,6 +1061,7 @@ namespace api.auth.coordinator
         user = invalid
         if tokens <> invalid and util.isObject(result.body.user) then user = result.body.user
         if user = invalid or not nonEmpty(user.id) then return [reply(withoutBody(api.response.failure(request, "parse")))]
+        if not fitsApproval(state, state.saved.origin, invalid, user, tokens, now) then return [reply(api.response.failure(request, "limit_reached"))]
         decisions = installAccount(state, user, tokens, now)
         account = { id: user.id, username: util.text(user.username), role: util.text(user.role), passwordChangeRequired: util.isTrue(user.password_change_required) }
         answer = succeeded(request, { account: account }, result.status)
@@ -1180,6 +1194,7 @@ namespace api.auth.coordinator
             return [finish(unavailable)]
         else
             decisions.Append(startRefresh(state, request.lane, true))
+            if state.refreshing = invalid then return [finish(api.response.failure(request, "limit_reached"))]
         end if
         if not replays
             decisions.Push(finish(result))
@@ -1188,6 +1203,26 @@ namespace api.auth.coordinator
         request.authRetried = true
         decisions.Push({ kind: "requeue", requestId: request.requestId })
         return decisions
+    end function
+
+    ' A rotation can invalidate the tokens on disk before the next save.
+    ' Reserve the largest replacement for this row and other rotations in flight.
+    function roomForRefresh(state as Object, accountId as String) as Boolean
+        saved = state.saved
+        if not storage.hasSync(saved) and not storage.hasPairedAccount(saved) then return true
+        pending = {}
+        pending[accountId] = true
+        for each id in state.ops
+            op = state.ops[id]
+            if op.kind = "syncProfileRefresh" then pending[op.accountId] = true
+            if op.kind = "refresh" and op.generation = state.generation then pending[saved.accountId] = true
+        end for
+        trial = storage.copyAccounts(saved)
+        if pending.DoesExist(trial.accountId) then storage.reserveTokens(trial)
+        for each account in trial.accounts
+            if pending.DoesExist(account.id) then storage.reserveTokens(account)
+        end for
+        return storage.canKeepAll(trial, 2147483647)
     end function
 
     ' Starts the one refresh. With hold, credentialed requests wait for it.
@@ -1199,6 +1234,7 @@ namespace api.auth.coordinator
             if hold then return holdFor(state, lane)
             return []
         end if
+        if not roomForRefresh(state, state.saved.accountId) then return []
         refreshLane = api.scheduler.LANE_INTERACTIVE
         if lane = api.scheduler.LANE_PLAYBACK then refreshLane = lane
         request = build(state, { owner: "" }, { method: "POST", path: REFRESH_PATH, body: { refresh_token: state.saved.refreshToken }, lane: refreshLane, timeoutMs: REFRESH_TIMEOUT_MS }, { kind: "refresh", origin: state.saved.origin, generation: state.generation })
@@ -1503,8 +1539,8 @@ namespace api.auth.coordinator
         return api.request.normalize(spec)
     end function
 
-    function logoutRequest(state as Object, origin as String, accessToken as String) as Object
-        return build(state, { owner: "" }, { method: "POST", url: origin + LOGOUT_PATH, timeoutMs: LOGOUT_TIMEOUT_MS }, { kind: "logout", origin: origin, accessToken: accessToken })
+    function logoutRequest(state as Object, origin as String, accessToken as String, paired = invalid as Dynamic) as Object
+        return build(state, { owner: "" }, { method: "POST", url: origin + LOGOUT_PATH, timeoutMs: LOGOUT_TIMEOUT_MS }, { kind: "logout", paired: paired, origin: origin, accessToken: accessToken })
     end function
 
     ' A successful envelope; status 0 for an operation answered without HTTP.

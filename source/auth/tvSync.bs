@@ -157,12 +157,8 @@ namespace api.auth.coordinator
         for each account in storage.savedAccounts(state.saved, now)
             if storage.samePairing(account.paired, scope) then matches.Push(account)
         end for
-        if scope.account = ""
-            if matches.Count() <> 1 then return []
-            for each account in storage.savedAccounts(state.saved, now)
-                if account.paired <> invalid and account.paired.device = scope.device and account.paired.server = scope.server and account.paired.joined <> "" then return []
-            end for
-        end if
+        ' Only other unscoped logins can make a legacy removal ambiguous.
+        if scope.account = "" and matches.Count() <> 1 then return []
         for each account in matches
             if account.accessToken <> ""
                 state.saved.sync.logout.Push({ id: account.id, origin: account.origin, paired: account.paired, accessToken: account.accessToken, refreshToken: account.refreshToken, expiresAt: account.expiresAt })
@@ -172,9 +168,15 @@ namespace api.auth.coordinator
                 storage.unpack(state.saved, invalid)
                 if state.saved.accounts.Count() > 0
                     nextAccount = state.saved.accounts[0]
+                    for each candidate in state.saved.accounts
+                        if candidate.accessToken <> ""
+                            nextAccount = candidate
+                            exit for
+                        end if
+                    end for
                     moveToServer(state, nextAccount.origin, now)
                     activate(state, nextAccount.id)
-                    state.launchAsks = true
+                    askWhoIsWatching(state)
                 else
                     state.saved.origin = ""
                     state.saved.serverName = ""
@@ -374,11 +376,13 @@ namespace api.auth.coordinator
 
     function syncLogout(state as Object, op as Object, result as Object, now as Integer) as Object
         work = op.logout
+        ' A role change can invalidate a current access token. Refresh at
+        ' most once per check, and retain unexplained refusals for retry.
         if op.kind = "syncIdentity" and op.serverId = work.paired.server
-            if work.expiresAt > 0 and work.expiresAt <= now + EXPIRY_MARGIN_SECONDS and work.refreshToken <> ""
-                return [syncRequest(state, "syncRefresh", { method: "POST", url: op.origin + REFRESH_PATH, body: { refresh_token: work.refreshToken } }, op)]
-            end if
+            if work.expiresAt > 0 and work.expiresAt <= now + EXPIRY_MARGIN_SECONDS and work.refreshToken <> "" then return refreshForLogout(state, op)
             return [syncRequest(state, "syncLogout", { method: "POST", url: op.origin + LOGOUT_PATH }, op)]
+        else if op.kind = "syncLogout" and result.status = 401 and not util.isTrue(op.refreshed) and work.refreshToken <> ""
+            if problemType(result) <> "" and api.auth.problems.action(problemType(result), result.status) = api.auth.problems.REFRESH then return refreshForLogout(state, op)
         else if op.kind = "syncRefresh"
             tokens = parseTokens(result)
             if tokens <> invalid
@@ -387,7 +391,7 @@ namespace api.auth.coordinator
             end if
         end if
         state.loggingOut.Delete(work.id)
-        if (op.kind = "syncLogout" and (result.ok or result.status = 401)) or (op.kind = "syncRefresh" and result.status = 401)
+        if (op.kind = "syncLogout" and result.ok) or (op.kind = "syncRefresh" and api.auth.problems.refreshAction(problemType(result), result.status) = api.auth.problems.SIGN_OUT)
             list = state.saved.sync.logout
             for i = list.Count() - 1 to 0 step -1
                 if list[i].id = work.id then list.Delete(i)
@@ -395,6 +399,11 @@ namespace api.auth.coordinator
             return [persist()]
         end if
         return []
+    end function
+
+    function refreshForLogout(state as Object, op as Object) as Object
+        op.refreshed = true
+        return [syncRequest(state, "syncRefresh", { method: "POST", url: op.origin + REFRESH_PATH, body: { refresh_token: op.logout.refreshToken } }, op)]
     end function
 
     ' Polling consumes an approved device code. Leave the saved offer
@@ -458,6 +467,10 @@ namespace api.auth.coordinator
         end if
         if nonEmpty(user.username) then account.username = user.username
         setAccountTokens(account, tokens, now)
+        ' The poll just verified this server. The task submits this read
+        ' only after the new row commits, leaving the active viewer intact.
+        work = { accountId: account.id, origin: origin, serverId: paired.server, sessionToken: account.accessToken }
+        actions.Push(syncRequest(state, "syncProfiles", { url: origin + api.auth.profiles.LIST_PATH }, work))
         return actions
     end function
 

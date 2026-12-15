@@ -864,6 +864,12 @@ end sub
 ' the viewer chose it from On Deck.
 sub begin(intent as Object)
     m.intent = intent
+    if partyPreparing()
+        m.partyTitle.text = playback.intent.titleOf(m.watch, i18n.text("player.eyebrow.episode"))
+        spoken = i18n.text("watchParty.next.title") + ". " + m.partyTitle.text + ". " + m.partyTime.text
+        if m.playNow.visible then spoken = spoken + ". " + m.playNow.text
+        speak(spoken)
+    end if
     m.version = playback.intent.versionOf(m.watch, intent.fileId)
     ' The title the overlay shows; intent.title, in English, is the
     ' stream's and a phone's (playback.intent.titleOf).
@@ -875,7 +881,7 @@ sub begin(intent as Object)
     if chained
         ' The page the first episode was played from selects this one when
         ' the player leaves.
-        if not m.leftSeries then nav.notePlayed(m.itemId, playingSeason())
+        if not m.leftSeries and not partyAwaitingStart() then nav.notePlayed(m.itemId, playingSeason())
         if util.isBoolean(carry.autoPlay)
             m.autoplayChosen = true
             setAutoplay(carry.autoPlay)
@@ -949,7 +955,13 @@ sub begin(intent as Object)
     play = { type: "play", intent: playIntent, quality: m.preferences.preferredQuality, bandwidthCapKbps: m.preferences.maxBitrateKbps, autoplay: nav.player.isAutoStart(m.wanted), catalogRuntime: intent.runtime, startPosition: startPosition, estimate: estimate }
     ' A party's start mounts paused at the room's anchor (section 8.1),
     ' unless the room's command to play came first.
-    if party then play.playIntent = m.party.wantsPlay
+    if party
+        play.playIntent = m.party.wantsPlay
+        if partyPreparing()
+            playIntent.partyPreparation = { roomId: m.party.roomId, transitionId: m.party.transitionId }
+            play.autoplay = true
+        end if
+    end if
     dispatch(play)
 end sub
 
@@ -1281,7 +1293,7 @@ end sub
 ' on a growing copy remux, for its selected one alone, since the playlist
 ' grows meanwhile and Roku joins it further in (docs/spec.md section 9.7).
 function sidecarWaitEnds(item as Object) as Dynamic
-    return playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt, not playback.session.isGrowingCopyRemux(item.plan))
+    return playback.sidecars.waitUntil(item.sidecars, item.sidecarsAt, not playback.seek.isGrowingRemux(item.plan))
 end function
 
 ' While new content waits for its selected sidecar, the Video node plays
@@ -1417,6 +1429,7 @@ sub seekLoad(load as Integer, playerPosition as Dynamic)
     if not item.assigned
         item.fields.playStart = playerPosition
     else if m.activeLoad <> invalid and m.activeLoad = load
+        if m.party <> invalid then m.party.startSample = invalid
         m.video.seek = playerPosition
     else
         item.content.playStart = playerPosition
@@ -1553,6 +1566,7 @@ sub onVideoPosition()
     confirmSubtitle()
     checkSubtitle()
     position = m.state.player.position
+    if partyAwaitingStart() then partyCheckStarted()
     ' Until a seek lands, a party's request among them (partyPosition), the
     ' node reports where playback is leaving: the skip pills already took
     ' the viewer's target (viewerSeek), and a skip's own seek resolved its
@@ -2522,6 +2536,7 @@ end sub
 ' this playback finished it, before the player leaves, unless the chain
 ' moved on to another title (advanceWhenDone told it then).
 sub notePlayedLast()
+    if partyAwaitingStart() then return
     if m.itemId = "" or m.leftSeries then return
     nav.notePlayed(m.itemId, playingSeason(), playback.upNext.leftFinished(m.upNext, m.videoEnded), m.tracksSaved)
 end sub
@@ -2698,6 +2713,7 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
         end if
         return true
     end if
+    if partyPreparing() then return countdownKey(key, press)
     if Instr(1, CONTROL_KEYS, "|" + key + "|") = 0 then return false
     if key = "options" and press then logFocus("options key")
     if m.state = invalid or not m.titlePlayed
@@ -2719,7 +2735,7 @@ sub applyFocus()
     ' Watch Party's room panel over the player keeps focus until it closes
     ' (PlayerParty.bs, partyPanelClosed).
     if partyPanelOpen() then return
-    if m.errorVisible
+    if m.errorVisible or partyPreparing()
         focusScreen()
     else if c.shown
         m.overlayFocus.setFocus(true)
@@ -3293,7 +3309,7 @@ sub runSkip(event as Object)
     if m.skip <> invalid then commands = playback.skipIntro.reduce(m.skip, event)
     for each command in commands
         if command.type = "seek"
-            skipSeek(command.seconds)
+            skipSeek(command.seconds, "skip_intro")
         else if command.type = "show"
             m.skipButton.mode = command.mode
             m.skipButton.progress = command.progress
@@ -3321,12 +3337,16 @@ end sub
 ' automatically from the position it is leaving, and it lands past both.
 ' The reducer whose seek stays home still resolved its range, so positions
 ' reported before playback lands do not skip it again.
-sub skipSeek(seconds as Dynamic)
+sub skipSeek(seconds as Dynamic, intent = "" as String)
     if m.skipDepth > 0
         if util.isNumber(m.eventSeek) and seconds <= m.eventSeek then return
         m.eventSeek = seconds
     end if
-    commitSeek(seconds)
+    if inParty()
+        partyTransport("seek", seconds, intent)
+    else
+        commitSeek(seconds)
+    end if
 end sub
 
 sub hideSkip()
@@ -3356,7 +3376,7 @@ sub runRecap(event as Object)
     if event.now = invalid then event.now = m.env.now()
     for each command in playback.skipRecap.reduce(m.recap, event)
         if command.type = "seek"
-            skipSeek(command.seconds)
+            skipSeek(command.seconds, "skip_recap")
         else
             showSegment()
         end if
@@ -3533,7 +3553,7 @@ end function
 ' resume: Play committed the seek while paused, so a load the seek opens
 ' plays (playback.session.onSeekTo).
 sub commitSeek(position as Dynamic, resume = false as Boolean)
-    ' In a party a seek is the host's request; the room's command moves the
+    ' In a party a permitted seek is a request; the room's command moves the
     ' player (docs/watch-party.md section 4.10).
     if inParty()
         partyTransport("seek", position)

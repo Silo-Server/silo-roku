@@ -47,6 +47,7 @@ sub init()
     m.textures = nav.textures.create()
     nav.textures.addPoster(m.textures, m.mesh)
     nav.textures.addList(m.textures, m.grid)
+    m.localProfiles = []
     m.profiles = []
     ' "loading", "opening", "picking", or "error".
     m.state = "loading"
@@ -73,6 +74,8 @@ end function
 
 sub onShow(event as Object)
     if event.first
+        if not m.global.hasField("sessionRevision") then m.global.addFields({ sessionRevision: 0 })
+        m.global.observeField("sessionRevision", "onPickerSession")
         m.restore = event.restore
         if isDeepLink()
             ' AppScene opens a profile for the deep link without the picker
@@ -82,8 +85,9 @@ sub onShow(event as Object)
         else
             loadProfiles()
         end if
-    else if nav.textures.restore(m.textures)
-        restoreTile(event.restore)
+    else
+        reattached = nav.textures.restore(m.textures)
+        if refreshSharedFaces() or reattached then restoreTile(event.restore)
     end if
     if not event.first and m.adding then reloadAfterAdd()
     m.top.prompting = m.state = "picking" or m.state = "error"
@@ -117,7 +121,7 @@ sub focusPicker()
     ' Covered (the Companion screen over a picker whose
     ' list is still on its way): the screen on top keeps focus, and onShow
     ' takes it back.
-    if not m.top.visible then return
+    if not m.top.visible or m.dialog <> invalid or m.sheet <> invalid then return
     if m.state = "picking" and m.profiles.Count() > 0
         highlightAt(invalid)
         m.grid.setFocus(true)
@@ -146,41 +150,87 @@ sub onRetry()
     focusScreen()
 end sub
 
-sub appendSharedFaces(session as Dynamic)
+sub setProfiles(localList as Object, session as Dynamic)
+    m.localProfiles = localList
+    m.profiles = []
+    m.profiles.Append(localList)
     if session <> invalid and type(session.sharedFaces) = "roArray" then m.profiles.Append(session.sharedFaces)
 end sub
+
+sub onPickerSession()
+    if not m.top.visible then return
+    key = focusKey()
+    if refreshSharedFaces() then restoreTile(key)
+end sub
+
+' Shared lists arrive independently of the local request. Replace only
+' the grid, keeping focus on any open sheet, dialog or footer button.
+function refreshSharedFaces() as Boolean
+    empty = m.state = "error" and m.errorKey = "profiles.empty"
+    if m.state <> "picking" and not empty then return false
+    session = api.session.current()
+    faces = []
+    if session <> invalid and type(session.sharedFaces) = "roArray" then faces = session.sharedFaces
+    offset = m.localProfiles.Count()
+    changed = m.profiles.Count() <> offset + faces.Count()
+    for i = 0 to faces.Count() - 1
+        if changed then exit for
+        old = m.profiles[offset + i]
+        face = faces[i]
+        changed = old.accountId <> face.accountId or old.id <> face.id or old.name <> face.name or old.avatarUrl <> face.avatarUrl
+        if old.hasPin <> face.hasPin or util.isTrue(old.isChild) <> util.isTrue(face.isChild) then changed = true
+    end for
+    if not changed then return false
+    setProfiles(m.localProfiles, session)
+    if m.profiles.Count() = 0
+        m.grid.content = invalid
+        showError("profiles.empty")
+        return false
+    end if
+    if empty
+        showPicker()
+    else
+        buildGrid()
+        placeHeading(1080 - EDGE - m.footerHeight)
+    end if
+    return true
+end function
 
 sub onProfiles(event as Object)
     result = takeResult(event)
     if result = invalid then return
     if result.ok
-        m.profiles = api.auth.profiles.list(result.body)
+        localList = api.auth.profiles.list(result.body)
     else
         ' Offline, the account's profiles as last listed stand in.
-        m.profiles = savedProfiles()
-        if m.profiles.Count() = 0
+        localList = savedProfiles()
+        if localList.Count() = 0
             showError(onboarding.profiles.loadErrorKey(result))
             return
         end if
     end if
     session = api.session.current()
-    appendSharedFaces(session)
+    setProfiles(localList, session)
+    params = m.top.entry.params
+    m.choosing = util.isObject(params) and util.isTrue(params.choose)
     if m.profiles.Count() = 0
         showError("profiles.empty")
         return
     end if
     rememberedId = ""
-    if session <> invalid then rememberedId = session.rememberedProfileId
+    if session <> invalid then rememberedId = util.text(session.rememberedProfileId)
     ' The open profile whose token the server refused reopens, which asks for
     ' its PIN again.
     if session <> invalid and util.isObject(session.verification) then rememberedId = session.verification.id
-    params = m.top.entry.params
-    m.choosing = util.isObject(params) and util.isTrue(params.choose)
+    ' The remembered ID belongs to this account, even when another
+    ' account lists a profile with the same ID.
+    if api.auth.profiles.restore(localList, rememberedId) = invalid then rememberedId = ""
     launch = invalid
     if session <> invalid then launch = session.launch
     ' A picker rebuilt under memory pressure (PIN cancelled) is still choosing.
     choice = onboarding.profiles.onTiles(m.profiles, rememberedId, m.choosing or m.restore <> invalid, launch)
-    if choice.action = onboarding.profiles.OPEN
+    waiting = session <> invalid and util.isTrue(session.sharedProfilesMissing) and rememberedId = ""
+    if choice.action = onboarding.profiles.OPEN and localList.Count() > 0 and not waiting
         openProfile(choice.profile, true)
         return
     end if
@@ -208,7 +258,7 @@ function focusKey() as Dynamic
     return keyAt(m.grid.itemFocused)
 end function
 
-' The focus key of the tile at index: a profile's ID, or
+' The focus key of the tile at index: an account and profile ID, or
 ' onboarding.profiles.ADD_TILE for Add profile, so a picker rebuilt under
 ' memory pressure returns to it after the add flow.
 function keyAt(index as Integer) as Dynamic
@@ -217,11 +267,12 @@ function keyAt(index as Integer) as Dynamic
     return nav.focus.newKey("profiles", ids[index], 0, index)
 end function
 
-' The grid's tiles' keys in order: the profiles' IDs, then Add's.
+' The grid's tiles' keys in order: scope each profile to its account.
 function tileIds() as Object
     ids = []
     for each profile in m.profiles
-        ids.Push(profile.id)
+        account = util.text(profile.accountId)
+        ids.Push(Len(account).ToStr() + ":" + account + profile.id)
     end for
     ids.Push(onboarding.profiles.ADD_TILE)
     return ids
@@ -238,35 +289,38 @@ function restoreIndex(key as Dynamic) as Integer
     return spot.item
 end function
 
-' Builds the grid, once, and shows it with Change server and Sign out.
+sub buildGrid()
+    root = CreateObject("roSGNode", "ContentNode")
+    base = sessionOrigin()
+    for each profile in m.profiles
+        item = root.createChild("ProfileContent")
+        item.title = profile.name
+        item.initials = onboarding.profiles.initials(profile.name)
+        item.tint = onboarding.profiles.tintIndex(profile.id)
+        item.avatarUri = onboarding.profiles.avatarUri(profile.avatarUrl, base)
+        item.hasPin = profile.hasPin
+        item.isChild = util.isTrue(profile.isChild)
+        item.description = profileDescription(profile)
+    end for
+    ' Add: a profile when the household has a primary profile, an
+    ' account on a saved server, or a server (openAddChoice).
+    m.canAdd = onboarding.profiles.householdPrimary(m.localProfiles) <> invalid
+    item = root.createChild("ProfileContent")
+    item.isAdd = true
+    item.title = i18n.text("profiles.add")
+    item.description = item.title
+    grid = onboarding.profiles.gridLayout(root.getChildCount())
+    m.grid.numColumns = grid.columns
+    rows = grid.rows
+    if rows > VISIBLE_ROWS then rows = VISIBLE_ROWS
+    m.grid.numRows = rows
+    m.grid.content = root
+    m.grid.translation = [grid.x, 0]
+end sub
+
 sub showPicker()
     if m.grid.content = invalid
-        root = CreateObject("roSGNode", "ContentNode")
-        base = sessionOrigin()
-        for each profile in m.profiles
-            item = root.createChild("ProfileContent")
-            item.title = profile.name
-            item.initials = onboarding.profiles.initials(profile.name)
-            item.tint = onboarding.profiles.tintIndex(profile.id)
-            item.avatarUri = onboarding.profiles.avatarUri(profile.avatarUrl, base)
-            item.hasPin = profile.hasPin
-            item.isChild = util.isTrue(profile.isChild)
-            item.description = profileDescription(profile)
-        end for
-        ' Add: a profile when the household has a primary profile, an
-        ' account on a saved server, or a server (openAddChoice).
-        m.canAdd = onboarding.profiles.householdPrimary(m.profiles) <> invalid
-        item = root.createChild("ProfileContent")
-        item.isAdd = true
-        item.title = i18n.text("profiles.add")
-        item.description = item.title
-        grid = onboarding.profiles.gridLayout(root.getChildCount())
-        m.grid.numColumns = grid.columns
-        rows = grid.rows
-        if rows > VISIBLE_ROWS then rows = VISIBLE_ROWS
-        m.grid.numRows = rows
-        m.grid.content = root
-        m.grid.translation = [grid.x, 0]
+        buildGrid()
         loadAccount()
     end if
     m.state = "picking"
@@ -370,7 +424,7 @@ end sub
 ' primary profile, so a PIN-locked primary's PIN comes first, on the PIN
 ' screen; New Profile then acts as it without choosing it (spec section 7.3).
 sub startAdd()
-    primary = onboarding.profiles.householdPrimary(m.profiles)
+    primary = onboarding.profiles.householdPrimary(m.localProfiles)
     if primary = invalid then return
     m.adding = true
     if primary.hasPin
@@ -416,14 +470,9 @@ sub onReloaded(event as Object)
     if not result.ok or m.state <> "picking" or m.request <> invalid then return
     list = api.auth.profiles.list(result.body)
     ' Another account can use the same profile ID as the new local tile.
-    previous = []
-    for each profile in m.profiles
-        if util.text(profile.accountId) = "" then previous.Push(profile)
-    end for
-    added = onboarding.profiles.addedProfile(list, previous)
+    added = onboarding.profiles.addedProfile(list, m.localProfiles)
     if added = invalid then return
-    m.profiles = list
-    appendSharedFaces(api.session.current())
+    setProfiles(list, api.session.current())
     m.grid.content = invalid
     showPicker()
     m.grid.jumpToItem = onboarding.profiles.focusIndex(m.profiles, added.id)
@@ -443,13 +492,13 @@ end sub
 ' Chooses the profile. The session answers pin_required when its PIN must
 ' be entered first; a chosen profile moves the app on to Home.
 sub openProfile(profile as Object, automatic as Boolean)
+    m.opening = profile
+    m.openedAutomatically = automatic
     if util.text(profile.accountId) <> ""
         send("onOpened")
         api.send({ session: "useAccount", accountId: profile.accountId, profileId: profile.id }, m.request)
         return
     end if
-    m.opening = profile
-    m.openedAutomatically = automatic
     if automatic
         m.state = "opening"
         refresh()
@@ -469,6 +518,7 @@ sub onOpened(event as Object)
     end if
     kind = ""
     if result.error <> invalid then kind = result.error.kind
+    if m.state = "opening" then setProfiles(m.localProfiles, api.session.current())
     if kind = "pin_required"
         if m.state <> "picking" then showPicker()
         nav.push(nav.route.PIN, { profile: m.opening })

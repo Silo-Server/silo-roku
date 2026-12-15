@@ -60,6 +60,20 @@ These stop a beta with households, and therefore public submission:
 8. **No owners** for the Roku developer account, signing key custody, the
    reviewer server, or the store listing (plan section 9.1, assumption A-7).
 
+### Sync verification before rollout
+
+- [ ] On supported Roku hardware, compare setup by remote, nearby phone,
+  direct QR and relay. Try both hosted and custom services. Check spoken
+  consent, including the HTTP warning on an ordinary login.
+- [ ] Test phone setup with app key enrollment on and off, and with no
+  Sync inbox. Confirm a server with device login disabled still offers
+  password entry when available.
+- [ ] Approve, defer, decline and withdraw an invitation. Check a delayed
+  profile response and a removal during playback. Restart with a full
+  registry, interrupted approval and pending logout.
+- [ ] Review the Sync disclosures and service operators in the draft
+  [privacy policy](privacy-policy.md) before publication.
+
 ## 2. Certification criteria
 
 Source for every row: Roku certification criteria,
@@ -70,7 +84,7 @@ Source for every row: Roku certification criteria,
 | --- | --- | --- | --- | --- |
 | 1.1 | Video ads follow Roku's ad requirements | No ads | — | N/A |
 | 2.1 | Transactional apps use Roku Pay | Free, nothing for sale | — | N/A |
-| 2.2 | On-device authentication only; no off-device sign-up, sign-in, or activation | Server setup opens directly on on-device address entry (with LAN discovery and Try the demo), and sign-in opens directly on on-device username and password (Roku's `DynamicKeyboard`) whenever offered (spec 5.4, 7.2). Companion sign-in (`_silopair-roku._tcp`) and "Use your phone instead" (device code / QR) remain optional secondary paths. **Release gate:** confirm Roku's ruling on whether optional secondary phone approval / QR code is accepted under Criterion 2.2 (flip `companion=false` if Roku requires it). Before submission, also verify `https://demo.siloserver.org` never redirects `POST /api/v2/auth/demo` and holds only store-safe public demo content (6.3). A server with neither password nor code sign-in gets an explanation and stops | Hardware runs 4 and 5, onboarding rows | Release gate open: Roku ruling on optional phone approval + demo server content/redirect check |
+| 2.2 | On-device authentication only; no off-device sign-up, sign-in, or activation | Setup opens with a phone QR and nearby instructions. **Use the remote** opens server entry, discovery and Try the demo. Password entry leads on servers that offer it. Confirm Roku accepts this order, the setup QR, phone approval and the separate device code before submission. Verify `https://demo.siloserver.org` serves `POST /api/v2/auth/demo` without redirects and contains only public demo content suitable for the store. A server with neither password nor code sign-in gets an explanation and stops | Spec 5.4 and 7.2, [companion pairing](companion-pairing.md). Earlier hardware runs predate this setup | Open for Roku review, current hardware checks and demo verification |
 | 2.3 | Instant Signup for SVOD above 10M hours a month | Not SVOD | — | N/A |
 | 2.4 | No nested apps, browsers, embedded screens, or cross-app features | None. The typed server address is a separate question (section 1, item 5) | Code | Met, pending Roku's answer on the typed address |
 | 2.5 | Disclose any payment SDK | None | — | N/A |
@@ -81,7 +95,7 @@ Source for every row: Roku certification criteria,
 | 3.5 | Respond to key presses within 250 ms | — | Not measured (run 5: no Perfetto trace) | Open |
 | 3.6 | Start playing within 8 s | Roku OS fires the video start beacons itself ([measuring channel performance](https://developer.roku.com/dev/docs/measuring-channel-performance)) | Roku TV values 1.9–4.3 s, one 8.5 s (run 4, R74); no reference-device or 512 MB measurement | Open |
 | 3.7 | Package 4 MB or less | CI fails above 3.5 MB (`scripts/check-size.sh`) | Release zip built right after `f1d9d9b` merged: 1,116,245 bytes | Met |
-| 4.1 | Updates never require re-login and keep saved data | Versioned registry layout whose later versions only add keys, so older and newer builds read the same session (`source/storage/registry.bs`); the same signing key for every build, since Roku keys the registry by developer ID ([roRegistry](https://developer.roku.com/dev/docs/roregistry)) | No install-over-existing-data rehearsal yet (plan 9.1) | Open |
+| 4.1 | Updates never require re-login and keep saved data | Preserve the signing key and registry layout. Test upgrades from a manual login, a paired login and the build that held Sync. Verify account selection, PIN prompts, shared profiles, inbox cursor, pending logout and removal after restart | Registry and approval tests simulate saved data and failed writes. Plan 9.1 requires an installation over existing data | Open for hardware verification |
 | 4.2 | Automatic Account Link above 1M hours a month | Below the threshold (Roku's signup page says 5M; the pages conflict) | — | N/A at launch |
 | 4.3 | Apps that require authentication (SVOD, TVE, other subscription services) use the Roku Event Dispatcher; AVOD is exempt ([prioritizing authenticated apps](https://developer.roku.com/dev/docs/prioritizing-authenticated-channels-in-roku-search)) | Not implemented. Contingency in plan 7: `roku_analytics` and `Roku_Authenticated` | — | Open: Roku answer (Q4) |
 | 4.4 | `*` is Roku's during video playback; the app may use it only over its own UI | With the controls hidden the `Video` node keeps focus. On a Roku TV, Roku takes `*` even over Silo's controls, so Options opens from its button and from Down (AG-117) | Run 6 T2, run 7 T1g (Roku TV) | Partial (no Roku player run, H15) |
@@ -95,7 +109,7 @@ Source for every row: Roku certification criteria,
 | 4.12 | Roku voice keyboards for email, PIN, and password | `DynamicKeyboard` for address, username, and password, `DynamicMiniKeyboard` for search; `DynamicPinPad` for PINs (plan 7) | Runs 4–5 onboarding | Met on the Roku TV |
 | 4.13 | Continue Watching integration above the hours thresholds | Below the thresholds (spec 10.2) | — | N/A at launch |
 | 4.14 | Instant Resume for US apps above 5M hours | Below the threshold; no `sdk_instant_resume` (plan 3) | — | N/A at launch |
-| 4.15 | Never route traffic for third parties or act as a proxy, relay, or exit node | The app talks only to the configured server and the media and image hosts it names. The SiloControl receiver and companion listener accept local phones on TCP and answer mDNS on UDP 5353 in every build (D-7); they relay nothing | Code | Open, pending Roku's answer on the receiver |
+| 4.15 | Never route traffic for third parties or act as a proxy, relay, or exit node | The app exchanges its own pairing messages with a phone directly or through the configured relay. It reads its inbox from the selected Sync store. The SiloControl receiver and companion listener accept local phones on TCP and answer mDNS on UDP 5353. They do not forward traffic | [Companion pairing](companion-pairing.md) and receiver code | Open, pending Roku's answer on the receiver |
 | 5.1 | Deep linking for all media types | `contentId` and `mediaType` at launch and through `roInput` (`source/deeplink/`); movie, episode, series, season play, a season like its series; invalid or inaccessible links fall back to Home (spec 10.1) | Runs 4–5 ECP matrix PASS (Roku TV), signed in and signed out | Partial (Deep Linking Tester not run, section 4) |
 | 5.2 | Direct to Play | The link plays directly, resuming without a prompt, using the profile rule in spec 10.1 | Runs 4–5 | Partial: Roku's Direct to Play page ties it to a Roku Search catalog ([Direct to Play](https://developer.roku.com/dev/docs/direct-to-play)), which Silo has no global form of (Q5) |
 | 5.3 | No deep links into other apps | None | Code | Met |

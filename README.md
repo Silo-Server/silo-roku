@@ -53,10 +53,11 @@ yourself, see [Build and sideload](#build-and-sideload).
 The first public release covers what a viewer needs to find something and
 watch it. [`docs/spec.md`](docs/spec.md) section 3 has the full scope.
 
-- **Setup and accounts:** several saved Silo servers, sign-in with a QR code
-  or an activation code, password sign-in, companion sign-in from a Silo
-  phone app on the network, and the profile picker with PINs and child
-  profiles.
+- **Setup and accounts.** Pair a Silo phone using the setup QR or nearby
+  discovery, or choose **Use the remote** to enter a server. Sign in with a
+  password or device code. Save several accounts, review invitations to
+  this TV and choose a profile with its own PIN and child restrictions.
+  See [companion pairing](docs/companion-pairing.md) for Sync and relay setup.
 - **Browse:** Home from the server's sections (including Continue Watching
   and Next Up), Movies and Series library tabs with Recommended rows and a
   Browse grid with sort, filters, and an alphabet rail, read-only
