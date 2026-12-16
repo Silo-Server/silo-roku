@@ -1394,10 +1394,9 @@ their existing HD/FHD assets.
     offers the lists (section 5.3).
   - More is a circle with three dots. OK opens its menu, the Version
     menu's popover with the title "MORE" and no check marks: on a series
-    first "Shuffle Season 2" (the season shown, named by its number even
-    when the server titles it, Specials by its title; once its episodes
-    are read, when two of them have a file and the server's shuffle
-    capability lists `season`) and "Shuffle Series" (when its seasons
+    first "Shuffle Season 2" or "Shuffle Specials" for the season shown
+    (when at least two episodes have a file and the shuffle capability
+    lists `season`) and "Shuffle Series" (when its seasons
     count more than one episode and the capability lists `series`), as
     tvOS's
     `TVSeriesDetailView` leads with them; then on a series whose hero
@@ -1620,7 +1619,10 @@ their existing HD/FHD assets.
   - Season pills: 52 px tall at y 694, 22 px text (SemiBold when selected),
     padding 24, 12 px apart. Selected: white 20%; resting: white 5%; focused:
     white with black text. No outline and no scaling. The selected pill is
-    centred.
+    centred. The pills, Watch Party picker and Shuffle use the season
+    number in the interface language ("Season 2"), even when the server
+    supplies a custom title. Season 0 and seasons marked `is_specials`
+    read "Specials".
   - Season order: Specials (season 0) first, then numbered seasons in order,
     as the server, the web app, and every Silo TV client list them. A
     series opens on a numbered season, never on Specials unless they are
