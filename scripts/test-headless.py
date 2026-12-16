@@ -15,9 +15,9 @@ within TIMEOUT seconds, reports "[Rooibos Result]: PASS" and no FAIL, and ran
 at least one test. A shard that crashes or times out is reported with the
 cause and the case it was running, and on GitHub Actions also as an error
 annotation, since the job's log view can cut the output short. With
---junit the shards' reports are merged into reports/junit.xml, written
-whenever every shard produced one, failures included
-(scripts/update-goldens.sh reads them). Standard library only; run it
+--junit a full run writes reports/junit.xml for scripts/update-goldens.sh.
+Groups use separate reports and work directories. A report requires every
+selected shard to produce one, failures included. Standard library only; run it
 through scripts/test-headless.sh.
 """
 import argparse
@@ -124,7 +124,7 @@ def specs_by_shard():
     return out
 
 
-def write_config(base, name, specs):
+def write_config(base, directory, specs):
     """A bsconfig for the shard: the test config base with only its specs."""
     files = []
     for entry in base["files"]:
@@ -136,10 +136,10 @@ def write_config(base, name, specs):
         "extends": str(BASE_CONFIG),
         "rootDir": str(ROOT),
         "files": files,
-        "stagingDir": str(WORK / name / "staging"),
-        "outFile": str(WORK / name / "tests.zip"),
+        "stagingDir": str(directory / "staging"),
+        "outFile": str(directory / "tests.zip"),
     }
-    path = WORK / name / "bsconfig.json"
+    path = directory / "bsconfig.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(config, indent=4) + "\n")
     return path
@@ -192,12 +192,12 @@ def count(text, label):
     return int(found[-1]) if found else 0
 
 
-def run_shard(base, name, entries, specs, printed):
+def run_shard(base, name, entries, specs, printed, directory):
     started = time.monotonic()
-    config = write_config(base, name, specs)
+    config = write_config(base, directory, specs)
     shard = {"name": name, "tests": 0, "passed": 0, "failure": None, "report": None}
-    build_log = WORK / name / "build.log"
-    log = WORK / name / "run.log"
+    build_log = directory / "build.log"
+    log = directory / "run.log"
     if run([str(ROOT / "node_modules/.bin/bsc"), "--project", str(config)], build_log) != 0:
         shard["failure"] = "the build failed"
         output = build_log.read_text(errors="replace")
@@ -205,7 +205,7 @@ def run_shard(base, name, entries, specs, printed):
         # In the shard's directory: a request cut short by the timeout
         # leaves brs-node's temporary file in the working directory.
         env = dict(os.environ, NODE_OPTIONS=f"{os.environ.get('NODE_OPTIONS', '')} --max-old-space-size={HEAP_MB}".strip())
-        status = run([str(ROOT / "node_modules/.bin/brs-cli"), str(WORK / name / "tests.zip")], log, WORK / name, TIMEOUT, env)
+        status = run([str(ROOT / "node_modules/.bin/brs-cli"), str(directory / "tests.zip")], log, directory, TIMEOUT, env)
         output = log.read_text(errors="replace")
         shard["report"] = report_of(output)
         shard["tests"] = count(output, "Total")
@@ -259,10 +259,14 @@ def main(args):
     base = json.loads(BASE_CONFIG.read_text())
     if SPEC_ENTRY not in base["files"]:
         sys.exit(f"{BASE_CONFIG.name} no longer lists {SPEC_ENTRY}; update scripts/test-headless.py")
-    shutil.rmtree(WORK, ignore_errors=True)
+    # Only a full run may replace the output read by update-goldens.sh.
+    suffix = f"-{index}-of-{total}" if total > 1 else ""
+    work = WORK.with_name(WORK.name + suffix)
+    shutil.rmtree(work, ignore_errors=True)
     printed = threading.Lock()
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(run_shard, base, name, entries, plan[name], printed) for name, entries in selected]
+        futures = [pool.submit(run_shard, base, name, entries, plan[name], printed, work / name)
+                   for name, entries in selected]
         shards = [future.result() for future in futures]
 
     print("\nshard            tests   passed  seconds  result")
@@ -283,8 +287,10 @@ def main(args):
             return 1
         reports = ROOT / "reports"
         reports.mkdir(exist_ok=True)
-        merge(shards).write(reports / "junit.xml.tmp", encoding="UTF-8", xml_declaration=True)
-        (reports / "junit.xml.tmp").replace(reports / "junit.xml")
+        report = reports / f"junit{suffix}.xml"
+        pending = report.with_suffix(".xml.tmp")
+        merge(shards).write(pending, encoding="UTF-8", xml_declaration=True)
+        pending.replace(report)
     return 1 if failed else 0
 
 
