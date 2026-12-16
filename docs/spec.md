@@ -563,17 +563,18 @@ their existing HD/FHD assets.
     They are centred in the space below the top row (centre y 572).
   - The column holds the whole form (D6). The card holds tvOS's "Type on
     your phone" (a phone in a 112 px glass circle), with Roku's way of
-    typing on a phone: the Roku mobile app's keyboard. The phone-first
-    setup screen puts the setup steps there, the code sign-in its QR code,
-    and the Companion screen a card for each stage. Message screens have no
-    card.
+    typing on a phone using the Roku mobile app's keyboard. Setup and
+    code sign-in use this space for the QR code. The Companion screen
+    shows a card for each stage. Message screens have no card.
   - Type: headlines 88 px Heavy, two or three lines, their lines about
     105 px apart as tvOS sets them. Body 28 px Regular at 62%, 22 px below
-    the headline.
+    the headline. The pairing screen opened from Accounts uses a 64 px
+    title to keep the full action label together. Phone setup uses 32 px
+    body text.
   - Status chips (tvOS's `MarqueeTVStatusChip`): 52 px capsules, white 8%
     under a white 14% outline, 22 px Medium text at 62% after a small
-    spinner or glyph. One sits over a headline where tvOS has one ("Looking
-    for a phone or tablet…", the Companion screen's stages).
+    spinner or glyph. One sits over the headline while the receiver waits
+    for a phone and on the Companion screen's stages.
   - Glyphs: fields and buttons carry tvOS's symbols (globe, person, lock,
     eye, key, QR code, gear), drawn as packaged white line art.
   - Fields: 760×84, radius 16, text 30 px with a 30 px inset. At rest, a white
@@ -587,7 +588,11 @@ their existing HD/FHD assets.
     - Focused: an `#EDEDED` fill with black text, scaled 1.06.
 - **Set up this TV.** On first run the Roku advertises
   `_silopair-roku._tcp` and shows its setup QR as soon as it is drawn.
-  Nearby instructions and Use the remote are available while it loads.
+  A waiting indicator, nearby instructions and Use the remote are available
+  while it loads. When the code is unavailable, Try again requests a new
+  code and Use the remote keeps focus. A nearby phone can choose an
+  account while the QR stays available. A scan opens a cancellable
+  receiver and a server offer asks for consent.
   Use the remote opens the address form. Back returns to phone setup.
   Change server goes directly to the form. Both keep the phone receiver
   active ([`companion-pairing.md`](companion-pairing.md)). Above the address field,
@@ -2612,13 +2617,15 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The code is 72 pt Bold monospaced, its slashed zero apart from O | 72 px SemiBold tabular Inter, two spaces between its groups; letter codes from older servers in Bold | No monospaced face ships (the Version menu row below) |
 | The spinner is the system's spokes | The packaged arc spinner (section 5.8) | No system spinner on Roku |
 | Choosing HTTP, or typing `http://`, connects without asking | "Connect without encryption?" asks first | Plain HTTP always asks on Roku (row below) |
-| Pairing v2 and later server offers | Discovery uses plain TCP. Direct QR and the HTTPS relay use sealed frames. Advanced settings on the server screen select a custom relay. | Roku lacks TLS on listening sockets and Roku OS 15.1 lacks WebSockets. See `companion-pairing.md` section 4. |
+| Server summary and Accounts appear on separate screens | Settings › Accounts shows the Sync status beside the QR action and lists pending invitations below it | Roku manages servers and accounts in one settings pane. The pairing relay is its only editable Sync service. |
+| Illustrated setup steps when the QR code fails | Nearby setup instructions, Use the remote and Try again | The shorter instructions fit beside Roku's remote entry choice and Audio Guide reads them in order. |
+| Pairing v2 and later server offers | Discovery uses plain TCP. Direct QR and the HTTPS relay use sealed frames. Advanced options on the server screen and in Settings › Accounts select a custom relay. | Roku lacks TLS on listening sockets and Roku OS 15.1 lacks WebSockets. See `companion-pairing.md` section 4. |
 | The Companion screen's consent and unreachable steps say nothing more | An `http` address adds "This connection isn't encrypted."; an alternate adds "{server} also answers at {alternate}." | `companion-pairing.md` section 5: the Roku reads both before its consent or choice |
 | The pairing screens have no exit command; their buttons end them | Back denies at consent, closes a failure, and cancels the other steps | Back returns from every screen on Roku (criterion 4.6) |
 | The TV's remote-control standby screen takes over while a phone is connected | No Connect a Phone entry is exposed in the avatar menu; the pairing route remains implemented. A phone connecting shows "<phone> connected" for four seconds and nothing else changes | The avatar menu omits the pairing entry for the first release. Roku apps cannot be opened by a phone (no ECP from phone apps), so there is nothing to stand by for; `docs/silocontrol.md` section 4 (every build since decision D-7) |
 | A phone's profile handoff shows a "Playing as" card for six seconds | The player's notice card says "Playing as <profile> · From <phone>" for four seconds | The notice card is the player's one non-focusable card; `docs/silocontrol.md` section 4.2 |
 | The sign-in screens offer phone sign-in over TLS (`_silopair._tcp`), and a phone on the sign-in screen approves the code it already shows | A phone push opens the Companion screen over the server or sign-in screen, drawn as tvOS's pairing screens (chip, copy, and card for each stage); on the sign-in screen v1 uses the displayed approval code and v2 starts a fresh bound request. The service is `_silopair-roku._tcp` over plain TCP | Roku has no TLS on listening sockets; `docs/companion-pairing.md` |
-| Phone setup opens the usual profile picker or Home | The receiver leaves when the phone finishes. Multiple v1 sign-ins open Change Account over the first account’s picker. | Legacy phones can send multiple independent logins. See `companion-pairing.md` section 5. |
+| Phone setup opens the usual profile picker or Home | The receiver leaves when the phone finishes. Several approvals open Change Account over the first account’s picker. A delayed Sync completion leaves an open profile in place. | Legacy phones can send multiple independent logins. See `companion-pairing.md` section 5. |
 | A phone's setup has no limit on the accounts it sends | The server screen advertises `lim` (8), and a push past it, or one the registry could not keep beside the session's sign-ins, gets `limit_reached` | The registry's 32 KB budget (section 7.5) would otherwise push out an account the same setup signed in (`docs/companion-pairing.md` section 3) |
 | The sign-in screen advertises `login` to phones, adding an account included (companion multi-account design of 2026-11-04, section 2.2) | It advertises nothing and leaves out the "Have Silo on your phone?" hint; Change Account's Add server advertises `setup`, which takes any saved server again | The receiver recognises a sign-in by the session going from signed out to signed in; with an account open it cannot tell the screen's sign-in from that account (`docs/companion-pairing.md` section 3) |
 | Calendar shows all seven days, an empty one titled at reduced opacity over "Nothing scheduled" | Only days with events have a row; the week strip's dots mark them, and the audio guide says "Nothing scheduled" on a day without | A `RowList` row needs a focusable item, and a placeholder card would take focus for nothing |
@@ -3383,11 +3390,18 @@ days. Roku spends the fingerprint of an ambiguous invitation and continues
 reading. Earlier builds filtered the endpoint list before saving it, so
 pending invitations from those builds need a fresh invitation from the
 phone. Existing sign-ins keep their pairing.
-Setup, sign-in, the profile picker, Change Account and Settings › Accounts
-show Invitations for this TV while an offer is available. On setup and
-sign-in, press Up from the first row to review it. Opening it names
-the account and server. Accept starts verification. Decline permanently
-rejects that invitation. Later and Back defer it until wake or launch.
+Setup, sign-in and the profile picker show an Invitations for this TV
+shortcut. On setup and sign-in, press Up from the first row to review it.
+Change Account and Settings › Accounts list each invitation in inbox order.
+Select a row to review its server, account and exact HTTPS address. Accept
+starts verification and disables another decision while the check runs.
+Decline permanently rejects the invitation. Later and Back defer the
+shortcut until wake or launch. The individual rows remain available for
+review. When the selected invitation disappears, focus moves to the next
+row, the previous invitation at the end, or Set Up with Silo Sync when
+none remain. If an invitation ends during acceptance, Roku asks for a new
+one. Try again after a connection failure refreshes the inbox. The viewer
+chooses whether to accept again.
 An incoming offer leaves focus and playback alone. If a viewer is signed
 in when approval arrives, Roku saves the new login in Change Account.
 The picker and Change Account update as accounts and profiles arrive.
@@ -3419,12 +3433,13 @@ added later keys them with its ID, and its sign-out deletes them.
 account's profiles, as before, from the account's last profile list when
 the server cannot be reached. Change Account, in the picker's footer (in
 Change server's place) and in the avatar menu (in Switch Server's), shows
-a rail of the saved servers, each with its mark (its branding's
-`mark_url`, else the Silo project icon) and name, the active server first,
-then by last use, with Add server under them; beside it, the selected
-server's accounts, each with its profile count, the open one badged
-Current and one that needs to sign in again badged "Sign in again", then
-Add an account on that server. Left and Right move between the rail and the
+a scrolling rail of pending invitations, saved servers, Add server and
+Set Up with Silo Sync. Each server shows its name and mark (its branding's
+`mark_url`, else the Silo project icon). The active server comes first,
+then the others by last use. The pane beside the rail lists the selected
+server's accounts and profile counts. The open account has a Current
+badge. Expired accounts show "Sign in again". Add an account on that server
+follows the account list. Left and Right move between the rail and the
 accounts; an arrow shows when either has more rows to scroll. OK on an
 account makes it active, on its server, and shows its picker; on one that
 needs to sign in again, sign-in with its username filled in, where Back
@@ -3476,11 +3491,27 @@ signing in to a server with no account yet removes it. A refused refresh
 is not a sign-out: the account stays, its server with it, and with another
 session to go to Change Account shows it with "Sign in again".
 
-**Settings › Accounts** replaces the Server category: for each server, its
-accounts with their profile counts (OK signs out, or offers Sign In Again
-for an account that needs it), Add an account on {server}, Rename Server
-(the viewer's label, which wins over the server's own name), and Remove
-Server, which signs out of every account on it; then Add a server.
+**Settings › Accounts** combines the tvOS Server summary and account
+management in Roku's existing pane. The first row opens Set Up with Silo
+Sync. Its status shows Invitations for this TV when an invitation is
+pending, On when an open inbox belongs to a signed-in account, and Not
+paired otherwise. Entering the pane focuses the first invitation, the first
+account if there are no invitations, or the QR action if both lists are
+empty. The pane refreshes inboxes on entry and offers Try again on failure.
+
+For each saved server, the pane lists accounts with their profile counts
+(OK signs out or offers Sign In Again), Add an account on {server}, Rename
+Server (the viewer's label takes precedence) and Remove Server (signs out
+all its accounts). Add a server opens the address form. Advanced options
+exposes the HTTPS pairing relay, the only configurable Sync service on
+Roku. A phone supplies the inbox store when it pairs.
+
+From either account screen, Set Up with Silo Sync opens a QR code with
+nearby instructions and Cancel. Back or Cancel returns to the initiating
+row. Audio Guide reads the instructions and focused control. The QR
+payload stays out of spoken text. If a code cannot load, a single
+instruction for nearby setup keeps the recovery choices in the same
+column as the remote entry button.
 
 Roku-specific deviations from that design: by the project owner's
 decision of 2026-11-02, the picker shows one account at a time with a

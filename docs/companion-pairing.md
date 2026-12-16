@@ -53,6 +53,7 @@ The Roku runs the receiver only while one of these screens is current:
 | Screen | `st` | Condition |
 |---|---|---|
 | Server address (first run, Change server, or Change Account's Add server) | `setup` | always |
+| Set Up with Silo Sync from Settings › Accounts or Change Account | `setup` | while the pairing screen is open |
 | Sign in | `login` | signed out, and the server's deployment identity is known (`GET /api/v2/system/identity`); otherwise no advertisement |
 
 Sign-in pushed over the picker or Change Account to add an account, with
@@ -113,7 +114,16 @@ its UTC membership timestamp as `joinId`.
 
 First run shows the setup QR and nearby instructions. Use the remote
 opens the address form. Both that form and sign-in also offer the QR.
-The existing server approval QR remains available. Each setup QR contains
+The existing server approval QR remains available. Settings › Accounts
+and Change Account each offer Set Up with Silo Sync. Cancel or Back returns
+to the same row. A discovery connection alone leaves the setup choices
+available until the phone sends a server offer. An authenticated scan
+opens the receiver with Cancel available while the phone chooses accounts.
+
+A direct code can appear as soon as the local listener is ready. Without a
+local endpoint, the QR waits for the relay to open. If opening the relay
+or drawing the code fails, the viewer can request a new code. First run
+keeps Use the remote available throughout. Each setup QR contains
 `https://siloserver.org/pair#v2.<id>.<key>.<host:port>`. The random ID is 16
 bytes and the key is 32 bytes, both encoded as unpadded base64url. The last
 part is empty when local listening is unavailable. The QR renderer supports
@@ -124,8 +134,9 @@ advertises intent `tv` and platform `roku`.
 
 ApiTask opens the HTTPS relay and polls with a 35 second transport deadline.
 The relay waits up to 25 seconds. The default is `https://pair.siloserver.org`.
-Choose Advanced on the server screen to enter a custom HTTPS relay. Both
-devices must use the same relay for a remote pairing. An unused session
+Choose Advanced options on the server screen or in Settings › Accounts
+to enter a custom HTTPS relay. Both devices must use the same relay for
+a remote pairing. An unused session
 lasts two minutes, a connected one five. ControlTask honors the remaining
 time the relay reports, advances the mailbox cursor even past discarded
 frames and retries an unanswered send with the same ciphertext. It waits
@@ -298,13 +309,12 @@ one, and a card on the right for each step.
    - An additional push from the same phone can continue setup from the
      new account's picker or Home. Playback and a different viewer keep
      their screens.
-   - With several v1 accounts, if the viewer is still in setup or on the
-     last login's picker or Home, the first account opens at completion
-     (`useAccount` with its picker waiting for the viewer, which closes
-     its profile if it also signed in last and opened one), so it is
-     marked Current and Back from Change Account opens its picker; then
-     Change Account shows over that picker, on its server with focus on
-     its card.
+   - If several accounts signed in and the last login's picker is still
+     open, Roku opens the first account's picker. Change Account appears
+     over it with focus on that account, marked Current. Back returns to
+     its picker. A v2 inbox handoff may finish after a profile has opened.
+     Roku refreshes the inbox and leaves that viewer in place. A legacy
+     v1 session can still complete its account choice from Home.
    A later push that fails shows its failure until the next push or the
    end of the session, which goes on as above with the accounts that did
    sign in.

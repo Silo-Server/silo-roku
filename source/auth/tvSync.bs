@@ -32,27 +32,46 @@ namespace api.auth.coordinator
         return [persist(), publish(), reply(succeeded(input, { fingerprints: api.auth.inbox.fingerprints(mailbox) }))]
     end function
 
-    function syncView(state as Object) as Dynamic
-        if state.syncNotices.Count() > 0 then return state.syncNotices[0]
-        first = invalid
-        for each mailbox in state.saved.sync.boxes
-            if state.inboxReady.DoesExist(mailbox.id) and not state.pendingAccept.DoesExist(mailbox.id)
-                for each offer in mailbox.offers
-                    if not state.redeeming.DoesExist(offer.id) and api.auth.inbox.boundOffer(offer)
-                        account = offer.account
-                        if account = "" then account = offer.paired.account
-                        prompt = { id: offer.id, type: "offer", server: offer.name, account: account }
-                        if first = invalid
-                            first = prompt
-                            first.later = []
-                        else
-                            first.later.Push(prompt)
-                        end if
-                    end if
-                end for
-            end if
+    ' A pairing may survive a closed inbox. Only a reader that still owns
+    ' a signed-in account counts as On in Settings.
+    function hasLivePairing(state as Object) as Boolean
+        if state.saved.sync.boxes.Count() = 0 then return false
+        for each account in storage.savedAccounts(state.saved)
+            if account.paired = invalid or account.accessToken = "" then continue for
+            for each mailbox in state.saved.sync.boxes
+                if mailbox.device = account.paired.device then return true
+            end for
         end for
-        return first
+        return false
+    end function
+
+    ' addOffer gives each invitation its own local UUID, even when two
+    ' inboxes receive the same fingerprint. Never export the inbox ID,
+    ' fingerprint, binding, reader credentials or device code to the scene.
+    function syncInvitations(state as Object) as Object
+        items = []
+        for each mailbox in state.saved.sync.boxes
+            if not state.inboxReady.DoesExist(mailbox.id) then continue for
+            for each offer in mailbox.offers
+                if not api.auth.inbox.boundOffer(offer) then continue for
+                account = offer.account
+                if account = "" then account = offer.paired.account
+                name = offer.name
+                if name = "" then name = offer.endpoints[0]
+                busy = state.pendingAccept.DoesExist(mailbox.id) or state.redeeming.DoesExist(offer.id)
+                items.Push({ id: offer.id, type: "offer", server: name, account: account, endpoint: offer.endpoints[0], busy: busy })
+            end for
+        end for
+        return items
+    end function
+
+    function syncView(state as Object, invitations = invalid as Dynamic) as Dynamic
+        if state.syncNotices.Count() > 0 then return state.syncNotices[0]
+        if invitations = invalid then invitations = syncInvitations(state)
+        for each item in invitations
+            if not item.busy then return item
+        end for
+        return invalid
     end function
 
     function boxHasWork(state as Object, mailbox as Object) as Boolean
@@ -231,6 +250,8 @@ namespace api.auth.coordinator
             end for
             state.inboxReady.Delete(mailbox.id)
             state.inboxFull.Delete(mailbox.id)
+            state.inboxFailed.Delete(mailbox.id)
+            if state.pendingAccept.DoesExist(mailbox.id) then state.syncNotices.Push({ id: storage.newAccountId(), type: "ended" })
             state.pendingAccept.Delete(mailbox.id)
             return [persist(), publish()]
         end if
@@ -247,8 +268,11 @@ namespace api.auth.coordinator
         state.pendingAccept.Delete(mailbox.id)
         if result.ok <> true or not util.isObject(result.body) or type(result.body.entries) <> "roArray"
             state.inboxReady.Delete(mailbox.id)
+            state.inboxFailed[mailbox.id] = true
+            if accepted <> invalid then state.syncNotices.Push({ id: storage.newAccountId(), type: "failed" })
             return [publish()]
         end if
+        state.inboxFailed.Delete(mailbox.id)
         state.inboxReady[mailbox.id] = true
         ' Stage the page separately. No cursor, stock or note can change
         ' until the resulting record fits alongside all other logins.
@@ -279,6 +303,8 @@ namespace api.auth.coordinator
                 offer = mailbox.offers[index]
                 state.redeeming[offer.id] = true
                 actions.Push(syncCheck(state, { mailbox: mailbox, offer: offer }, offer.endpoints[0]))
+            else
+                state.syncNotices.Push({ id: storage.newAccountId(), type: "ended" })
             end if
         end if
         actions.Push(publish())
@@ -318,6 +344,7 @@ namespace api.auth.coordinator
                     state.pendingAccept[mailbox.id] = offer.id
                     if not syncBusy(state, mailbox) then actions.Push(boxRequest(state, mailbox))
                 else
+                    if util.isTrue(input.accept) then state.syncNotices.Push({ id: storage.newAccountId(), type: "ended" })
                     if not util.isTrue(input.accept) and eligible then api.auth.inbox.decline(mailbox, offer)
                     mailbox.offers.Delete(index)
                     actions.Append(syncOfferHandled(state, mailbox))
@@ -489,6 +516,8 @@ namespace api.auth.coordinator
         state.redeeming.Delete(offer.id)
         if result.status = 0 or result.status >= 500 or result.status = 429 or op.kind <> "syncRedeem"
             state.inboxReady.Delete(op.mailbox.id)
+            state.inboxFailed[op.mailbox.id] = true
+            state.syncNotices.Push({ id: storage.newAccountId(), type: "failed" })
             return [publish()]
         end if
         op.mailbox.offers.Delete(index)
