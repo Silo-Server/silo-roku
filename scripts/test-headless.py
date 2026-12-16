@@ -20,6 +20,7 @@ whenever every shard produced one, failures included
 (scripts/update-goldens.sh reads them). Standard library only; run it
 through scripts/test-headless.sh.
 """
+import argparse
 import concurrent.futures
 import json
 import os
@@ -240,18 +241,28 @@ def merge(shards):
 
 
 def main(args):
-    junit = args[:1] == ["--junit"]
-    if args[junit:]:
-        sys.exit("usage: scripts/test-headless.sh [--junit]")
+    parser = argparse.ArgumentParser(prog="scripts/test-headless.sh")
+    parser.add_argument("--junit", action="store_true")
+    parser.add_argument("--group", metavar="INDEX/TOTAL", default="1/1",
+                        help="run one group of shards, starting at 1")
+    options = parser.parse_args(args)
+    try:
+        index, total = map(int, options.group.split("/"))
+    except ValueError:
+        parser.error("--group expects INDEX/TOTAL")
+    if not 1 <= index <= total <= len(SHARDS):
+        parser.error(f"--group requires 1 <= INDEX <= TOTAL <= {len(SHARDS)}")
     jobs = max(1, int(os.environ.get("TEST_JOBS") or min(4, os.cpu_count() or 1)))
+    # Validate the entire plan before dividing the shards among runners.
     plan = specs_by_shard()
+    selected = SHARDS[index - 1::total]
     base = json.loads(BASE_CONFIG.read_text())
     if SPEC_ENTRY not in base["files"]:
         sys.exit(f"{BASE_CONFIG.name} no longer lists {SPEC_ENTRY}; update scripts/test-headless.py")
     shutil.rmtree(WORK, ignore_errors=True)
     printed = threading.Lock()
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(run_shard, base, name, entries, plan[name], printed) for name, entries in SHARDS]
+        futures = [pool.submit(run_shard, base, name, entries, plan[name], printed) for name, entries in selected]
         shards = [future.result() for future in futures]
 
     print("\nshard            tests   passed  seconds  result")
@@ -265,7 +276,7 @@ def main(args):
         if os.environ.get("GITHUB_ACTIONS") == "true":
             for shard in failed:
                 print(f"::error title=headless shard {shard['name']}::{shard['failure']}", flush=True)
-    if junit:
+    if options.junit:
         missing = [shard["name"] for shard in shards if shard["report"] is None]
         if missing:
             print(f"no complete JUnit report from shard {', '.join(missing)}", file=sys.stderr)
