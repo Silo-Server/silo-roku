@@ -1630,6 +1630,21 @@ their existing HD/FHD assets.
     season (after 300 ms on Roku; 5.9).
   - The episode rail is one row across adjacent seasons. The pill follows
     focus across a season boundary; a pill moves the row to its season.
+  - After `GET /api/v2/capabilities/unavailable-episodes` grants access, read
+    `GET /api/v2/catalog/items/{seasonId}/unavailable-episodes` for each
+    loaded season. Hide gaps on older servers and when the feature is off.
+    Compare dates with the local day. Today and later are Upcoming. Earlier
+    dates are Missing. Keep both out of playback, Next Up and shuffle.
+  - Fold more than three consecutive missing episodes into one card. OK
+    expands it. OK on either Fold card returns to the original stack.
+    The Roku remote uses Options on a stack instead of a long press so OK
+    can always expand the group. OK on a single missing card focuses the
+    action in the header. Press OK again to confirm. Upcoming cards have no action.
+  - When Requests status allows missing seasons, read each affected
+    season’s `request-state`. Send its offer unchanged to `createRequest`.
+    Notify me and Stop Notifying Me use the series follow endpoint with
+    `catalog_season_id`. After a write, wait for the loaded seasons to
+    refresh. Retry only reads status again. It never resends the write.
   - Stills: 360×200, radius 18, 40 px apart. The first sits at x 116, and
     nothing shows left of x 100. The focused still holds the leading slot
     until the last one is fully visible.

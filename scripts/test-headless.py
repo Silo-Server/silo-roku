@@ -70,7 +70,7 @@ SHARDS = [
     ("views", ["views"]),
     # The multi-episode row specs build detail pages; the views shard sat at
     # its heap limit without them.
-    ("detail-ranges", ["views/detailEpisodeRange.spec.bs"]),
+    ("detail-ranges", ["views/detailEpisodeRange.spec.bs", "views/detailGaps.spec.bs"]),
     ("player", ["player"]),
     # These two groups construct a player for every rendition or track.
     ("player-tracks", ["player/hlsRenditions.spec.bs", "player/nativeSubtitles.spec.bs"]),
