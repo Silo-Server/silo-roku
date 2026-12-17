@@ -166,8 +166,11 @@ only when every shard finishes within 5 minutes and reports
 `[Rooibos Result]: PASS` after at least one test; it prints each shard's output
 and a table of their counts and times, naming the cause and the case a shard
 crashed or timed out in. `npm test -- --junit` also merges the
-shards' reports into `reports/junit.xml`. Headless results are not device
-evidence.
+shards' reports into `reports/junit.xml`. CI runs three groups in parallel
+alongside the package checks. To repeat the first group locally, run
+`npm test -- --junit --group 1/3`. It writes `reports/junit-1-of-3.xml` and
+leaves the full suite report for `scripts/update-goldens.sh` alone.
+Headless results are not device evidence.
 
 `npm run ci` runs the pull request checks (`.github/workflows/ci.yml`) locally:
 lint, format, build, then `check:size` (the package stays under 3.5 MB),

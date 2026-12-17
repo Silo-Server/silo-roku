@@ -1,0 +1,356 @@
+import "pkg:/components/theme/requests.bs"
+import "pkg:/source/catalog/cards.bs"
+import "pkg:/source/catalog/episodeGaps.bs"
+import "pkg:/source/requests/detail.bs"
+import "pkg:/source/requests/episodeGaps.bs"
+import "pkg:/source/requests/ui.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' Optional, display-only additions to DetailSeries. The original RowContent
+' pages remain the only source for playback, shuffle and season suggestions.
+sub initGaps()
+    m.gapPages = {}
+    m.gapGeneration = 0
+    m.gapUnconfirmed = {}
+    m.gapSerial = 0
+    m.gapEnabled = false
+    m.gapWriting = false
+    m.gapRefreshing = false
+    m.gapClock = m.top.createChild("Timer")
+    m.gapClock.repeat = true
+    m.gapClock.duration = 60
+    m.gapClock.observeField("fire", "onGapDay")
+end sub
+
+function gapToday() as String
+    clock = CreateObject("roDateTime")
+    clock.ToLocalTime()
+    return Left(clock.ToISOString(), 10)
+end function
+
+sub checkGaps()
+    owner = requestsUi.currentKey()
+    if m.gapOwner <> owner
+        m.gapPages = {}
+        m.gapUnconfirmed = {}
+    end if
+    m.gapOwner = owner
+    m.gapDay = gapToday()
+    m.gapEnabled = false
+    m.gapAccess = invalid
+    m.gapStatusFailed = false
+    m.gapRefreshing = false
+    for each key in m.gapPages
+        m.gapPages[key].answer = invalid
+        m.gapPages[key].reading = false
+    end for
+    paintGapActions()
+    m.gapGeneration = m.gapGeneration + 1
+    for each kind in ["gapCapability", "gapList", "gapStatus", "gapState"]
+        cancelKind(kind)
+    end for
+    send(mediaRequests.gaps.capability(), { kind: "gapCapability" })
+end sub
+
+sub loadGaps(position as Integer)
+    if not m.gapEnabled or m.pages[position] = invalid or m.pages[position].getChildCount() = 0 then return
+    seasonId = m.seasonNodes[position].id
+    if seasonId = "" then return
+    request = mediaRequests.gaps.unavailable(seasonId, m.libraryId)
+    request.map = { kind: catalog.kind.EPISODES, gaps: true }
+    m.gapSerial = m.gapSerial + 1
+    ' Preserve an expanded run while a neighbouring season finishes first.
+    page = m.gapPages[position.ToStr()]
+    if page = invalid or page.seasonId <> seasonId then page = { seasonId: seasonId, unfolded: {}, rows: [], reading: false, missing: false }
+    page.serial = m.gapSerial
+    m.gapPages[position.ToStr()] = page
+    send(request, { kind: "gapList", season: position, serial: page.serial })
+end sub
+
+sub onGapAnswer(entry as Object, result as Object, content as Dynamic)
+    if entry.kind = "gapWrite"
+        finishGapWrite(entry, result)
+        return
+    end if
+    if m.gapOwner <> requestsUi.currentKey() then return
+    if entry.kind = "gapCapability"
+        m.gapEnabled = result.ok = true and mediaRequests.gaps.enabled(result.body)
+        if not m.gapEnabled
+            m.gapPages = {}
+            rebuildGapRail(activeId())
+            return
+        end if
+        if m.top.visible then m.gapClock.control = "start"
+        for i = 0 to m.pages.Count() - 1
+            loadGaps(i)
+        end for
+    else if entry.kind = "gapStatus"
+        m.gapAccess = mediaRequests.gaps.gate(result.body)
+        m.gapStatusFailed = not result.ok
+        if m.gapStatusFailed then m.gapAccess = invalid
+        if m.gapAccess <> invalid and m.gapAccess.available then readLoadedOffers()
+        paintGapActions()
+    else
+        page = m.gapPages[entry.season.ToStr()]
+        if page = invalid or page.serial <> entry.serial
+            if m.gapRefreshing then paintGapActions()
+            return
+        end if
+        if entry.kind = "gapList"
+            page.rows = []
+            page.content = invalid
+            if result.ok and content <> invalid
+                content.captionStyle = "episode"
+                content.lowTier = m.lowTier
+                content.cardRoom = [0, 0]
+                page.content = content
+                for each node in content.getChildren(-1, 0)
+                    if node.seasonNumber = m.seasonNodes[entry.season].seasonNumber
+                        page.rows.Push({ content_id: node.id, episode_number: node.episodeNum, season_number: node.seasonNumber, air_date: node.airDate, card: node })
+                    end if
+                end for
+            end if
+            mergeGapPage(entry.season, page)
+            rebuildGapRail(activeId())
+        else if entry.kind = "gapState" and entry.generation = m.gapGeneration
+            page.reading = false
+            if result.ok
+                page.answer = result.body
+                held = m.gapUnconfirmed[page.seasonId]
+                if held <> invalid and util.isObject(page.answer)
+                    if page.answer.state = "requested" and page.answer.tmdb_id = held and page.answer.season_number = m.seasonNodes[entry.season].seasonNumber then m.gapUnconfirmed.Delete(page.seasonId)
+                end if
+            end if
+            paintGapActions()
+        end if
+    end if
+end sub
+
+sub onGapDay()
+    day = gapToday()
+    if day = m.gapDay then return
+    m.gapDay = day
+    for each key in m.gapPages
+        mergeGapPage(key.ToInt(), m.gapPages[key])
+    end for
+    rebuildGapRail(activeId())
+end sub
+
+sub mergeGapPage(position as Integer, page as Object)
+    page.summaries = CreateObject("roSGNode", "RowContent")
+    page.summaries.setFields({ captionStyle: "episode", lowTier: m.lowTier, cardRoom: [0, 0] })
+    page.items = []
+    page.missing = false
+    playable = m.pages[position].getChildren(-1, 0)
+    for each item in catalog.gaps.merge(playable, page.rows, m.gapDay, page.unfolded)
+        if not util.isObject(item)
+            page.items.Push(item)
+        else
+            if item.gapKind <> "upcoming" then page.missing = true
+            page.items.Push(gapCard(item, page))
+        end if
+    end for
+    if page.missing then readGapOffer(position)
+end sub
+
+function gapCard(item as Object, page as Object) as Object
+    node = item.episode.card
+    date = catalog.cards.dateText(item.airDate, m.copy)
+    if item.runId <> ""
+        node = page.summaries.createChild("EpisodeGapContent")
+        label = i18n.plural("detail.missing.stackCount", item.count)
+        code = catalog.cards.episodeRangeTag(item.seasonNumber, item.episodeNum, item.lastNumber, i18n.text("catalog.episodeRangeTag"))
+        if item.gapKind = "fold" then label = i18n.text("detail.missing.fold")
+        node.setFields({ id: item.id, itemType: "gap", shape: catalog.shape.EPISODE, seasonNumber: item.seasonNumber, episodeNum: item.episodeNum, title: label, caption: code, artUri: m.detail.backdropUri })
+    end if
+    node.gapKind = item.gapKind
+    node.runId = item.runId
+    tag = i18n.text("detail.missing.tag")
+    detail = i18n.text("detail.missing.aired", { date: date })
+    if item.gapKind = "upcoming"
+        tag = i18n.text("detail.upcoming.tag")
+        detail = i18n.text("detail.upcoming.airs", { date: date })
+        if item.airDate = m.gapDay then detail = i18n.text("detail.upcoming.airsToday")
+    else if item.runId <> ""
+        tag = node.title
+        if item.lastDate <> item.airDate then detail = i18n.text("detail.missing.stackAired", { first: date, last: catalog.cards.dateText(item.lastDate, m.copy) })
+    end if
+    node.flags = [tag]
+    if item.gapKind = "stack" then node.timeTag = i18n.text("detail.missing.showAll")
+    node.captionDetail = detail
+    node.audioGuideText = catalog.cards.join([node.caption, tag, detail])
+    return node
+end function
+
+function activeGap() as Dynamic
+    if m.activeIndex < 0 or m.activeIndex >= m.railItems.Count() then return invalid
+    card = m.railItems[m.activeIndex]
+    if card.itemType = "gap" then return card
+    return invalid
+end function
+
+' Late lists may insert many cards before the active episode. Preserve
+' identity, not its old offset. The trailing Fold returns to the same stack.
+sub rebuildGapRail(id as String)
+    if id = "" or m.seasonIndex < 0 or m.pages[m.seasonIndex] = invalid then return
+    wasGap = activeGap() <> invalid
+    buildWindow()
+    index = catalog.series.indexOf(m.railItems, id)
+    if index < 0 then index = suggestedIndex()
+    if index < 0 then return
+    m.activeIndex = index
+    presentRail(index, false, 0)
+    if wasGap then setActive(index, true, true)
+end sub
+
+sub toggleGapRun(gap as Object)
+    page = m.gapPages[m.seasonIndex.ToStr()]
+    if page = invalid or not m.gapEnabled then return
+    page.unfolded[gap.runId] = gap.gapKind = "stack"
+    mergeGapPage(m.seasonIndex, page)
+    rebuildGapRail(gap.runId)
+end sub
+
+' Only a season with an aired gap needs an offer. A single status probe
+' serves the window, including pages which arrive while it is in flight.
+sub readGapOffer(position as Integer)
+    if not m.gapEnabled or m.gapWriting or m.gapOwner <> requestsUi.currentKey() then return
+    page = m.gapPages[position.ToStr()]
+    if page = invalid or not page.missing or page.reading or page.answer <> invalid then return
+    if m.gapAccess = invalid
+        for each pending in m.pending
+            if pending.kind = "gapStatus" then return
+        end for
+        m.gapStatusFailed = false
+        send(mediaRequests.gaps.status(), { kind: "gapStatus" })
+    else if m.gapAccess.available
+        page.reading = true
+        send(mediaRequests.gaps.state(page.seasonId, m.libraryId), { kind: "gapState", season: position, serial: page.serial, generation: m.gapGeneration })
+    end if
+end sub
+
+sub readLoadedOffers()
+    for each key in m.gapPages
+        readGapOffer(key.ToInt())
+    end for
+end sub
+
+function gapOperation(card as Object) as String
+    if card.gapKind = "upcoming" or card.gapKind = "fold" or not m.gapEnabled then return ""
+    if m.gapOwner <> requestsUi.currentKey() then return ""
+    if m.gapStatusFailed then return "retry"
+    if m.gapAccess = invalid or not m.gapAccess.available then return ""
+    page = m.gapPages[positionOf(card.seasonNumber).ToStr()]
+    if page = invalid then return ""
+    if m.gapWriting then return "pending"
+    if page.answer = invalid and not page.reading then return "retry"
+    operation = mediaRequests.gaps.action(page.answer, page.seasonId, card.seasonNumber, m.gapAccess.followSupported)
+    if operation = "request"
+        if m.gapUnconfirmed[page.seasonId] = page.answer.request.tmdb_id then return "retry"
+        if page.refused = page.answer.request.tmdb_id then return ""
+        if m.gapRefreshing then return "pending"
+    end if
+    return operation
+end function
+
+function gapHint(card as Object) as String
+    operation = gapOperation(card)
+    if operation = "request" then return i18n.text("detail.missing.optionsToRequest", { season: card.seasonNumber })
+    if operation = "follow" then return i18n.text("detail.missing.optionsToNotify")
+    if operation = "unfollow" then return i18n.text("detail.missing.optionsToStopNotifying")
+    if operation = "retry" then return i18n.text("states.retry")
+    if operation = "requested" then return i18n.text("detail.missing.requested")
+    if operation = "pending" then return i18n.text("detail.missing.requesting")
+    return ""
+end function
+
+sub addGapAction(items as Object)
+    card = activeGap()
+    operation = gapOperation(card)
+    if operation = "" then return
+    glyph = theme.requestsArt.PLUS
+    if operation = "request"
+        label = i18n.text("detail.missing.requestSeason", { season: card.seasonNumber })
+    else if operation = "follow"
+        label = i18n.text("detail.missing.notifyMe")
+        glyph = theme.requestsArt.BELL
+    else if operation = "unfollow"
+        label = i18n.text("requests.action.stopNotify")
+        glyph = theme.requestsArt.BELL_SLASH
+    else
+        label = gapHint(card)
+    end if
+    button = { key: "gapAction", pill: true, label: label, glyph: glyph, enabled: operation <> "requested" and operation <> "pending" }
+    if button.enabled
+        items.Unshift(button)
+    else
+        items.Push(button)
+    end if
+end sub
+
+sub paintGapActions()
+    if m.gapRefreshing
+        m.gapRefreshing = false
+        for each entry in m.pending
+            if entry.kind = "gapStatus" then m.gapRefreshing = true
+        end for
+        for each key in m.gapPages
+            if m.gapPages[key].reading then m.gapRefreshing = true
+        end for
+    end if
+    if activeGap() = invalid then return
+    updateActions()
+    describeShown()
+end sub
+
+sub submitGap()
+    card = activeGap()
+    if card = invalid or m.gapWriting then return
+    operation = gapOperation(card)
+    if operation = "retry"
+        position = positionOf(card.seasonNumber)
+        page = m.gapPages[position.ToStr()]
+        if page <> invalid then page.answer = invalid
+        readGapOffer(position)
+        paintGapActions()
+        return
+    end if
+    if operation <> "request" and operation <> "follow" and operation <> "unfollow" then return
+    page = m.gapPages[positionOf(card.seasonNumber).ToStr()]
+    request = mediaRequests.gaps.mutation(page.answer, page.seasonId, operation)
+    if request = invalid then return
+    m.gapWriting = true
+    m.gapGeneration = m.gapGeneration + 1
+    cancelKind("gapState")
+    for each key in m.gapPages
+        m.gapPages[key].reading = false
+        m.gapPages[key].answer = invalid
+    end for
+    send(request, { kind: "gapWrite", operation: operation, owner: m.gapOwner, season: card.seasonNumber, body: request.body })
+    paintGapActions()
+end sub
+
+sub finishGapWrite(entry as Object, result as Object)
+    m.gapWriting = false
+    if entry.owner <> requestsUi.currentKey() then return
+    requestsUi.changed()
+    if entry.operation = "request" and mediaRequests.detail.outcome(result, 201) = "uncertain"
+        ' A requestable read may race the write. Keep Retry read-only even
+        ' when the viewer leaves the rail window and reloads this season.
+        m.gapUnconfirmed[entry.body.catalog_season_id] = entry.body.tmdb_id
+        if m.top.visible then m.top.getScene().callFunc("showNotice", i18n.text("requests.notice.unconfirmedCreate"))
+    else if not result.ok
+        if entry.operation = "request" and result.status = 422
+            page = m.gapPages[positionOf(entry.season).ToStr()]
+            if page <> invalid then page.refused = entry.body.tmdb_id
+        end if
+        key = "requests.error.follow"
+        if entry.operation = "request" then key = "requests.error.create"
+        if m.top.visible then m.top.getScene().callFunc("showNotice", i18n.text(key))
+        if result.status = 403 then m.gapAccess = invalid
+    end if
+    m.gapRefreshing = true
+    readLoadedOffers()
+    paintGapActions()
+end sub

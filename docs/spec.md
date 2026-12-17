@@ -217,9 +217,12 @@ Platform:
   playback, launches titles, and hands off its profile
   ([`silocontrol.md`](silocontrol.md)), on in every build since 2026-10-25
   (decision D-7, section 15);
-- Watch Party at tvOS parity: hosting and joining rooms, host-pick and
-  vote rooms, the party picker, and playback in step with the room, on
-  Roku OS 16 or later, on in every build (decision D-10,
+- Watch Party on Roku OS 16 or later. Host or join, choose a title or
+  vote, then watch in sync. Servers advertising `party_upgrades` support
+  shared bookmarks, personal picks, manual skips for permitted guests,
+  activity notices and a countdown that prepares the next episode. Roku
+  honors the device autoplay setting and confirms a paused first frame
+  because Video exposes no reliable buffered range (decision D-10,
   [`watch-party.md`](watch-party.md)).
 
 Section 5 describes how each of these looks and behaves.
@@ -772,9 +775,15 @@ their existing HD/FHD assets.
     - Avatar appears when the profile list reports `farm_avatars_supported: true`.
       If that request fails, Try again reloads the list without clearing
       the form. A successful response without the flag hides the row.
-      Choose Animals, Farmers, Harvest, Buildings or Machines with OK, then
-      move down to the pictures. OK previews a picture and marks it with a
-      check. OK again clears it. Changing categories keeps the selection.
+      New Profile requests `GET /api/v2/profiles/avatar-catalog` with account
+      authentication and the applied language tag in `locale`. It displays
+      categories and pictures in server order with the labels the server
+      supplies. An unavailable, empty or malformed catalog falls back to the
+      original 40 presets. Pictures load from the current server under its
+      base path at `/profile-avatars/farm-<id>.png`.
+      Choose a category with OK, then move down to the pictures. OK previews
+      a picture and marks it with a check. OK again clears it. Changing
+      categories keeps the selection.
       A selection sends `avatar: "preset:farm-<id>"` when creating the profile.
       Otherwise the request omits `avatar`.
     - Name: a first-run field, "Profile name", typed with the Roku keyboard,
@@ -1385,10 +1394,9 @@ their existing HD/FHD assets.
     offers the lists (section 5.3).
   - More is a circle with three dots. OK opens its menu, the Version
     menu's popover with the title "MORE" and no check marks: on a series
-    first "Shuffle Season 2" (the season shown, named by its number even
-    when the server titles it, Specials by its title; once its episodes
-    are read, when two of them have a file and the server's shuffle
-    capability lists `season`) and "Shuffle Series" (when its seasons
+    first "Shuffle Season 2" or "Shuffle Specials" for the season shown
+    (when at least two episodes have a file and the shuffle capability
+    lists `season`) and "Shuffle Series" (when its seasons
     count more than one episode and the capability lists `series`), as
     tvOS's
     `TVSeriesDetailView` leads with them; then on a series whose hero
@@ -1611,7 +1619,10 @@ their existing HD/FHD assets.
   - Season pills: 52 px tall at y 694, 22 px text (SemiBold when selected),
     padding 24, 12 px apart. Selected: white 20%; resting: white 5%; focused:
     white with black text. No outline and no scaling. The selected pill is
-    centred.
+    centred. The pills, Watch Party picker and Shuffle use the season
+    number in the interface language ("Season 2"), even when the server
+    supplies a custom title. Season 0 and seasons marked `is_specials`
+    read "Specials".
   - Season order: Specials (season 0) first, then numbered seasons in order,
     as the server, the web app, and every Silo TV client list them. A
     series opens on a numbered season, never on Specials unless they are
@@ -1619,6 +1630,21 @@ their existing HD/FHD assets.
     season (after 300 ms on Roku; 5.9).
   - The episode rail is one row across adjacent seasons. The pill follows
     focus across a season boundary; a pill moves the row to its season.
+  - After `GET /api/v2/capabilities/unavailable-episodes` grants access, read
+    `GET /api/v2/catalog/items/{seasonId}/unavailable-episodes` for each
+    loaded season. Hide gaps on older servers and when the feature is off.
+    Compare dates with the local day. Today and later are Upcoming. Earlier
+    dates are Missing. Keep both out of playback, Next Up and shuffle.
+  - Fold more than three consecutive missing episodes into one card. OK
+    expands it. OK on either Fold card returns to the original stack.
+    The Roku remote uses Options on a stack instead of a long press so OK
+    can always expand the group. OK on a single missing card focuses the
+    action in the header. Press OK again to confirm. Upcoming cards have no action.
+  - When Requests status allows missing seasons, read each affected
+    season’s `request-state`. Send its offer unchanged to `createRequest`.
+    Notify me and Stop Notifying Me use the series follow endpoint with
+    `catalog_season_id`. After a write, wait for the loaded seasons to
+    refresh. Retry only reads status again. It never resends the write.
   - Stills: 360×200, radius 18, 40 px apart. The first sits at x 116, and
     nothing shows left of x 100. The focused still holds the leading slot
     until the last one is fully visible.
@@ -3527,7 +3553,8 @@ The first release consumes:
   player (section 5.7);
 - `GET /api/v2/recommendations/discover` for the For You tab's rows, and
   `GET /api/v2/calendar` for the Calendar tab's week (section 5.10);
-- `POST /api/v2/profiles` to create a profile as the household's primary
+- `GET /api/v2/profiles/avatar-catalog` for the localized farm pictures,
+  `POST /api/v2/profiles` to create a profile as the household's primary
   profile, and `GET /api/v2/user/libraries` without profile headers for the
   libraries a child profile may be given (sections 5.4 and 7.3);
 - `GET /api/v2/catalog/themes/capabilities` for whether theme music plays,
