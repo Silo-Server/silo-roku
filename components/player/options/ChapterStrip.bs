@@ -1,5 +1,6 @@
 import "pkg:/components/theme/helpers.bs"
 import "pkg:/components/theme/upNext.bs"
+import "pkg:/source/playback/trickplay.bs"
 import "pkg:/source/util/values.bs"
 
 ' tvOS's HUDChaptersPane in FHD px: the strip 1600 px wide (the transport's
@@ -14,6 +15,13 @@ import "pkg:/source/util/values.bs"
 ' card, after the 16 px play glyph on the chapter playing. Without an
 ' image, or until it loads, the card shows its number, 48 px Bold, on a
 ' dark backing. Cards are 10 px apart.
+'
+' The image is the seek preview at the chapter's start, as tvOS's
+' chapterThumbnail cuts it from the preview sheets: the tile scaled to
+' cover the card's image (scaledToFill) and cropped at its edges. Only the
+' cards in view load sheets, at most playback.trickplay.chapterSheets of
+' them, nearest the focused card first; a card whose sheet is left out, has
+' failed, or whose URLs have expired shows its number.
 const ART = "pkg:/images/player/"
 const PANEL_FILL = "pkg:/images/player/rounded_28_fill_$$RES$$.9.png"
 const PANEL_RING = "pkg:/images/player/rounded_28_ring_$$RES$$.9.png"
@@ -41,6 +49,10 @@ const RING_OPACITY = 0.14
 const CURRENT_WASH = 0.14
 const BACKING_COLOR = "0x2E2E2EFF"
 const CHIP_COLOR = "0x000000B3"
+' The current card's white 14% wash over the strip's glass, for the
+' corners around its image.
+const WASHED_GLASS = "0x3A3A3AFF"
+const WASHED_GLASS_OPACITY = 0.9
 
 sub init()
     m.top.findNode("fill").setFields({ uri: PANEL_FILL, blendColor: theme.player.GLASS, opacity: theme.player.GLASS_OPACITY, width: STRIP_WIDTH, height: STRIP_HEIGHT })
@@ -52,10 +64,41 @@ sub init()
     m.body = m.top.findNode("body")
     m.cards = []
     m.scroll = 0
-    ' Pooled cards, each { group, fill, backing, number, image, corners,
-    ' chip, chipFill, time, play, title, card }: card is the place in
-    ' cards it shows, or -1.
+    ' Pooled cards, each { group, fill, backing, number, sheet, corners,
+    ' chipFill, time, play, title, card, sheetIndex }: card is the
+    ' place in cards it shows, or -1; sheetIndex the sheet its image is cut
+    ' from, or -1.
     m.slots = []
+    ' The parsed manifest, or invalid; each tile's size covering the card's
+    ' image; how sheets decode; the sheets that failed, by index.
+    m.manifest = invalid
+    m.tileSize = invalid
+    m.decode = invalid
+    m.failed = {}
+    m.clock = CreateObject("roDateTime")
+end sub
+
+sub onPreviews()
+    value = m.top.previews
+    m.failed = {}
+    if playback.trickplay.isParsed(value)
+        m.manifest = value
+        m.tileSize = playback.trickplay.fillSize(value, IMAGE_WIDTH, IMAGE_HEIGHT)
+        m.decode = playback.trickplay.decodeSize(value)
+        for each slot in m.slots
+            sizeSheet(slot)
+        end for
+    else
+        m.manifest = invalid
+    end if
+    draw()
+end sub
+
+' A slot's sheet Poster decodes as the scrub preview's do and stretches to
+' the tile size.
+sub sizeSheet(slot as Object)
+    if m.manifest = invalid then return
+    slot.sheet.setFields({ loadWidth: m.decode.loadWidth, loadHeight: m.decode.loadHeight, width: m.manifest.columns * m.tileSize.width, height: m.manifest.rows * m.tileSize.height })
 end sub
 
 sub onCards()
@@ -71,7 +114,6 @@ sub onFocused()
     if focused >= 0 and focused < m.cards.Count()
         left = focused * (CARD_WIDTH + CARD_GAP)
         if m.top.reveal
-            m.top.reveal = false
             m.scroll = left - (m.viewport - CARD_WIDTH) \ 2
         else if left < m.scroll
             m.scroll = left
@@ -79,6 +121,7 @@ sub onFocused()
             m.scroll = left + CARD_WIDTH - m.viewport
         end if
     end if
+    m.top.reveal = false
     draw()
 end sub
 
@@ -95,22 +138,46 @@ sub draw()
     if m.scroll < 0 then m.scroll = 0
     m.body.translation = [-m.scroll, 0]
     first = m.scroll \ (CARD_WIDTH + CARD_GAP)
-    used = 0
+    shown = []
     if m.top.active
         for i = first to m.cards.Count() - 1
-            left = i * (CARD_WIDTH + CARD_GAP)
-            if left >= m.scroll + m.viewport then exit for
-            drawCard(takeSlot(used), i, left)
-            used = used + 1
+            if i * (CARD_WIDTH + CARD_GAP) >= m.scroll + m.viewport then exit for
+            shown.Push(i)
         end for
     end if
-    for i = used to m.slots.Count() - 1
+    sheets = loadableSheets(shown)
+    for i = 0 to shown.Count() - 1
+        drawCard(takeSlot(i), shown[i], shown[i] * (CARD_WIDTH + CARD_GAP), sheets)
+    end for
+    for i = shown.Count() to m.slots.Count() - 1
         slot = m.slots[i]
         slot.group.visible = false
         slot.card = -1
-        slot.image.uri = ""
+        slot.sheetIndex = -1
+        slot.sheet.uri = ""
     end for
 end sub
+
+' The sheets the cards in view may load (playback.trickplay.chapterSheets),
+' the focused card's first: none without previews or once their URLs are
+' about to expire, when the cards keep their numbers.
+function loadableSheets(shown as Object) as Object
+    if m.manifest = invalid then return []
+    m.clock.Mark()
+    if playback.trickplay.refreshReason(m.manifest, { now: m.clock.AsSeconds() }) = "expired" then return []
+    focused = m.top.focused
+    order = []
+    for each index in shown
+        order.Push({ index: index, distance: Abs(index - focused) })
+    end for
+    order.SortBy("distance")
+    starts = []
+    for each entry in order
+        seconds = m.cards[entry.index].start
+        if util.isNumber(seconds) then starts.Push(seconds)
+    end for
+    return playback.trickplay.chapterSheets(m.manifest, starts, m.top.tier)
+end function
 
 function takeSlot(index as Integer) as Object
     if index < m.slots.Count() then return m.slots[index]
@@ -121,10 +188,11 @@ function takeSlot(index as Integer) as Object
     backing.setFields({ color: BACKING_COLOR, width: IMAGE_WIDTH, height: IMAGE_HEIGHT, translation: [IMAGE_X, IMAGE_Y] })
     number = group.createChild("Label")
     number.setFields({ font: theme.font(theme.textStyle.HUD_CHAPTER_NUMBER), color: theme.color.WHITE, width: IMAGE_WIDTH, height: IMAGE_HEIGHT, translation: [IMAGE_X, IMAGE_Y], horizAlign: "center", vertAlign: "center" })
-    image = group.createChild("Poster")
-    ' Decoded at the card's size, whatever the server's still is.
-    image.setFields({ loadDisplayMode: "scaleToFill", loadWidth: IMAGE_WIDTH, loadHeight: IMAGE_HEIGHT, width: IMAGE_WIDTH, height: IMAGE_HEIGHT, translation: [IMAGE_X, IMAGE_Y], visible: false })
-    image.observeField("loadStatus", "onImageStatus")
+    frame = group.createChild("Group")
+    frame.setFields({ translation: [IMAGE_X, IMAGE_Y], clippingRect: [0, 0, IMAGE_WIDTH, IMAGE_HEIGHT] })
+    sheet = frame.createChild("Poster")
+    sheet.setFields({ loadDisplayMode: "limitSize", visible: false })
+    sheet.observeField("loadStatus", "onSheetStatus")
     corners = group.createChild("Poster")
     corners.setFields({ uri: CORNERS_ART, width: IMAGE_WIDTH, height: IMAGE_HEIGHT, translation: [IMAGE_X, IMAGE_Y] })
     chipFill = group.createChild("Poster")
@@ -135,12 +203,13 @@ function takeSlot(index as Integer) as Object
     play.setFields({ uri: ART + "play.png", width: PLAY_SIZE, height: PLAY_SIZE, translation: [IMAGE_X, TITLE_Y + (TITLE_HEIGHT - PLAY_SIZE) / 2] })
     title = group.createChild("Label")
     title.setFields({ font: theme.font(theme.textStyle.HUD_CHAPTER_TITLE), height: TITLE_HEIGHT, vertAlign: "center", wrap: false })
-    slot = { group: group, fill: fill, backing: backing, number: number, image: image, corners: corners, chipFill: chipFill, time: time, play: play, title: title, card: -1 }
+    slot = { group: group, fill: fill, backing: backing, number: number, sheet: sheet, corners: corners, chipFill: chipFill, time: time, play: play, title: title, card: -1, sheetIndex: -1 }
+    sizeSheet(slot)
     m.slots.Push(slot)
     return slot
 end function
 
-sub drawCard(slot as Object, index as Integer, left as Integer)
+sub drawCard(slot as Object, index as Integer, left as Integer, sheets as Object)
     card = m.cards[index]
     focused = index = m.top.focused
     checked = util.isTrue(card.checked)
@@ -151,18 +220,17 @@ sub drawCard(slot as Object, index as Integer, left as Integer)
     slot.fill.opacity = 1
     if not focused then slot.fill.opacity = CURRENT_WASH
     ' The corners take the colour around the image: white on the focused
-    ' card, else the strip's glass.
+    ' card, the wash over the glass on the chapter playing, else the
+    ' strip's glass.
     if focused
         slot.corners.setFields({ blendColor: theme.color.WHITE, opacity: 1 })
+    else if checked
+        slot.corners.setFields({ blendColor: WASHED_GLASS, opacity: WASHED_GLASS_OPACITY })
     else
         slot.corners.setFields({ blendColor: theme.player.GLASS, opacity: theme.player.GLASS_OPACITY })
     end if
     slot.number.text = util.text(card.number)
-    image = util.text(card.image)
-    if slot.image.uri <> image
-        slot.image.visible = false
-        slot.image.uri = image
-    end if
+    drawPreview(slot, card, sheets)
     slot.time.width = 0
     slot.time.text = util.text(card.time)
     chipWidth = Int(slot.time.boundingRect().width) + 2 * CHIP_PADDING
@@ -179,8 +247,36 @@ sub drawCard(slot as Object, index as Integer, left as Integer)
     slot.title.setFields({ text: util.text(card.title), color: textColor, translation: [titleX, TITLE_Y], width: IMAGE_X + IMAGE_WIDTH - titleX })
 end sub
 
-' An image shows once loaded; one that fails leaves the number.
-sub onImageStatus(event as Object)
+' The card's preview tile: its sheet moved so the tile, centred, fills the
+' image, loaded when the sheet may load; else no sheet, and the number
+' shows.
+sub drawPreview(slot as Object, card as Object, sheets as Object)
+    uri = ""
+    slot.sheetIndex = -1
+    if m.manifest <> invalid and util.isNumber(card.start)
+        tile = playback.trickplay.tileAt(m.manifest, card.start)
+        x = (IMAGE_WIDTH - m.tileSize.width) \ 2 - tile.column * m.tileSize.width
+        y = (IMAGE_HEIGHT - m.tileSize.height) \ 2 - tile.row * m.tileSize.height
+        slot.sheet.translation = [x, y]
+        if util.contains(sheets, tile.sheet) and not m.failed.DoesExist(tile.sheet.ToStr())
+            uri = m.manifest.sheets[tile.sheet]
+            slot.sheetIndex = tile.sheet
+        end if
+    end if
+    if slot.sheet.uri = uri then return
+    slot.sheet.visible = false
+    slot.sheet.uri = uri
+end sub
+
+' A sheet shows once loaded. One that fails is not asked for again: its
+' cards keep their numbers (the scrub preview asks for new URLs itself).
+sub onSheetStatus(event as Object)
     poster = event.getRoSGNode()
-    poster.visible = event.getData() = "ready" and poster.uri <> ""
+    status = event.getData()
+    poster.visible = status = "ready" and poster.uri <> ""
+    if status <> "failed" then return
+    for each slot in m.slots
+        if slot.sheet.isSameNode(poster) and slot.sheetIndex >= 0 then m.failed[slot.sheetIndex.ToStr()] = true
+    end for
+    draw()
 end sub

@@ -26,13 +26,14 @@
   play.png, pause.png     44 px glyphs (tvOS's 30 pt play.fill and pause.fill)
   skip_back.png, skip_forward.png, up_next.png, close.png
                           36 px glyphs (25 pt): a circular arrow each way with
-                          room for the skip interval, stacked cards
-                          (rectangle.stack.fill), and a cross
+                          room for the skip interval, Next Up's forward.end.fill,
+                          and a cross
   audio.png, subtitles.png, playback.png
                           the menu buttons' 36 px glyphs: speaker.wave.2,
                           captions.bubble, and slider.horizontal.3
-  stats.png, search.png   the menu rows' chart.bar and magnifyingglass, 36 px
-                          (Chapters and Info take up_next.png and info.png)
+  chapters.png, info_row.png, stats.png, search.png
+                          the menu rows' rectangle.stack, info.circle, chart.bar,
+                          and magnifyingglass outlines, 36 px
   seek_back.png, seek_forward.png
                           the rate chips' double triangles (backward.fill,
                           forward.fill), 40x28
@@ -165,13 +166,6 @@ def skip_arrow(mirror):
     return glyph(36, ring, head)
 
 
-def stack():
-    """rectangle.stack.fill: a filled card with two narrower edges behind it."""
-    return glyph(36, lambda x, y: in_rounded_rect(x, y, 6, 19, 42, 42, 4),
-                 lambda x, y: in_rounded_rect(x, y, 10, 12.5, 38, 16, 1.6),
-                 lambda x, y: in_rounded_rect(x, y, 14, 6, 34, 9.5, 1.6))
-
-
 def sliders():
     shapes = []
     for row, knob in ((12, 31), (24, 15), (36, 27)):
@@ -204,11 +198,35 @@ def captions():
                  lambda x, y: near_segment(x, y, (34, 26), (35, 26), 1.8))
 
 
+def outline(left, top, right, bottom, radius, stroke):
+    """A rounded rectangle's outline, stroke design units wide."""
+    return lambda x, y: (in_rounded_rect(x, y, left, top, right, bottom, radius)
+                         and not in_rounded_rect(x, y, left + stroke, top + stroke, right - stroke,
+                                                 bottom - stroke, max(radius - stroke, 0.5)))
+
+
 def chart():
-    """chart.bar.fill: three bars of rising height."""
-    return glyph(36, lambda x, y: in_rounded_rect(x, y, 6, 26, 15, 42, 2),
-                 lambda x, y: in_rounded_rect(x, y, 19.5, 8, 28.5, 42, 2),
-                 lambda x, y: in_rounded_rect(x, y, 33, 17, 42, 42, 2))
+    """chart.bar: three outlined bars of rising height."""
+    return glyph(36, outline(5, 26, 15, 43, 2.5, 3), outline(19, 8, 29, 43, 2.5, 3), outline(33, 17, 43, 43, 2.5, 3))
+
+
+def stack_outline():
+    """rectangle.stack: an outlined card with two narrower edges behind it."""
+    return glyph(36, outline(5, 18, 43, 43, 5, 3),
+                 lambda x, y: in_rounded_rect(x, y, 10, 11.5, 38, 14.5, 1.5),
+                 lambda x, y: in_rounded_rect(x, y, 15, 5, 33, 8, 1.5))
+
+
+def info_outline():
+    """info.circle: a ring with the i inside."""
+    return glyph(36, lambda x, y: abs(math.hypot(x - 24, y - 24) - 19.5) <= 1.7,
+                 lambda x, y: in_rounded_rect(x, y, 22, 21, 26, 34, 1.6),
+                 lambda x, y: math.hypot(x - 24, y - 15.5) <= 2.6)
+
+
+def forward_end(size):
+    """forward.end.fill: a triangle against a bar."""
+    return glyph(size, lambda x, y: in_polygon(x, y, [(8, 8), (8, 40), (33, 24)]), lambda x, y: in_rounded_rect(x, y, 35, 8, 41, 40, 1.5))
 
 
 def magnifier():
@@ -229,7 +247,7 @@ def seek(mirror):
 
 
 def skip_end():
-    return glyph(30, lambda x, y: in_polygon(x, y, [(8, 8), (8, 40), (33, 24)]), lambda x, y: in_rounded_rect(x, y, 35, 8, 41, 40, 1.5))
+    return forward_end(30)
 
 
 def check():
@@ -337,7 +355,9 @@ def images():
     yield "pause.png", pause()
     yield "skip_back.png", skip_arrow(False)
     yield "skip_forward.png", skip_arrow(True)
-    yield "up_next.png", stack()
+    yield "up_next.png", forward_end(36)
+    yield "chapters.png", stack_outline()
+    yield "info_row.png", info_outline()
     yield "playback.png", sliders()
     yield "audio.png", speaker()
     yield "subtitles.png", captions()
