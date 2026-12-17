@@ -2594,8 +2594,11 @@ Settings and retains its seven-row scrolling window.
   suggested languages. After a Metadata Language change Home reads its rows
   again the next time it shows.
 - **Appearance** (*Home, cards, and title pages*): under Title Pages, Show
-  Title Art (`ui.title_art`, inline switch, profile scope; `"Show logo artwork
-  instead of plain text."`); Theme music (single combined picker `Off | Once |
+  Title Art (`ui.title_art`) and Apply to all devices. Show Title Art writes
+  to this Roku unless the effective source is the profile. Turning on Apply to
+  all devices saves the current choice to the profile. Turning it off saves
+  the current choice to this Roku before clearing the profile row.
+  Theme music (single combined picker `Off | Once |
   Loop`, shown when the server offers theme music via
   `GET /api/v2/catalog/themes/capabilities`; `"Play a show’s theme while
   viewing its page."`, reading `ui.theme_music_enabled` and
