@@ -2632,9 +2632,10 @@ Settings and retains its seven-row scrolling window.
 - **Subtitles** (*Tracks and caption style*): under Subtitle Tracks, Language
   (`playback.subtitle_language`), Behavior (`playback.subtitle_mode`), and
   Show Forced Subtitles (`playback.show_forced_subtitles`, inline switch). All
-  three write at `profile` scope and automatically clear (`DELETE`) any stale
-  `profile_device` override first while leaving series and library exceptions
-  untouched. Below the tracks, a quiet non-interactive note reads `"Follows
+  three write at `profile` scope first and automatically clear (`DELETE`) any
+  stale `profile_device` override only after the profile write succeeds, while
+  leaving series and library exceptions untouched. Below the tracks, a quiet
+  non-interactive note reads `"Follows
   Roku Settings › Accessibility › Captions."`.
 - **Account & Server** (*Servers, accounts, and sign-in*): active server info
   and saved servers with their accounts, Add an account, Rename Server, Remove
@@ -3677,9 +3678,11 @@ with a typed `{ "value": ... }` body and an explicit `scope` query. Playback
 controls (other than video skip intervals) and theme music use `profile_device`,
 with overridden Playback rows marked `Custom` and cleared as a group by Reset
 playback for this device (sending `DELETE` at `profile_device` for Playback
-keys only). App language and the three subtitle track controls write at
-`profile` scope after clearing any stale `profile_device` override (leaving
-series and library exceptions intact). Title art, video skip intervals, the
+keys only). App language writes at `profile` scope after clearing any stale
+`profile_device` override; the three subtitle track controls write at `profile`
+scope first and clear any stale `profile_device` override only after the
+profile write succeeds (leaving series and library exceptions intact). Title
+art, video skip intervals, the
 spoiler settings, and metadata language use `profile`, as required by their
 resolution order or allowed scopes. The fixed bottom caption bar shows concise
 help for the focused row. It reads the server contract first and offers
