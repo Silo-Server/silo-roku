@@ -17,7 +17,7 @@
 # The commit defaults to the pin below; fetch it in the checkout first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pinned=e0effaf44c45cf56ea6b97496077e8fab8808e40
+pinned=48187ee384d3dfcfa850a69d22563f4587339251
 server=${1:?usage: scripts/sync-fixtures.sh <silo-server checkout> [commit]}
 commit=${2:-$pinned}
 
@@ -90,7 +90,7 @@ OPERATIONS |= CATALOG
 # The keys Settings edits (settings.supportedControls).
 SETTINGS = [
     "ui.title_art", "playback.preferred_quality", "playback.max_bitrate_kbps", "playback.audio_language",
-    "playback.auto_play_next", "playback.intro_skip_mode", "playback.auto_skip_credits", "playback.auto_skip_recap", "playback.buffering_quality_mode",
+    "playback.auto_play_next", "playback.next_up_enabled", "playback.intro_skip_mode", "playback.auto_skip_credits", "playback.auto_skip_recap", "playback.buffering_quality_mode",
     "player.video_skip_back_seconds", "player.video_skip_forward_seconds",
     "catalog.hide_unwatched_episode_images", "catalog.hide_unwatched_episode_overviews",
     "playback.subtitle_language", "playback.subtitle_mode", "playback.show_forced_subtitles",
