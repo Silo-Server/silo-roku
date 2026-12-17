@@ -73,8 +73,11 @@ SHARDS = [
     # its heap limit without them.
     ("detail-ranges", ["views/detailEpisodeRange.spec.bs", "views/detailGaps.spec.bs"]),
     ("player", ["player"]),
-    # These two groups construct a player for every rendition or track.
-    ("player-tracks", ["player/hlsRenditions.spec.bs", "player/nativeSubtitles.spec.bs"]),
+    # These two groups construct a player for every rendition or track; the
+    # native-subtitle specs tipped the shared shard over its heap once the
+    # transport gained its menu buttons.
+    ("player-tracks", ["player/hlsRenditions.spec.bs"]),
+    ("player-native", ["player/nativeSubtitles.spec.bs"]),
     # The player shard sat at its heap limit (it ran out at 1,900 MB before
     # the shared catalog arrived), and the catalog's larger tables tipped it
     # over on CI: the card overlay specs run on their own.

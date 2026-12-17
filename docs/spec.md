@@ -188,11 +188,11 @@ Play:
 - direct play, HLS remux, and HLS transcode, as protocol v3 plans them;
 - play/pause, skip, the rate ladder, scrubbing, Replay, and stop;
 - seek-preview thumbnails (trickplay) from the server's sprite sheets;
-- chapters from the watch projection: a Chapters tab in Options that seeks
-  to a chapter, the chapter playing in Info, and ticks on the scrubber
-  (section 5.7);
+- chapters from the watch projection: Chapters cards in the Playback menu
+  that seek to a chapter, the chapter playing in Info, and ticks on the
+  scrubber (section 5.7);
 - audio, subtitle, and quality selection through replan;
-- Search Subtitles… in the player's Options: the server's subtitle
+- Search Subtitles… in the player's Subtitles menu: the server's subtitle
   providers searched for the playing file in a language the viewer picks,
   and the result chosen downloaded and turned on, when the server offers
   it (`GET /api/v2/subtitles/providers/status`, section 5.7);
@@ -279,7 +279,7 @@ supported settings are available there (section 5.8.1).
 - Silo server first-run setup and administration;
 - library creation, scanning, metadata editing, or user management;
 - plugin administration surfaces;
-- playback speed and the Aspect choice in the player's Options (tvOS,
+- playback speed and the Aspect choice in the player's Playback menu (tvOS,
   Android TV), which Roku has no supported way to draw (section 5.9);
 - live TV, OTA/DVB tuners, IPTV, EPG/XMLTV, DVR, `.strm`, or arbitrary remote
   stream playback.
@@ -1578,8 +1578,8 @@ their existing HD/FHD assets.
     (`effective_subtitle_language`, which a pick here can move to the
     series) first, the others by name, tracks without a language last, and
     within a language by format (SRT first, bitmap formats last), then full
-    dialogue, forced, and SDH, the default first; Options' Subtitles list
-    (5.7) has the same order and words (5.9). The readout names what Auto plays beside the audio in effect,
+    dialogue, forced, and SDH, the default first; the player's subtitle
+    track list (5.7) has the same order and words (5.9). The readout names what Auto plays beside the audio in effect,
     by the profile's preferences (section 9.7) over the version's tracks
     ("Auto · English (Forced) · PGS", or "Auto · None"), "Off", or the track
     chosen ("English (SDH) · SRT"). Auto's audio is the track a start that
@@ -1928,8 +1928,9 @@ season artwork and overviews always show.
 
 ### 5.7 Player
 
-The player's chrome follows tvOS (D9), keeping Roku's caption modes in the
-Subtitles tab (criterion 4.8).
+The player's chrome follows tvOS (D9; silo-apple#1449's menus beside the
+timeline), keeping Roku's caption modes in the Subtitles menu (criterion
+4.8).
 
 - **Controls overlay.**
   - Gradient: covers the bottom 600 px, clear to black 94% with cubic
@@ -1961,14 +1962,22 @@ Subtitles tab (criterion 4.8).
     28 px SemiBold with monospaced digits. While the viewer scrubs or the rate
     ladder runs, both follow the position being chosen and change with it;
     cancelling returns them to the playing position.
-  - Buttons: 66 px circles with no labels.
-    - Left: skip back, play/pause, and skip forward, 10 px apart.
-    - Right: Up Next (while it has something to show: a next episode or an
-      On Deck item, or either still loading), Options, and Close.
+  - Buttons: 66 px tall, 10 px apart.
+    - Left: skip back, play/pause, and skip forward, circles with no
+      labels.
+    - Right: Up Next (a circle, while it has something to show: a next
+      episode or an On Deck item, or either still loading); the menu
+      buttons, capsules with a glyph and the menu's name in 24 px SemiBold
+      (19 px of padding, the glyph 10 px before the name): Audio (with more
+      than one audio track), Subtitles (always on Roku; 5.9), and Playback;
+      and Close (a circle).
     - At rest they are black 35% with a 1 px white 22% ring; focused, they are
-      pure white with a black glyph, without scaling.
+      pure white with a black glyph and name, without scaling. The open
+      menu's button rests on white 22%.
   - Focus: the controls open with focus on the scrubber.
-  - They are not drawn while Options is open.
+  - While a menu is open the controls stay in view with nothing focused
+    (no knob on the scrubber), and the skip pills give way to it; they
+    hide under Info, and the title block hides under the Chapters strip.
   - Captions: Roku's are hidden while the controls show and return as they
     hide (5.9).
   - Showing and hiding: a title starts on black behind the spinner, with
@@ -1979,7 +1988,7 @@ Subtitles tab (criterion 4.8).
 - **Status and notices.**
   - A start, a stall, or a reconnection's reload shows the 128 px spinner
     (5.8) without text, centred on the picture (Up Next's frame while it
-    shows, and 28 px under an open Options panel). It appears after 0.5 s
+    shows, and 28 px under Info while it shows). It appears after 0.5 s
     of loading or buffering and stays at least 0.5 s.
   - Roku's own busy states (5.9) show by name with a small spinner in a
     capsule at the top right (y 124, right edge 1760), in 20 px Medium at
@@ -1989,8 +1998,7 @@ Subtitles tab (criterion 4.8).
     30 px SemiBold title, and a 24 px message at 72%, for example
     "Reconnecting…" / "The connection to the server was lost. Playback will
     continue where you left off."
-  - Notices draw over the Options panel. The busy capsule moves to y 560
-    while Options is open.
+  - Notices draw over the menus.
   - The buffering card follows tvOS's (`TVBufferingQualityPill`): a glass
     card at the top right, at y 140, below any notice. The prompt reads
     "Playback keeps buffering" over "Try a lower quality to keep watching",
@@ -1998,7 +2006,7 @@ Subtitles tab (criterion 4.8).
     lowered to stop buffering" with Restore quality. A 4 px track along its
     bottom drains over 15 s and stands still while paused. A skip pill
     (Skip Intro, Skip Recap, or Skip Credits, timed or back with the
-    controls), Up Next, Options, and the error screen hold it back with its
+    controls), Up Next, a menu, and the error screen hold it back with its
     time left. With the controls hidden, OK presses the lit capsule and Left
     and Right move between the prompt's two; with them shown, the card takes
     focus as it appears and Down returns to the scrubber. Back on the
@@ -2006,86 +2014,98 @@ Subtitles tab (criterion 4.8).
     pending seek and before Skip Intro. "Quality lowered to stop buffering"
     and "Can't lower quality for this video" show as information notices
     for 5 s (section 9.7).
-- **Options panel.**
-  - Tabs: pills above the panel, centred at y 92, 12 px apart, 22 px
-    SemiBold, about 46 px tall. The active tab is white with black text, and
-    stays white while focus is in its pane. Other tabs are black 45% with a
-    1 px white 18% ring.
-  - Panel: 14 px below the tabs, 1100×380, padding 28/22, radius 28, filled
-    `#1A1A1A` at 88%, with a 1 px white 14% stroke.
-  - Tabs shown: Info, Stats, Video, Audio (when the version lists audio
-    tracks), Subtitles (always on Roku; 5.9), and Chapters (when the
-    playing version has chapters, as on both TV apps). When an update drops the
-    tab shown, the tab that takes its place (else the last) shows.
-  - Columns: each tab is laid out in columns 48 px apart, each under a 14 px
-    SemiBold uppercase header at 50%.
-    - Info: TITLE (series, title, "S1 · E2", "2024 · 1h 42m", overview,
-      which takes the whole lines left, the last ending in an ellipsis) and
-      STREAM (resolution, HDR, codec, and audio badges, then Route, Audio,
-      and Subtitles rows, and Chapter, the chapter playing, once the first
-      has begun).
-    - Stats: two columns of the plan's and player's non-secret state.
-    - Video: PLAYBACK and SYNC.
-      - PLAYBACK holds the Quality row, shown only when the plan offers a
-        choice beyond Auto and source aliases. Its value is the checked
-        choice ("1080p (8 Mbps)"); with no row checked, the session's
-        quality preference as tvOS names it ("Up to 1080p HD", "4K"), so it
-        reads Auto only while Auto is checked; "Switching…" while a switch
-        runs. OK opens a 620 px picker centred in the panel, over the pane
-        dimmed to 28%, with the tabs clear above it: four whole rows at
-        most, 24 px Medium, the checked row washed white 14% with a check
-        (black on the focused row), opening on the checked row near the
-        middle. Each entry is named by its display name, else its label.
-        The check, as tvOS lights a row: Auto under an Auto preference;
-        else the plan's `active_quality`; else the row a preference names
-        exactly (a rung chosen here). A saved resolution under a plan that
-        reports no rung checks nothing.
-      - SYNC holds the Auto-play next toggle for episodes, which lasts for
-        the session.
-    - Audio: TRACKS, each track's own title cleaned as the detail Audio
-      Tracks menu cleans it (5.6), and OPTIONS (Channels, Codec).
-    - Subtitles: TRACKS (Off, then the plan's tracks) and CAPTIONS (Roku's
-      caption modes, section 9.7 and 5.9). The tracks are in the detail
+- **Menus** (tvOS's `TVPlayerMenu`, silo-apple#1449). Each menu button
+  opens its own menu above the timeline at its right end; Down with the
+  controls hidden opens Info at the top of the screen.
+  - A menu: 570 px wide, its bottom right corner at x 1760, y 764, padding
+    20, radius 28, filled `#1A1A1A` at 88% with a 1 px white 14% stroke, as
+    tall as its sections up to 540 px of rows, which scroll a row at a time
+    showing whole rows only (5.9). Sections are 18 px apart, each under a
+    14 px SemiBold uppercase header at 50%, 14 px in and 8 px over its rows,
+    which are 2 px apart. A section without rows shows no header.
+  - Audio: AUDIO, the version's tracks, each led by its language and its
+    own title cleaned as the detail Audio Tracks menu cleans it (5.6), with
+    codec, layout, and Default on the line under. Focus opens on the track
+    playing.
+  - Subtitles: TRACKS, a Subtitles row naming the plan's subtitle (Off,
+    else "English (Signs & Songs, Forced)", with "Not showing" or
+    "Loading…" after it as Roku draws it), which opens the track list in the
+    menu's place while the plan lists tracks, and a Captions row naming
+    Roku's caption mode, which opens its picker (section 9.7 and 5.9); and
+    OPTIONS, Search Subtitles… while a plan plays and the server has not
+    said its subtitle providers are unavailable (Search Subtitles, below).
+    tvOS's AI subtitles, Timing, and Style have no Roku counterpart (5.9).
+    - The track list: SUBTITLES, Off and the plan's tracks in the detail
       Subtitles menu's order and words (5.6): the watch projection's
       `effective_subtitle_language` first, the other languages by name,
       those without one last, and within a language SRT, ASS, SSA, WebVTT,
       TX3G, PGS, then the rest, full before forced before SDH, the default
       first (tvOS's `SubtitleDisplayOrder`). A track only the plan lists (a
       sidecar the projection does not name) takes its language's place
-      here and is not in the detail menu, as on tvOS.
-      CAPTIONS ends with Search Subtitles…, a setting row with a chevron,
-      while a plan plays and the server has not said its subtitle
-      providers are unavailable (Search Subtitles, below).
-    - Chapters: CHAPTERS, a row for each chapter of the playing version
-      (the watch projection's `chapters`, section 8.1): its number ("01")
-      in a 44 px column at 55%, its title (an untitled one "Chapter 2", by
-      its place), and its start time ("12:05") at the right at 65%, with a
-      play glyph 10 px before the time on the chapter playing, the last
-      whose start has passed. Focus enters on that row. OK seeks to the
-      chapter's start, the one playing included, and closes Options so
-      the seek shows, as tvOS's HUD dismisses.
+      here and is not in the detail menu, as on tvOS. Focus opens on the
+      track that holds.
+  - Playback: Chapters (when the playing version has chapters) and Info,
+    which open in the menu's place; PICTURE, the Quality row; and PLAYBACK,
+    Auto-play next for an episode outside a Watch Party, and Stats, which
+    opens in the menu's place. Chapters, Info, and Stats lead with their
+    glyph. tvOS's Aspect, Speed, and Sleep timer have no Roku counterpart
+    (5.9).
+    - Quality shows only when the plan offers a choice beyond Auto and
+      source aliases, else a line naming the quality. Its value is the
+      checked choice ("1080p (8 Mbps)"); with no row checked, the session's
+      quality preference as tvOS names it ("Up to 1080p HD", "4K"), so it
+      reads Auto only while Auto is checked; "Switching…" while a switch
+      runs, when it opens nothing. Each entry is named by its display name,
+      else its label. The check, as tvOS lights a row: Auto under an Auto
+      preference; else the plan's `active_quality`; else the row a
+      preference names exactly (a rung chosen here). A saved resolution
+      under a plan that reports no rung checks nothing.
+    - Auto-play next is a toggle: OK flips it, the menu stays open, and the
+      choice lasts for the session.
+    - Chapters: a glass strip the transport's width (x 160 to 1760), its
+      bottom at y 764, padding 16, radius 28, of 256 by 144 cards 10 px
+      apart, each inside tvOS's row button (14 px across, 11 px down, radius
+      18): the chapter's image (the server's `thumbnail_url`), else its
+      number ("01") in 48 px Bold on a dark backing; its start time in an
+      18 px tabular capsule, black 70%, 8 px inside the image's bottom
+      right; and its title (an untitled one "Chapter 2", by its place) in
+      22 px SemiBold 10 px under the image, after a 16 px play glyph on the
+      chapter playing, the last whose start has passed, which rests on a
+      white 14% wash. The focused card is white with black text. Focus
+      opens on the chapter playing, centred; Left and Right move along the
+      cards.
+    - Info: 1100 by 380 at x 410, y 120, padding 30, in TITLE (series,
+      title, "S1 · E2", "2024 · 1h 42m", overview, which takes the whole
+      lines left, the last ending in an ellipsis) and STREAM (resolution,
+      HDR, codec, and audio badges, then Route, Audio, Subtitles, and
+      Chapter, the chapter playing, once the first has begun, and File)
+      columns 48 px apart under the same headers. The controls hide under
+      it.
+    - Stats: two columns of the plan's and player's non-secret state, 1040
+      px wide, padding 28, at most 394 px tall, in the menu's corner.
   - Rows:
     - A track row has its language first in 22 px Medium, then a second line
       of title · format · Default · Forced · SDH in 17 px at 55%. It is about
       72 px tall.
-    - A setting row is 48 px.
-    - A focused row has a white fill with radius 10.
+    - A setting row is 48 px: its label (after a 24 px glyph box on rows
+      that have one), its value in 22 px SemiBold at 72%, and a chevron on a
+      row that opens something.
+    - A focused row has a white fill with radius 10 and black text.
     - A check at the right marks the current choice.
-    - A column shows whole rows only; it scrolls to keep the focused row in
-      view, with a row's top at the column's (5.9).
-  - Opening:
-    - Options opens on the tab used last in this player (Info the first
-      time).
-    - Down with the controls hidden opens Video.
-    - `*` reaches the panel only on Roku players that pass the key on
-      (section 5.9).
-  - Keys: Left and Right move along the tabs. Down enters a tab's first
-    column on the row last focused there; Left and Right move between
-    columns; Up from a column's top returns to the tabs. Back closes the
-    picker first, then the panel, at the first press, wherever focus is.
-  - After a pick other than a chapter, the panel stays open with focus on
-    the row, as in both apps, whether the new plan switches in place or reloads the title, and
-    the panel keeps focus across the reload.
+  - A picker (Quality, Captions) takes the menu's place, its bottom right
+    corner where the menu's was: 620 px wide, padding 34 by 28, its title
+    30 px SemiBold 18 px over rows of 24 px Medium, as many whole rows as
+    520 px hold, opening on the checked row near the middle; the checked
+    row washed white 14% with a check (black on the focused row).
+  - Keys: Up and Down move along a list's rows, Left and Right along the
+    Chapters cards, and OK acts. Choosing a track, a picker's option, or a
+    chapter closes the whole menu; a toggle leaves it open. Back steps out
+    one level: the picker, then the page a row opened (the track list,
+    Chapters, Info, or Stats, back on the row that opened it), then the
+    menu. Closing a menu returns focus to its button, or leaves the
+    controls hidden after Info opened with them hidden.
+  - `*` opens Playback over the controls on Roku players that pass the key
+    on (section 5.9).
 - **Remote keys.**
 
   | Roku key | Controls hidden | Controls shown |
@@ -2093,8 +2113,8 @@ Subtitles tab (criterion 4.8).
   | Left / Right | Skip back / forward on release (the profile's values, default 10 s / 30 s); hold 300 ms for the rate ladder | On the scrubber, skip and hold as when hidden; elsewhere, move focus |
   | OK | Show controls | Activate the focused button; on the scrubber, commit a pending seek, else toggle play/pause |
   | Up | Show controls | Move focus |
-  | Down | Open Options on Video | Move focus to the buttons |
-  | `*` (Options) | Roku's caption and audio overlay: the `Video` node keeps focus (implementation plan section 6.10) | Open Options on Video on a Roku player that passes the key on; a Roku TV opens its own menu instead (section 5.9) |
+  | Down | Open Info at the top of the screen | From the scrubber, move focus to the buttons; on the buttons, nothing (5.9) |
+  | `*` (Options) | Roku's caption and audio overlay: the `Video` node keeps focus (implementation plan section 6.10) | Open the Playback menu on a Roku player that passes the key on; a Roku TV opens its own menu instead (section 5.9) |
   | Play/Pause | Toggle | Toggle; while a seek is pending, commit it and resume |
   | Replay | Skip back by the skip-back value clamped to 10–25 s (criterion 4.9) | Same |
   | Rewind / Fast-forward | Show the controls on the scrubber and start the rate ladder; each press steps up | Start the rate ladder; each press steps up |
@@ -2130,20 +2150,19 @@ Subtitles tab (criterion 4.8).
   under "Previews aren't available for this title".
 - **Search Subtitles**, as tvOS's SubtitleSearchMenu (silo-apple
   `791b1e0e`; assumptions AG-490 to AG-495).
-  - Offered: the Subtitles tab's Search Subtitles… row shows while a plan
+  - Offered: the Subtitles menu's Search Subtitles… row shows while a plan
     plays a file. The player reads `GET /api/v2/subtitles/providers/status`
-    each time Options opens, and only an answer hides the row: `enabled`
+    each time a menu opens, and only an answer hides the row: `enabled`
     false, a `state` other than `available`, or `allowed` false. Before
     the first answer, and after a failed read, the row shows, as tvOS's
     `SubtitleProvidersStore` does. An answer of no that arrives while the
     panel sits on its language list replaces the list with "Subtitle
     search is not set up on this server." and Back.
-  - The panel opens over the Options panel, which stays open but hidden: a
+  - The panel opens over the Subtitles menu, which stays open but hidden: a
     900 by 780 px glass panel centred over the video dimmed to 45%, radius
     28 with a 1 px white 18% outline, padding 34 by 28. The title "Search
     Subtitles" is 30 px SemiBold, the line under it 17 px at white 65%,
-    and a hint at the foot 17 px at 55%. Rows are the Options panel's
-    track rows (72 px, name over details), section names are 14 px
+    and a hint at the foot 17 px at 55%. Rows are the menus' track rows (72 px, name over details), section names are 14 px
     SemiBold uppercase at 50%, and lines of copy 22 px. The rows scroll to
     keep focus in view.
   - Languages: "Choose a language to find subtitles for this video." The
@@ -2168,7 +2187,7 @@ Subtitles tab (criterion 4.8).
     the result. Its row says "Adding subtitle…" at the right, the others
     dim and take no focus, and Back does nothing until it settles. A
     stored subtitle is brought into playback (section 9.7); once its plan
-    selects it, with Roku's captions On, the panel and Options close.
+    selects it, with Roku's captions On, the panel and the menu close.
   - A refusal shows its message with Back: "Subtitle providers are busy.
     Try again in a minute." (429), "This server does not allow subtitle
     downloads here." (403), "That subtitle is no longer available. Try
@@ -2186,8 +2205,8 @@ Subtitles tab (criterion 4.8).
     panel stays open; choosing it shows the message again.
   - Back from results, a failure, or a search returns to the languages
     (a search in flight is cancelled); from the languages it returns to
-    Options on the Search Subtitles… row. Anything that closes Options
-    closes the panel; a download on its way still completes, and its
+    the Subtitles menu on the Search Subtitles… row. Anything that closes
+    the menu closes the panel; a download on its way still completes, and its
     subtitle is still brought in. A search or its results for a file that
     no longer plays (playback moved to another version) give way to the
     languages, so a result is only ever downloaded for the file it was
@@ -2196,8 +2215,8 @@ Subtitles tab (criterion 4.8).
   skip pill, Skip Intro's first, then the segment pill (Skip Recap or Skip
   Credits), and do nothing else (assumption AG-661); from Up Next, Keep
   Watching (tvOS); step Search Subtitles back to its languages, then close
-  it; close the Quality picker, then Options; hide the controls while
-  playing; otherwise stop and exit. A pill that came back without its timer
+  it; close a menu's picker, then the page a row opened, then the menu;
+  hide the controls while playing; otherwise stop and exit. A pill that came back without its timer
   takes no Back.
 - **Skip pills.**
   - The profile chooses never, ask, or always for intros (default ask).
@@ -2233,7 +2252,7 @@ Subtitles tab (criterion 4.8).
     one starts a full timer. The segment pill's timer is a white fill
     growing from the left over its capsule, at 16% at rest, and lit, white
     over a fill of white 70%.
-  - While the controls show, with no Options panel or seek being chosen, a
+  - While the controls show, with no menu open or seek being chosen, a
     pill whose timer ran out comes back without one, above the scrubber. It
     takes no focus, so the controls still open on the scrubber; Up reaches
     it, OK on it takes its action, and it goes when the controls hide. A
@@ -2691,8 +2710,8 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Focused cards lift on every device, with a white outline at 70% | On the low tier, cards do not scale and the list draws its 9-patch ring (`#EDEDED`, opaque) in place of the outline | Plan section 4.6: frame rate on 512 MB and non-OpenGL devices |
 | A focused card scales by one factor (1.05) about its centre | Each side grows by whole px, so the two axes differ slightly: a row's poster lifts to 184×278, Browse's to 274×410, Search's to 252×378, a landscape card or detail episode still to 378×210. The card and its outline scale about its top-left corner and move back by that lift (a landscape card 9 and 5 px), so their left and top edges are whole px exactly | At a fractional edge Roku drew the art a pixel past the 9-patch frame that rounds the corners, a white line down a lifted card's right edge (hardware run 26). Scaled about its centre, a float's 1.2 put the first Continue Watching card's left edge at x 43.99998, and Roku drew its progress bar, a Rectangle, from x 43, a tick left of the frame's corner (runs 26 and 27) |
 | The focused top bar avatar scales to 1.05 inside its ring | It is redrawn at 60 px (1.034), one whole px larger on each side, and its ring art has a 2 px transparent margin | Scaled to 1.05, its 58 px circle's edges fell between pixels and Roku clipped the ring flat at its sides, where the circle met the image's edge |
-| The detail Subtitles menu leads with the profile's subtitle language; the player's list with the watch projection's effective subtitle language | Both lead with the projection's `effective_subtitle_language`, so the detail menu and Options' Subtitles list the same tracks in the same order and words. Each lists its own source, as on tvOS: the detail menu the version's tracks, Options the plan's inventory, so a sidecar only the plan names shows only in Options | The two lists disagreed on hardware run 27: Options listed the server's order and hid titles the detail menu showed. A detail pick is an ordinal into the projection's list, so the detail menu cannot offer a track the projection does not name |
-| A subtitle's title shows unless it is a release name, a format, a flag, or its language | A title that is a subtitle file's name ("Title (1995).en.srt") is dropped too, on the detail menu and in Options | The server gives an untitled sidecar its file's name as its title and its inventory label (hardware run 6) |
+| The detail Subtitles menu leads with the profile's subtitle language; the player's list with the watch projection's effective subtitle language | Both lead with the projection's `effective_subtitle_language`, so the detail menu and the player's subtitle track list show the same tracks in the same order and words. Each lists its own source, as on tvOS: the detail menu the version's tracks, the player the plan's inventory, so a sidecar only the plan names shows only in the player | The two lists disagreed on hardware run 27: the player listed the server's order and hid titles the detail menu showed. A detail pick is an ordinal into the projection's list, so the detail menu cannot offer a track the projection does not name |
+| A subtitle's title shows unless it is a release name, a format, a flag, or its language | A title that is a subtitle file's name ("Title (1995).en.srt") is dropped too, on the detail menu and in the player | The server gives an untitled sidecar its file's name as its title and its inventory label (hardware run 6) |
 | Avatar menu rows, and the detail page's More menu rows, have an icon before the label | Labels without icons; More's rows keep the Version menu's empty check column | No icon art ships for the menus; More reuses the Version menu (section 5.6) |
 | The library list marks the current library with a check mark and gives each library and section an icon; the sort menu checks the current sort | The current library has the selected tab's white 14% fill, without icons; the current sort shows only its direction and arrow | The packaged Inter subset has no check mark, and no icon art ships |
 | Switching tabs cross-fades the page over 200 ms while the top bar stays | The new page appears at once | Each root page draws its own top bar (one root page alive, plan sections 4.5 and 4.7), so fading the page would blink the bar |
@@ -2774,20 +2793,23 @@ Roku as it is, and the work package that builds the change deletes the row.
 | An item that Skip Credits finished, or that closes with Next Up open in its window, reports its runtime as the final position | The stop's final sample is the position playing (section 9.5) | The session reducer reports only the Video node's position; whether the server then counts the item watched follows its own rule, not checked here (assumption AG-321) |
 | Focused pills grow (Play Next Up 1.085×, Keep Watching and Back 1.06×, Skip Recap and Skip Credits 1.025×, the failure screen's buttons 1.055×) | They change fill and width only | Section 5.2's pill rule: only the Sort pill, first-run buttons, fields, and Skip Intro scale; the owner's call is open (audit U3, assumption AG-265) |
 | The failure screen shows one message at the top of the safe area, as coded | A 30 px title over the message, the stack centred on the screen | Roku's failure copy is a title and a message (`playback.player.errorCopy`), as its other errors are; centred, the stack stays clear of overscan (assumption AG-266) |
-| Info's STREAM column lists Route, Audio, Subtitles, and the chapter; Stats shows buffer, network, and engine figures; Info and Stats page with Down and Up | STREAM adds a File row (container, the plan's bitrate, size) after the chapter, and Route names the plan's delivery; Stats shows the plan's source and the `Video` node's state; the panes do not take focus, and the overview takes the whole lines left, the last ending in an ellipsis | Roku's player reports neither tvOS's buffer and network figures nor an engine name; the device runs read the file facts; with the overview clamped both panes fit the 380 px panel |
-| The HUD's lists scroll natively and end on part of a row at the panel's edge; the Quality picker centres the checked row and shows about four and a quarter rows | Columns and the Quality picker show whole rows only, a column scrolling a row's top to its own and the picker a row at a time; the picker opens with the checked row second of its four where the list allows | Hardware run 26: a row or line cut at the panel's edge read as a fault (decision AG-292 (1); assumptions AG-294, AG-295) |
-| Subtitles draw under the controls: the controls and their gradient cover a cue while they show | Roku's captions are hidden while the controls show (not over Options or Up Next), and return as they hide; content within 3 s of its first frame is left as it is | Roku draws captions above the UI at a place of its own, so a cue crossed the scrubber and the time row (hardware run 26). The node's own `suppressCaptions`, which Roku documents for UI drawn where captions are, hides them without touching the caption mode or the subtitle selected (assumption AG-293) |
-| The Video tab always has rows: Speed (0.75× to 2×) and Aspect (Fit, Fill, Stretch), kept in `player.playback_speed` and `player.video_gravity` | No Speed or Aspect rows: video plays at 1× and fits the screen, as Roku draws it. Without a choice of quality the PLAYBACK column shows the quality as a line, and a movie's Video tab has no rows. A phone's `set_playback_speed` and `set_video_gravity` are refused ([`silocontrol.md`](silocontrol.md) section 6.5) | Roku documents no playback-rate control and no scaling or cropping for the `Video` node (developer documentation and Roku OS 12.0–15.3 release notes, read 2026-10-28). Its one rate field, `playbackSpeed`, is undocumented: Roku switched it off for every app in 2024 and says not every device can play at other speeds, and other channels report models that stop at 2× (assumption AG-433). The node keeps the picture's shape inside its rectangle, so Stretch cannot be drawn; Fill would rest on a node larger than the screen, which nobody has shown to crop on hardware and which screenshots cannot show, since they never capture the video plane (assumption AG-434) |
-| Options' Subtitles tab shows only with tracks or a subtitle tool | Stats and Subtitles always show | A fixed set of tabs keeps Left and Right predictable while the player's stats arrive, and Subtitles holds Roku's caption modes even for a title without subtitle tracks (criterion 4.8) |
+| Info's NOW PLAYING column lists Video, Audio, Subtitles, Playback, and the chapter; Stats shows buffer, network, and engine figures; Info and Stats page with Down and Up | Info keeps TITLE and STREAM: badges, Route (the plan's delivery), Audio, Subtitles, the chapter, and a File row (container, the plan's bitrate, size); Stats shows the plan's source and the `Video` node's state; the pages do not take focus, and the overview takes the whole lines left, the last ending in an ellipsis | Roku's player reports neither tvOS's buffer and network figures nor an engine name; the device runs read the file facts; with the overview clamped Info fits its 380 px panel. Regrouping the stats (silo-roku#82) is separate work |
+| Down from the transport row opens Info (`TVPlayerTransportCluster.onMoveCommand`) | Down opens Info only while the controls are hidden; on the buttons it does nothing | Silo's choice for both TV apps (the Android TV port of silo-apple#1449 does the same): Info stays one key away from playback, and a stray Down on the buttons does not cover the controls |
+| A chapter card shows the timeline preview at the chapter's start, from the trickplay sprite sheets | It shows the chapter's own image (the watch projection's `thumbnail_url`, the server's one still per chapter), else its number | A card's image is one small Poster instead of a whole sprite sheet per card, which keeps the strip within a low-memory Roku's texture budget; a chapter without a still keeps tvOS's numbered fallback |
+| The Chapters strip draws over the title block | The title block hides while the strip shows, as it does under a scrub's preview | The 88% glass lets the white title show through the strip on Roku, which draws no blur behind it |
+| The HUD's lists scroll natively and end on part of a row at the menu's edge; a picker centres the checked row | Menus and pickers show whole rows only, a menu scrolling a row's top to its own (its section's header with its first row) and a picker a row at a time, opening with the checked row near its middle | Hardware run 26: a row or line cut at the panel's edge read as a fault (decision AG-292 (1); assumptions AG-294, AG-295) |
+| Subtitles draw under the controls: the controls and their gradient cover a cue while they show | Roku's captions are hidden while the controls show (under a menu too, but not under Info or Up Next), and return as they hide; content within 3 s of its first frame is left as it is | Roku draws captions above the UI at a place of its own, so a cue crossed the scrubber and the time row (hardware run 26). The node's own `suppressCaptions`, which Roku documents for UI drawn where captions are, hides them without touching the caption mode or the subtitle selected (assumption AG-293) |
+| The Playback menu has Speed (0.75× to 2×) and Aspect (Fit, Fill, Stretch), kept in `player.playback_speed` and `player.video_gravity`, and a Sleep timer | No Speed, Aspect, or Sleep timer rows: video plays at 1× and fits the screen, as Roku draws it. Without a choice of quality PICTURE shows the quality as a line. A phone's `set_playback_speed` and `set_video_gravity` are refused ([`silocontrol.md`](silocontrol.md) section 6.5) | Roku documents no playback-rate control and no scaling or cropping for the `Video` node (developer documentation and Roku OS 12.0–15.3 release notes, read 2026-10-28). Its one rate field, `playbackSpeed`, is undocumented: Roku switched it off for every app in 2024 and says not every device can play at other speeds, and other channels report models that stop at 2× (assumption AG-433). The node keeps the picture's shape inside its rectangle, so Stretch cannot be drawn; Fill would rest on a node larger than the screen, which nobody has shown to crop on hardware and which screenshots cannot show, since they never capture the video plane (assumption AG-434) |
+| The Subtitles button shows only with tracks or a way to search for or make subtitles | It always shows | The Subtitles menu holds Roku's caption mode even for a title without subtitle tracks (criterion 4.8) |
 | A downloaded subtitle is registered on the playing stream at once, at a stream URL the player builds, and selected without a reload | The player asks the server for a plan that lists it (a `track_change` keeping the selection), then chooses its row; the title reloads at the position to carry the new sidecar (section 9.7) | The client never builds a stream URL (AGENTS.md), and content on the `Video` node never takes another track (hardware run 19) |
-| Search Subtitles… sits in the Subtitles pane's OPTIONS column, beside AI Subtitles… | It ends the CAPTIONS column | Roku's second column holds the caption modes (the row below); AI subtitles are not built (section 3.3) |
-| A search result's score is a badge coloured by tier (70 and up green, 40 amber, else red) over "Match" | "88% match" leads the result's second line | The panel reuses the Options panel's text rows; `playback.subtitleSearch.scoreTier` keeps tvOS's tiers for a badge later |
+| The Subtitles menu has OPTIONS (AI Subtitles…, Search Subtitles…), Timing (delay, sync to audio, reset), and Style (appearance, brightness) | OPTIONS holds Search Subtitles… alone, and there is no Timing or Style | AI subtitles are not built (section 3.3); Roku draws captions in the viewer's system caption style, and its `Video` node has no subtitle delay |
+| A search result's score is a badge coloured by tier (70 and up green, 40 amber, else red) over "Match" | "88% match" leads the result's second line | The panel reuses the menus' text rows; `playback.subtitleSearch.scoreTier` keeps tvOS's tiers for a badge later |
 | The language list is the app's whole playback-language catalog | 43 languages, the ones the client's strings name | The client names no others (`language.*` in `locale/`); a search takes any language the server knows, so the list can grow with the strings |
-| Options' Subtitles tab has TRACKS and OPTIONS columns | Its second column is CAPTIONS: Off, On, On replay, and On mute (Roku TVs only), Roku's global caption mode; while a subtitle is burned into the video, or captions Off set one aside, only Off and On, and Off asks the server for the stream without it. On mute is checked whether Options or Roku's own menu set it, and stays checked as the TV is muted and unmuted | Criterion 4.8 (plan section 6.10); burned-in pixels cannot follow a caption mode |
-| The remote's Menu or Settings key opens the player's options (Android TV) | Options opens from the controls' Options button and from Down with the controls hidden; on a Roku TV, `*` during playback opens Roku's own menu, whose Accessibility entry holds the caption setting | Roku TVs take `*` during full-screen playback whatever has focus (hardware run 6, assumption AG-117); Roku remotes have no Menu key |
+| The Subtitles menu's TRACKS holds the subtitle rows | TRACKS adds a Captions row under Subtitles, naming Roku's global caption mode and opening its picker: Off, On, On replay, and On mute (Roku TVs only); while a subtitle is burned into the video, or captions Off set one aside, only Off and On, and Off asks the server for the stream without it. On mute is checked whether the picker or Roku's own menu set it, and stays checked as the TV is muted and unmuted | Criterion 4.8 (plan section 6.10); burned-in pixels cannot follow a caption mode |
+| The remote's Menu or Settings key opens the player's options (Android TV) | The menus open from their buttons, and Info from Down with the controls hidden; `*` opens Playback on Roku players that pass it on, and on a Roku TV, `*` during playback opens Roku's own menu, whose Accessibility entry holds the caption setting | Roku TVs take `*` during full-screen playback whatever has focus (hardware run 6, assumption AG-117); Roku remotes have no Menu key |
 | The detail readout names the track the server's preferences choose | Under Auto, the readout names the audio the start plays on this Roku (the server's unconverted same-language swap) and reads "Auto · None" for a subtitle the server refused for the file this session | tvOS and Android TV play TrueHD and draw bitmap subtitles themselves, so the server's choice is what they play; on Roku it was not (hardware run on the TCL, 2026-11-24) |
 | Tracks change only in the app's menus | Roku's own `*` overlay, reached with the controls hidden, can change audio and subtitles; a change that names one inventory track becomes a `track_change`, and any other is undone | Criterion 4.4 keeps the overlay; the plan owns track identity (section 9.7) |
-| Turning captions on has no effect on the playing stream | With subtitles Off, turning Roku's captions on (in Options or Roku's own menus) reloads the title at its position, without the subtitle sidecars it carried | With captions on, Roku shows a carried track in the caption language whenever none is selected (`Video.currentSubtitleTrack`) |
+| Turning captions on has no effect on the playing stream | With subtitles Off, turning Roku's captions on (in the Captions picker or Roku's own menus) reloads the title at its position, without the subtitle sidecars it carried | With captions on, Roku shows a carried track in the caption language whenever none is selected (`Video.currentSubtitleTrack`) |
 | A subtitle the profile's preferences choose shows at once | It is selected, and shows while Roku's caption mode is on | Roku's caption mode governs captions (criterion 4.8), and the client does not turn it on at load |
 | A sign that an SRT cue places at the top with an override tag (`{\an8}`) shows at the top (Android TV, whose Media3 SubRip decoder reads the tag) | It shows at the bottom, without the tag | Roku documents no placement for SRT cues and prints override tags as text (hardware run 16, Roku drawing an MKV's own track), with no documented way to hide them; the client removes the tags from SRT sidecars and never lets Roku draw a container's track itself (section 9.7) |
 | One intro, credits, recap, and preview per file (Android TV) | Every `marker_segments` range, each skipped or drawn on its own | Section 9.8; the server's collection replaces the single markers |
@@ -3493,7 +3515,7 @@ The first release consumes:
   (an episode) listed, and every file when none of those can start
   (`catalog.selection.scoped`), as the web offers its scoped item read's
   versions. The player reads the watch state again for itself, so its own
-  Options menu, Up Next, and a Play pressed before the page's read arrives
+  menus, Up Next, and a Play pressed before the page's read arrives
   (`playback.intent.chooseVersion`) still choose from every file. Titles
   opened from a row's Explore all page or a collection page send none;
 - `GET /api/v2/catalog/box-sets?q=`, `GET /api/v2/catalog/box-sets/{id}?library_id=`,
@@ -3594,12 +3616,12 @@ playback keys the existing TV apps honor:
 | `player.video_skip_back_seconds`, `player.video_skip_forward_seconds` | Left/Right and Replay skip step |
 | `playback.audio_language` | Before settings manifest revision 35, No preference and Original language (`x-silo-original`) are distinct. From revision 35, Original language writes null. Stored `x-silo-original` and legacy `original` select that same row. Use Profile Setting removes the device override. Under Auto, a server with per-codec channel ceilings chooses the track. Otherwise Roku uses the version's `effective_audio_track_index`, then the preferred language's best mix (section 9.7). With no matching language or an original language preference, the watch projection lacks the item's original language, so Roku ranks playable defaults, playable mixes, defaults, then other mixes without favoring English. An explicit detail pick sends `audio_track_index` because the watch projection provides no track ID. |
 | `playback.subtitle_mode`, `playback.subtitle_language`, `playback.show_forced_subtitles` | The client picks the initial subtitle track from the first plan's subtitle inventory (section 9.7) |
-| `playback.preferred_quality`, `playback.max_bitrate_kbps` | `quality_preference` and `bandwidth_cap_kbps` sent with start; the cap goes with every later start and replan too, and a quality chosen in Options replaces the preference for that title |
+| `playback.preferred_quality`, `playback.max_bitrate_kbps` | `quality_preference` and `bandwidth_cap_kbps` sent with start; the cap goes with every later start and replan too, and a quality chosen in the Playback menu replaces the preference for that title |
 | `playback.intro_skip_mode` | Skip button versus automatic skip (`playback.auto_skip_intro` is deprecated) |
 | `playback.auto_skip_recap` | Recaps skip automatically instead of offering Skip Recap (section 5.7) |
 | `playback.auto_skip_credits` | Credits skip automatically instead of offering Skip Credits (section 5.7) |
 | `ui.title_art` | Off shows the text title instead of the title logo on Home and detail heroes (sections 5.5 and 5.6); the top bar's shell reads it when Home or a library page starts, and the detail page uses that read |
-| `playback.auto_play_next` | Up Next countdown and autoplay; the player's toggle (Up Next's and Options') writes it for this device (`profile_device`), as tvOS does |
+| `playback.auto_play_next` | Up Next countdown and autoplay; the player's toggle (Up Next's and the Playback menu's) writes it for this device (`profile_device`), as tvOS does |
 | `playback.next_up_prompt_seconds` | How long before the end Up Next opens, and what its countdown counts from (0 to 120 s; 0 opens it only at the end) |
 | `catalog.hide_unwatched_episode_images`, `catalog.hide_unwatched_episode_overviews` | Blur an unwatched episode's still and hide its description (section 5.6); read on their own when a page with the top bar starts, where the settings contract serves them (revision 17), and written by Settings for the profile (`profile`, the only scope the manifest allows) |
 | `ui.theme_music_enabled`, `ui.theme_music_loop` | Whether detail pages play their theme music, and whether it repeats (section 5.6); the theme player reads them when a page needs them, and Settings writes them for this device (`profile_device`), as tvOS does |
@@ -4225,7 +4247,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   `unplayable`, or, from a server that marks none, an embedded row with no
   codec and no `url`, `native_selectable`, or `hls_rendition` (a Matroska
   `S_TEXT/WEBVTT` track FFmpeg does not name), and on Detail a watch
-  projection track that is embedded with no codec. Options and Detail's
+  projection track that is embedded with no codec. The player's track list and Detail's
   Subtitles menu list it disabled, as Apple and Android TV do: dimmed,
   "Unsupported format" in its detail, and OK on it does nothing. Focus
   still reaches it, so the audio guide reads it. The preferences, a
@@ -4274,7 +4296,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   read `true`, the start would name another track, and the first plan's
   check would move it to Auto's choice with one `track_change`, as every
   start did before.
-- Options' Captions rows write Roku's `Video.globalCaptionMode`: Off, On, On
+- The Captions picker's options write Roku's `Video.globalCaptionMode`: Off, On, On
   replay (`"Instant replay"`), and, on Roku TVs (`GetModelType()` is `"TV"`),
   On mute (`"When mute"`). Choosing a subtitle track turns captions On when
   they are Off, choosing Off turns them Off, and choosing the selected track
@@ -4289,11 +4311,11 @@ original 0.6 s before its first frame, to `decoder_no_output`.
 - A subtitle the plan burns into the video (`subtitle.mode: "burn_in"`, for
   a bitmap track, since Roku claims no bitmap subtitle support) cannot
   follow Roku's caption mode, so the plan follows it instead. When the mode
-  becomes Off, in Options or in Roku's own menus, or a burned-in plan
+  becomes Off, in the Captions picker or in Roku's own menus, or a burned-in plan
   arrives while it is Off, the client sends a `track_change` without the
   subtitle and keeps the track aside; when the mode becomes anything else
   while the plan has no subtitle, it asks for that track again. On replay
-  and On mute show a burned-in subtitle all the time, so Options offers
+  and On mute show a burned-in subtitle all the time, so the Captions picker offers
   only Off and On while one is burned in or set aside. A track the
   preferences choose that only a burn-in can show is set aside at the first
   plan while captions are Off, instead of being requested. Nothing writes
@@ -4334,7 +4356,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   track (another sidecar, or a track it found in the stream), the client
   selects the sidecar by its listed name once: after a reload that
   carried Arabic or Italian, Roku drew the file's English track or the
-  English sidecar while Options showed the choice (hardware run 21). A
+  English sidecar while the menus showed the choice (hardware run 21). A
   track Roku found in the stream gets that selection too, whatever its
   language: with the English sidecar chosen, Roku reported a file's only
   English track playing (ECP `ssa`) and drew nothing in 50 screenshots
@@ -4352,8 +4374,8 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   and not again on a reload Roku still does not draw it on until the
   viewer chooses a track. Until
   Roku reports drawing it, or a plan selects no sidecar (Off, burned in,
-  or in the stream), Options and a phone's track list check no
-  subtitle, and Options reads "Not showing" on the chosen one, also when
+  or in the stream), the track list and a phone's check no
+  subtitle, and the track list reads "Not showing" on the chosen one, also when
   the server refuses a track change meanwhile; choosing it again reloads
   the plan's selection.
   A viewer's switch in place within the 3 seconds replaces the check with
@@ -4365,9 +4387,9 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   another of the content's sidecars (by any name containing its path, not
   a track Roku found in the stream) as the track it plays
   (`currentSubtitleTrack`) 3 seconds later; until that reload draws it,
-  or if the server refuses it, Options checks no subtitle as above. A
+  or if the server refuses it, the track list checks no subtitle as above. A
   track Roku found in the stream reported then is left, with the notice
-  and Options as above.
+  and the track list as above.
   That check waits for another
   track change the viewer made meanwhile: if the server refuses it, the
   switch is checked at the next position report; if it is accepted, its
@@ -4390,7 +4412,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   ASS sidecar was ready 7.8–8.3 seconds after the plan. Past the 10
   seconds, as for a first extraction of embedded text (21.8 to about 65
   seconds), the content plays without the sidecar while it downloads
-  (assumption AG-219). Options lists the plan's inventory, not the
+  (assumption AG-219). The track list shows the plan's inventory, not the
   content's sidecars, so another sidecar that is ready only after the
   content was built still appears there, with no reload; choosing it
   reloads at the position, as for any sidecar the content does not carry
@@ -4410,7 +4432,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   continually. The
   busy capsule says "Loading subtitles…" only until the content's first
   frame, since it holds every notice back: once the content plays without
-  its sidecar, the sidecar loads quietly, and Options keeps its row
+  its sidecar, the sidecar loads quietly, and the track list keeps its row
   checked and reads "Loading…" on it and on Info's Subtitles until it
   arrives, by the reload below, or fails (assumption AG-651). A converted sidecar of the file's own embedded
   text tracks is kept for the rest of the app session, so content that
@@ -4493,7 +4515,7 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   `hls_remux_subtitle_renditions_v1`, assumption AG-316), and for the
   plan's native embedded subtitle (below). Roku's caption
   modes (Off, On, On replay, On mute) then govern only that subtitle, and
-  Off in Options shows none under any of them. An embedded text track the
+  Off in the track list shows none under any of them. An embedded text track the
   viewer chooses arrives as that rendition in those two cases, as Roku's
   own copy of the track on an MKV original (below), and otherwise as the
   server's extracted sidecar (its inventory `url`), as any other sidecar.
@@ -4625,10 +4647,10 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   after the download it finds the inventory row whose `sync_key` is
   `stored-{id}`, the download's `subtitle.id`, else the one downloaded
   row in the result's language that the plan before the download did not
-  list, and chooses it as Options chooses a subtitle: a `track_change`
+  list, and chooses it as the track list chooses a subtitle: a `track_change`
   naming its `track_id` and `combined_index`, captions On, and, since the
   content does not carry it, a reload at the position. It counts as
-  added, and the panel and Options close, only once a plan selects it; a
+  added, and the panel and the menu close, only once a plan selects it; a
   refused choice, a plan that selects another track, or no such plan
   within 30 seconds says it was saved and is listed under Tracks. A plan
   after the refresh that does not list it, a refused refresh, a plan of
@@ -4964,7 +4986,7 @@ Subtitle sources:
 | --- | --- | --- | --- |
 | External or downloaded SRT | The original file (`subrip_sidecar_v1`), downloaded to `tmp:/` with its cues moved onto the plan's timeline and their ASS override tags (`{\an8}`) removed, shown as a Roku SRT track | All | Roku TV: runs 1, 4, 6 (T3), 7 (T1d); tag removal headless only |
 | Embedded SubRip in an MKV original, against a server that advertises `native_embedded_limitations_v1` and plans it native | Roku's own copy of the track, `mkv/<container_track_id>`, selected by the content's `SubtitleConfig` before the first frame and switched in place by `Video.subtitleTrack`; nothing downloads. The server keeps Forced tracks, files whose hidden track Roku would draw instead, and tracks with ASS override tags on the row below (section 9.7; assumptions AG-652, AG-653) | All | Ultra: the 2026-10-29 native embedded spike, with a throwaway channel. Roku TV: the 2026-10-30 end-to-end run in this app (a native start; a Forced-track file as a sidecar); in-place native switching not yet run in this app |
-| Embedded text on an original that is not planned native, or on a copy remux from a server without `hls_remux_subtitle_renditions_v1` | The server's WebVTT sidecar, shifted with `timestamp_offset` and converted to SRT; "Loading subtitles…" while new content waits for it, up to 10 seconds, and "Loading…" in Options once the content plays, until the server's first extraction ends (assumption A-15; asked for again after each 120-second timeout for up to 5 minutes, AG-651), then one reload at the position carries it (section 9.7). Roku never draws the container's own copy of the track (`suppressCaptions`, section 9.7), so Off shows none under any caption mode | All | Roku TV: runs 1 (first extraction about 65 s), 4; run 16 (T2l) failed before `suppressCaptions`, not yet re-run; run 19 (T6) stopped when the sidecar came, before the reload (AG-201), not yet re-run |
+| Embedded text on an original that is not planned native, or on a copy remux from a server without `hls_remux_subtitle_renditions_v1` | The server's WebVTT sidecar, shifted with `timestamp_offset` and converted to SRT; "Loading subtitles…" while new content waits for it, up to 10 seconds, and "Loading…" in the track list once the content plays, until the server's first extraction ends (assumption A-15; asked for again after each 120-second timeout for up to 5 minutes, AG-651), then one reload at the position carries it (section 9.7). Roku never draws the container's own copy of the track (`suppressCaptions`, section 9.7), so Off shows none under any caption mode | All | Roku TV: runs 1 (first extraction about 65 s), 4; run 16 (T2l) failed before `suppressCaptions`, not yet re-run; run 19 (T6) stopped when the sidecar came, before the reload (AG-201), not yet re-run |
 | Embedded text on a transcode, or on a copy remux from a server that advertises `hls_remux_subtitle_renditions_v1` | The WebVTT rendition inside the HLS stream (`hls_subtitle_renditions_v1`, with `hls_remux_subtitle_renditions_v1` for a remux), which Roku shows while captions are on. Against a server that also advertises `hls_subtitle_renditions_all_v1`, every embedded text track the server can index is a rendition of the stream, switched in place by the name Roku lists for it, Off included, with no download (section 9.7; assumption AG-654) | All | Roku TV: run 4 fetched a transcode's rendition; its cues were not checked; the 2026-10-30 end-to-end run drew a remux's cues from 22 listed renditions, switched among them in place, and turned a transcode's subtitles on from Off in place. Ultra: a remux's rendition played (assumption AG-316); its cues were not checked |
 | ASS/SSA | As a sidecar, the raw `.ass` (assumption AG-216), converted to SRT on the device: text and timing only; styling, positions, effects, and drawings are dropped, and a sign repeated per frame or layer is one cue. An embedded track on a transcode, or on a copy remux from a server that advertises `hls_remux_subtitle_renditions_v1`, arrives instead as the stream's WebVTT rendition, converted by the server (row above) | All | Roku TV: runs 24 (T1, a 10.24 MiB typeset track converted on all 16 starts and picks, cues drawn as plain text) and 26 (T2, reused in the session and converted again after a relaunch); runs 22 and 23 refused that track by size before converting it |
 | Bitmap (PGS, VobSub) | Burned in by a server transcode, following captions as Off or On only (section 9.7) | All | Roku TV: runs 4, 6 (T3) |
@@ -5004,8 +5026,8 @@ Caption modes and styles:
 
 | Behaviour | Cohorts | Evidence |
 | --- | --- | --- |
-| Options' Captions rows Off, On, and On replay write `Video.globalCaptionMode`; On with no subtitle selected reloads without the carried tracks | All | Roku TV: run 7 (T1e, T8) |
-| Options' On mute row | Roku TV | Roku TV: run 7 (T1e) failed once in three; the fix is unchecked on hardware |
+| The Captions picker's Off, On, and On replay write `Video.globalCaptionMode`; On with no subtitle selected reloads without the carried tracks | All | Roku TV: run 7 (T1e, T8) |
+| The Captions picker's On mute | Roku TV | Roku TV: run 7 (T1e) failed once in three; the fix is unchecked on hardware |
 | Choosing a subtitle turns captions On from Off, choosing Off turns them Off, and nothing writes the mode at load | All | Roku TV: runs 6 (T3), 7 (T1d) |
 | A mode changed in Roku's own menu is followed the same way, and a burned-in subtitle follows Off and On | All | Roku TV: run 6 (T3), partly |
 | Replay in On replay shows captions for the replayed span | All | Roku TV: run 6 (T3) |
@@ -5020,17 +5042,17 @@ is):
 | Roku's keyboards and PIN pad speak themselves | All | None |
 | The "Connect without encryption?" dialog says its title and message, then the highlighted button, and each button as the highlight moves, through `roAudioGuide` (as the sign-out dialog does) | All | None; not yet heard on a device |
 | Lists read each card's `audioGuideText` (title, season and episode, rating, year, runtime) and each profile's name, PIN, and Kids marks | All | None |
-| Custom controls say their label when focused, through `roAudioGuide`: setup and sign-in fields, the top bar and avatar menu, the library list, sort, alphabet rail, Search filter and result count, Detail's buttons (Version, Audio, and Subtitles with their values), seasons, and menus, the player's controls with the position, Options tabs and rows (with "selected"), Skip Intro, Skip Recap, Skip Credits, Up Next, and the player error's buttons | All | None |
+| Custom controls say their label when focused, through `roAudioGuide`: setup and sign-in fields, the top bar and avatar menu, the library list, sort, alphabet rail, Search filter and result count, Detail's buttons (Version, Audio, and Subtitles with their values), seasons, and menus, the player's controls with the position, the menu buttons and the menus' rows (with "selected"), Skip Intro, Skip Recap, Skip Credits, Up Next, and the player error's buttons | All | None |
 | Setup, sign-in, the profile picker, and PIN say their inline errors as they appear | All | None |
 | Full-screen errors and empty states say their title and message, then the focused action, as they appear, at once and again when they repeat (assumption AG-176): the player's error with Retry (Try again for a lost connection), Try Anyway, or Go Back; the shared empty and error state on Home, a library, Search, and Detail, with its Retry or Refresh once it has focus; Detail's episode message; "Server update required" and the other first-run messages, on each show; sign-in's "Can't reach {server}" before Try again | All | Headless only (`tests/views/audioGuide.spec.bs`) |
 | The spinner says "Loading" and the busy capsule its state once it shows ("Playback progress is pending…", "Loading subtitles…", "Stopping…"), after what is being said, at once when it replaces an earlier state; a notice card says its title and message ("Reconnecting… The connection to the server was lost…", a refused track or quality change); neither says anything while the player's error covers it | All | Headless only |
-| Options says a tab as focus reaches its pill (Info and Stats with what they show), and a column's header with the first row focus reaches in it ("Captions, Off"), so Captions' Off is not heard as Tracks' Off | All | Headless only |
+| The menus say Info and Stats with what they show as they open, and a section's header with the first row focus reaches in it ("Picture, Quality, Auto"), so a row is heard under its section | All | Headless only |
 | Audio-description tracks are ordinary rows in the Audio picker, ranked with commentary, so they are never chosen automatically | All | None |
 
 Closed for Milestone 3 (the rows with headless evidence only, assumption
 AG-176; implemented, device check pending): error titles and messages (player,
 Detail, first-run messages, and the shared Retry state), the busy capsule
-and notice cards, and the column headers in Options. Speech carries only what
+and notice cards, and the section headers in the menus. Speech carries only what
 the screen shows, the server's host included where a message names it,
 never a URL, token, PIN, or code. Proposed as accepted first-release gaps:
 the scrub position while it moves, Detail's hero title and synopsis, and Up
