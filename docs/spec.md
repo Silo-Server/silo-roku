@@ -905,8 +905,14 @@ their existing HD/FHD assets.
     is available (the code requires both season and episode numbers). Missing
     years leave the second line empty. This follows Apple TV's card captions
     at `silo-apple` revision `b514800f`.
-  - Played items carry a watched check (a 40 px `#EDEDED` disc with a black
-    check, 12 px from the top right; 14 px on landscape cards).
+  - A watched item carries a black check on an emerald (`#00BC7D`) disc
+    with a white 35% rim at the physical top right. As on Apple TV
+    (`silo-apple` revision `4d3778ef`), use the artwork inside the space
+    reserved for focus. Round 10% of a poster's width or 12.5% of a wide
+    still's height to 24–30 px. The inset is 4.5% of the shorter edge,
+    rounded to 8–12 px. A 176 px poster has a 24 px check, a 260 px poster
+    has a 26 px check and a 360×200 still has a 25 px check. SceneGraph
+    scales the card and its badges together from the FHD coordinates.
   - Card overlays (silo-server `docs/architecture/card-overlays.md`; the web
     client's `CardOverlays` at silo-server `ae3bac00c9`): posters, landscape
     cards, and episode stills carry the badges the profile's
@@ -920,8 +926,14 @@ their existing HD/FHD assets.
     renderer. A poster scales the web's lengths by its width over 185 px; a
     landscape card or episode still draws them at 1 and lifts its bottom row
     16 px clear of the card's foot when it has a progress bar, above the
-    bar. The top row stops short of the watched check's corner. Roku
-    reads the document and never writes it; the web client is its editor.
+    bar. The top left badges use the space beside the actual check or
+    count, including room for shadows. Each first tries its normal size,
+    then tighter horizontal padding and icon spacing, then condensed
+    text. A combined format can put video above audio, or resolution above
+    dynamic range if there is no audio. The icon stays on the first line.
+    A rating can put its source above the full score. A band stays on one
+    line and drops trailing marks that do not fit. Roku reads the document.
+    The web client is its editor.
     The shell reads it again each time a page with the top bar
     starts, and a profile without an answer yet shows no badges. A failed
     read keeps what applies; a 404 (a server without the endpoint) falls
@@ -948,9 +960,12 @@ their existing HD/FHD assets.
     uses the Posters, was not measured.
   - A started, unfinished series or season poster (`user_state.watched_count`
     above 0 and `unplayed_count` above 0) shows the episodes left in the
-    check's place: the number in Inter Bold 20 on a black 65% disc of the
-    check's size with a 1 px white 20% ring, widening to a capsule for more
-    digits. It shows whether or not badges are on.
+    check's place on a black 65% capsule with a 1 px white 20% ring.
+    The height is 14% of the poster width rounded to 34–40 px. The digits
+    are 9% rounded to 23–26 px in Bold. The capsule widens for the full
+    ungrouped count with 0.4 em on each side. The check takes precedence.
+    Both appear even when metadata is off. A watch change clears the
+    earlier total until a fresh read or a refusal restores it.
   - OK on any card opens the detail page; from Continue Watching, the detail
     page opens with that episode selected. A collection's card opens its
     collection's page instead (rows of collections, below).
@@ -1648,7 +1663,7 @@ their existing HD/FHD assets.
   - Stills: 360×200, radius 18, 40 px apart. The first sits at x 116, and
     nothing shows left of x 100. The focused still holds the leading slot
     until the last one is fully visible.
-  - Played episodes are dimmed by black 35% and carry a 40 px check disc. A
+  - Played episodes are dimmed by black 35% and carry a 25 px check disc. A
     progress bar (5.2) shows the resume point.
   - Captions, 18 px below: "S01E02 · Title" in 20 px SemiBold at 45%, over
     "Feb 18, 2026 · 52m" in 17 px Medium at 32%, white and white 92% when
@@ -2761,7 +2776,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Card overlay text in the 800 weight (plate, band, `extrabold`, the HDR10 and ATMOS wordmarks) | Inter Bold (700) | Bold is the heaviest packaged weight |
 | Card overlay badges letter-space their text, and the minimal and band looks blur a text shadow, as vibrant and plate blur a drop shadow | No letter-spacing; a text shadow is one copy of the text offset 1 px at 60% of the shadow's opacity, and a drop shadow the badge's shape in the shadow's colour in rings widening a pixel each across half the blur | `roBitmap` draws text whole (characters drawn one by one land unevenly) and has no blur |
 | Card overlay badges show as soon as a card does | A card shows its badges once its image is drawn: at once for cards its row or grid asked for ahead, and after focus rests 1.5 s for a row loaded as focus reaches it | The images are drawn off the render thread, and encoding one stalls the frames drawn meanwhile (above) |
-| The watch-status corner is a 22 px emerald check on posters only, scaled with the card, and the episodes left on a 22 px disc | Roku keeps tvOS's 40 px check disc on every card shape, and draws the episodes left at its size | The check disc follows tvOS (section 5.5); the episodes left take its place |
+| Apple TV uses condensed font widths and tabular digits for card badges | Roku scales the text bitmap horizontally when space is tight and measures the actual Bold digits of the count | `roFont` exposes no width axis. Inter's packaged tabular variant is SemiBold and is reserved for timecodes |
 | The request-status badge and its download bar mark watchlist titles outside the library | Not drawn | Roku lists no watchlist titles outside the library, so no card has the badge's data |
 | Card overlay settings (badges on or off, presets, positions, colours, images) | Not offered; Roku draws what the web client saved | The web client is the only editor the contract names; tvOS reads the setting only too |
 | A row whose items are all episodes, seasons, or series shows landscape stills (`SectionRow.isEpisodeRow`) | Only Continue Watching, in-progress, and "next" sections show landscape cards; a row of episodes, such as Recently Added TV, shows posters | Maintainer's choice (PR #38): landscape cards mark the rows that resume or continue watching, and the rest of Home stays posters |

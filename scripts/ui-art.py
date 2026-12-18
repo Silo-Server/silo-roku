@@ -82,8 +82,10 @@ tvOS's shared art (spec section 5, silo-apple b90a86ea; AG-222):
   tab_{fill,ring}_{fhd,hd}.9.png
                              the top bar's 56 px tab capsule, filled or as a
                              1 px outline, white
-  check_disc.png             the watched mark: a logical 40 px #EDEDED disc
+  check_disc.png             the selection mark: a logical 40 px #EDEDED disc
                              with a black check, rasterized at 2x
+  watched.png                the card check in black on emerald with a white
+                             35% rim, rasterized at 2x
   cast_shadow.png            circular portrait shadow using the card shadow blur
   avatar_ring_60.png         the focused top bar avatar's ring: 3 px inside a 60 px
                              circle, white, centred in 64 px so no edge of the
@@ -449,10 +451,15 @@ def capsule(height, ring):
     return coverage(2 * radius + STRETCH, lambda x, y, size: inside_rounded_rect(x, y, size, 0, radius))
 
 
-def check_disc(size):
-    """An INK disc with a black check: SF checkmark at half the disc, bold."""
+def check_disc(size, watched=False):
+    """The selection check, or the card check from tvOS CardWatchStatus."""
     half_stroke = size * 0.04
     points = [(size * 0.275, size * 0.52), (size * 0.425, size * 0.67), (size * 0.725, size * 0.33)]
+    if watched:
+        unit = size * 0.70 / 24
+        half_stroke = unit * 3.25 / 2
+        points = [(size / 2 + (x - 12) * unit, size / 2 + (y - 12) * unit)
+                  for x, y in [(4, 12), (9, 17), (20, 6)]]
 
     def segment_distance(x, y, a, b):
         (ax, ay), (bx, by) = a, b
@@ -466,13 +473,18 @@ def check_disc(size):
         return (x - size / 2) ** 2 + (y - size / 2) ** 2 <= (size / 2) ** 2
     disc = coverage(size, on_disc, scale=GLYPH_SCALE)
     check = coverage(size, on_check, scale=GLYPH_SCALE)
+    ink = (0, 188, 125) if watched else INK
+    inner = disc
+    if watched:
+        inner = coverage(size, lambda x, y, s: (x - s / 2) ** 2 + (y - s / 2) ** 2 <= (s / 2 - 1) ** 2,
+                         scale=GLYPH_SCALE)
     rows = []
-    for d_line, c_line in zip(disc, check):
+    for d_line, c_line, inner_line in zip(disc, check, inner):
         row = []
-        for d, c in zip(d_line, c_line):
-            # The check is drawn on the disc, so its coverage darkens the ink.
+        for d, c, fill in zip(d_line, c_line, inner_line):
             k = min(c, d) / 255
-            row.append(tuple(round(i * (1 - k)) for i in INK) + (d,))
+            rim = 0.35 * (d - fill) / d if d else 0
+            row.append(tuple(round(i * (1 - k) + (255 - i) * rim) for i in ink) + (d,))
         rows.append(row)
     return rows
 
@@ -548,6 +560,7 @@ def images():
         yield f"progress_track_{res}.9.png", nine_patch_rgba(progress_track(scale(PROGRESS_HEIGHT), scale(PROGRESS_MARGIN), PROGRESS_SHADOW[res]))
         yield f"progress_fill_{res}.9.png", nine_patch(progress_fill(scale(PROGRESS_HEIGHT)), WHITE)
     yield "check_disc.png", check_disc(CHECK_DISC)
+    yield "watched.png", check_disc(26, watched=True)
     yield "explore_all.png", explore_all(*EXPLORE)
     yield f"avatar_ring_{AVATAR_RING[0]}.png", circle_ring(*AVATAR_RING)
     yield "cast_ring.png", circle_ring(CAST, OUTLINE)
