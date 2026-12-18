@@ -2964,7 +2964,9 @@ at silo-apple `ec9278f8` (`RecommendationsView`, `CalendarView`).
   as white pills down its top left, its air time as a dark pill at the
   bottom right
   (`air_at` on the TV's clock, else the network's `air_time`, in 12- or
-  24-hour form as the TV's clock is set), and the check disc when watched.
+  24-hour form as the TV's clock is set), and the monochrome 40 px check
+  disc (`check_disc.png`, inset 12) when watched, matching tvOS
+  `CalendarEventCard`.
   OK opens an episode's series with that episode selected, a season
   premiere's series on that season, and a movie itself.
 
