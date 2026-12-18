@@ -64,7 +64,7 @@ SHARDS = [
     ("player-caption-switching", ["player/captionSwitching.spec.bs"]),
     ("core", ["api", "deeplink", "dev", "memory", "nav", "platform"]),
     ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
-    ("detail-tracks", ["views/detailTracks.spec.bs", "auth", "control"]),
+    ("detail-tracks", ["views/detailTracks.spec.bs", "control"]),
     # The pairing screens and dialogs push the views shard over its heap limit.
     ("views-accounts", ["views/accountsScreen.spec.bs", "views/firstRun.spec.bs",
                         "views/serversScreen.spec.bs", "views/signInNearbyHint.spec.bs"]),
@@ -97,6 +97,8 @@ SHARDS = [
     ("requests", ["requests"]),
     # Watch Party's room logic (source/watchparty/) and its room Task.
     ("watchparty", ["watchparty"]),
+    # The saved-server tests exceeded the heap limit when paired with detail tracks.
+    ("auth", ["auth"]),
 ]
 
 
