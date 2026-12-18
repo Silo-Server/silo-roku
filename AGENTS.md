@@ -23,8 +23,10 @@ wire behavior, minimum OS or certification plans change.
 
 ## Cross-client parity
 
-For behavior users notice, check Apple, Android, Roku and Web. Track gaps
-[when the PR opens](README.md#cross-client-parity).
+For behavior users notice, check Apple, Android, Roku and Web. Record gaps
+[in the PR](README.md#cross-client-parity).
+For bug fixes, proceed without asking to open an issue. Link an existing
+report when relevant. Apply submission rules to the pull request author.
 Before proposing a feature, check [Contributing](README.md#contributing).
 Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) for authorized submissions.
 

@@ -144,10 +144,12 @@ deep-link checks on a real Roku.
 
 ## Contributing
 
-Right now, the most helpful way to contribute is a clear, accurate issue. We
-implement and review changes through our own workflow, and pull request volume
-has outgrown what we can review carefully, so a good issue usually helps us
-more than a pull request.
+We accept pull requests from maintainers and eligible contributors. Contributors
+need a previous pull request merged in a Silo repository or a maintainer’s
+invitation.
+
+Bug fixes do not require a new issue. Describe the problem and how you verified
+the fix in the pull request. Link an existing issue if one covers the bug.
 
 Feature ideas go in
 [Discussions → Ideas](https://github.com/Silo-Server/silo-roku/discussions/categories/ideas),
@@ -176,25 +178,20 @@ These rules apply to authors without triage or higher access.
   when a maintainer reopens it or someone marks it ready for review.
   Reopening your own PR as a contributor does not reset the clock.
 
-If the workflow closes your pull request, link it from the bug report or
-feature idea. Once you meet the requirements, ask a maintainer to reopen it.
+If the workflow closes your pull request, check the requirements above.
+An inviting maintainer can reopen it. Filing an issue does not grant eligibility.
 
 ### Cross-client parity
 
-For behavior users can observe, check Apple, Android, Roku and Web. Explain which
-clients already behave correctly, differ by design or fall outside scope.
-When opening the pull request, search each affected client’s issues.
-Update an existing report or file one for each gap. Use
-`Parity: <behavior> (from Silo-Server/silo-roku#NNN)` and link the pull request
-and implementation. When you can build and verify the change and that
-repository permits it, open a linked pull request there too.
+For behavior users can observe, check Apple, Android, Roku and Web. Record
+each gap on the pull request’s `Other clients:` line. Link existing issues or
+pull requests when available. Explain which clients already work, differ by
+design or fall outside scope. Use `Other clients: N/A (no client-visible change)`
+when appropriate.
 
-For agents, permission to open the original pull request covers parity
-issues unless the developer limits publication. Open additional pull
-requests only when the developer or an authorized workflow covers them.
-
-Record each issue, pull request or reason for exclusion on `Other clients:`.
-Use `Other clients: N/A (no client-visible change)` when appropriate.
+Agents should open a separate issue only when explicitly asked. Open a paired
+pull request only when authorized and after verifying the change there.
+Keep private details and links out of public reports.
 
 ### Evidence
 
