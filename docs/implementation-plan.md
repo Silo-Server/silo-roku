@@ -972,7 +972,7 @@ only from Settings or the prompt after a crash.
 | `brighterscript-formatter` | 1.8.4 | Format check |
 | `rooibos-roku` | 5.17.0 | Unit tests |
 | `brs-node`, `brs-scenegraph` | 2.6.1, 0.6.1, Node 22 | Headless runner (not release evidence) |
-| `sca-cmd` | 16.1.0, sha256-pinned, Java 25 | Static Analysis |
+| `sca-cmd` | 17.2.2, sha256-pinned, Java 25 | Static Analysis |
 | `roku-test-automation` | 2.2.x | On-device journeys from Milestone 2 |
 | Roku Resource Monitor, Perfetto, port 8080/ECP queries | — | Memory, texture, rendezvous, frame-rate, latency |
 

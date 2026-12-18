@@ -15,9 +15,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The jar's Implementation-Version; Roku's changelog dates it 2026-12-01.
-SCA_CMD_VERSION=16.1.0
-SCA_CMD_SHA256=7bf964a33270ce3de6d8253917f9e9564353bad6b52f5333984dd1ca92b3e586
+# The jar's Implementation-Version; Roku's changelog dates it 2026-12-11.
+SCA_CMD_VERSION=17.2.2
+SCA_CMD_SHA256=2788f971435bf9703aacd5038fa80a51e52caac892b768ae68550d7c3367b9d0
 # The oldest Java the pinned jar runs on (Roku moved to Java 25 in 16.0.1).
 # The java-version in the ci and release workflows must match.
 SCA_CMD_JAVA=25
