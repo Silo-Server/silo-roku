@@ -1,0 +1,154 @@
+import "pkg:/source/playback/values.bs"
+import "pkg:/source/util/values.bs"
+
+namespace mediaIssues
+    const ROOT = "/api/v2/issues"
+    const TEXT_LIMIT = 2000
+
+    function available(body as Dynamic) as Boolean
+        return util.isObject(body) and util.text(body.state) = "available" and util.isTrue(body.allowed)
+    end function
+
+    function disabled(result as Object) as Boolean
+        return result.status = 409 and util.isObject(result.error) and util.text(result.error.problemType) = "capability_disabled"
+    end function
+
+    function categoryName(value as Dynamic) as String
+        if util.contains(["video", "audio", "subtitles", "metadata", "version"], value) then return value
+        return "other"
+    end function
+
+    function categories(body as Object) as Object
+        out = []
+        if type(body.categories) = "roArray"
+            for each entry in body.categories
+                name = categoryName(entry)
+                if not util.contains(out, name) then out.Push(name)
+            end for
+        end if
+        return out
+    end function
+
+    ' A restricted tracker can receive the words of a joining report, too.
+    function audience(body as Object, category as String) as String
+        if category = "" then return ""
+        shared = util.isTrue(body.shared_with_tracker) or util.isTrue(body.comments_shared_with_tracker)
+        scope = body.tracker_categories
+        if shared and (type(scope) <> "roArray" or scope.Count() = 0 or util.contains(scope, category)) then return "web.issues.report.descriptionTracker"
+        return "web.issues.report.description"
+    end function
+
+    ' Count UTF-8 leading bytes, including one for a supplementary character.
+    ' Roku and the headless interpreter differ on the units of Len().
+    function textError(value as String, required as Boolean) as String
+        bytes = CreateObject("roByteArray")
+        bytes.FromAsciiString(value)
+        count = 0
+        for i = 0 to bytes.Count() - 1
+            octet = bytes[i]
+            if octet = 0 then return "error.field.invalid"
+            if octet < 128 or octet >= 192 then count = count + 1
+        end for
+        if count > TEXT_LIMIT then return "web.issues.report.noteTooLong"
+        if required and value = "" then return "web.issues.report.noteRequiredHint"
+        return ""
+    end function
+
+    ' The subject, including any playback sample, is fixed when the viewer
+    ' opens the form. Only these normalized fields can change between sends.
+    function submission(draft as Object, uuid as String) as Object
+        body = playback.values.copy(draft.subject.context)
+        body.category = draft.category
+        note = draft.note.Trim()
+        if note <> "" then body.description = note
+        if draft.fileId <> "" then body.media_file_id = draft.fileId
+        if draft.previous <> invalid
+            body.submission_id = draft.previous.submission_id
+            if playback.values.equal(body, draft.previous) then return draft.previous
+        end if
+        body.submission_id = uuid
+        draft.previous = body
+        return body
+    end function
+
+    function comment(text as String, disclosed as Boolean) as Object
+        body = { body: text.Trim() }
+        if disclosed then body.tracker_disclosure_shown = true
+        return body
+    end function
+
+    function validId(id as Dynamic) as Boolean
+        if not util.isString(id) or id = "" or Len(id) > 64 or id = "." or id = ".." then return false
+        return not CreateObject("roRegex", "[^A-Za-z0-9._~-]", "").IsMatch(id)
+    end function
+
+    ' One captured identity for every request, including the capability read.
+    ' No orderKey: the router would replace this fence with the live session.
+    function request(operation as String, identity as Object, id = "" as String, data = invalid as Dynamic) as Dynamic
+        req = { path: ROOT, auth: "profile", fence: identity, responseHeaders: ["retry-after"] }
+        if operation = "status"
+            req.path = ROOT + "/status"
+        else if operation = "list"
+            req.query = { limit: 20 }
+            if data.filter <> "" then req.query.status = data.filter
+            if data.cursor <> "" then req.query.cursor = data.cursor
+        else if operation = "create"
+            req.method = "POST"
+            req.body = data
+        else
+            if not validId(id) then return invalid
+            req.path = ROOT + "/" + id
+            if operation = "withdraw"
+                req.method = "DELETE"
+            else if util.contains(["comments", "resolve", "reopen"], operation)
+                req.method = "POST"
+                req.path = req.path + "/" + operation
+                if operation = "comments"
+                    req.once = true
+                    req.body = data
+                end if
+            else if operation <> "detail"
+                return invalid
+            end if
+        end if
+        return req
+    end function
+
+    function errorKey(operation as String, result as Object) as String
+        if disabled(result) then return "web.issues.report.error.disabled"
+        if result.status = 429
+            if operation <> "create" and operation <> "reopen" then return "error.rate_limited"
+            if not util.isObject(result.headers) or not result.headers.DoesExist("retry-after") then return "web.issues.report.error.quota"
+            return "web.issues.report.error.later"
+        end if
+        if result.status = 422 then return "error.validation_failed"
+        if result.status = 409
+            if operation = "reopen" then return "web.issues.detail.reopenConflict"
+            return "error.conflict"
+        end if
+        if operation = "list" then return "web.issues.list.loadFailed"
+        if operation = "create"
+            return "web.issues.report.error.generic"
+        end if
+        if result.status = 404 or result.status = 403 then return "web.issues.detail.notFound"
+        if operation = "detail" then return "web.issues.detail.loadFailed"
+        return "web.issues.detail.actionFailed"
+    end function
+
+    function nextCursor(page as Dynamic, seen as Object) as String
+        if not util.isObject(page) or not util.isTrue(page.has_more) or not util.isString(page.next_cursor) then return ""
+        cursor = page.next_cursor
+        if cursor = "" or util.contains(seen, cursor) then return ""
+        seen.Push(cursor)
+        return cursor
+    end function
+
+    ' Never retain title data, activity or editable fields on a receipt,
+    ' even when a server includes fields from the original report.
+    function report(body as Dynamic) as Dynamic
+        if not util.isObject(body) or not validId(body.id) then return invalid
+        if not util.contains(["open", "resolved", "dismissed"], body.status) then return invalid
+        if util.isBoolean(body.receipt) and not body.receipt and util.isObject(body.target) and util.text(body.target.content_id) <> "" then return body
+        return { id: body.id, receipt: true, status: body.status, category: body.category, created_at: body.created_at, updated_at: body.updated_at, resolved_at: body.resolved_at }
+    end function
+end namespace
