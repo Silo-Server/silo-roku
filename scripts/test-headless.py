@@ -93,7 +93,9 @@ SHARDS = [
     # The audio track spec builds a player too, so it joins this shard rather
     # than the player shard at its heap limit.
     ("player-remote", ["player/shuffle.spec.bs", "player/remote.spec.bs", "player/voice.spec.bs", "player/audioTrack.spec.bs"]),
-    ("screens", ["library", "people", "personal", "search", "settings", "calendar"]),
+    ("screens", ["library", "people", "personal", "search", "calendar"]),
+    # Settings' screen specs outgrew the screens shard's heap as more controls joined.
+    ("settings", ["settings"]),
     # Home's screens and the row page outgrew the screens shard's heap on CI.
     ("home", ["home"]),
     # Requests' pure logic and screens (source/requests/, components/screens/requests/).
