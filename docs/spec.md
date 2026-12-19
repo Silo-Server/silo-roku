@@ -105,6 +105,9 @@ Account and setup:
   After 12 Hours), which asks for the account first when several are saved
   (section 7.5), and, on a new TV, "Open {name} automatically?" after the
   first pick (sections 5.4 and 7.3);
+- the TV welcome: one screen per profile the first time it opens before it
+  has finished Silo's introduction on any device, with a replay in Settings
+  (section 5.4);
 - switch profile, switch server, and sign out;
 - companion sign-in: a Silo phone app on the network signs a new Roku in
   from the server or sign-in screen ([`companion-pairing.md`](companion-pairing.md)).
@@ -739,7 +742,48 @@ their existing HD/FHD assets.
     offer.
   - The offer is a dialog over the first screen after the picker, shown
     once that screen has rendered (5.9). A profile a deep link opens is
-    never offered.
+    never offered. A visit that shows the TV welcome (below) holds the
+    offer until the profile's next visit, so one visit never stacks two
+    prompts.
+- **TV welcome.** Silo's onboarding v2 gives each profile one short
+  introduction on the first phone, web page or TV it uses. On a TV it is one
+  screen (`source/onboarding/welcome.bs`, `components/screens/welcome/`):
+  - When a profile opens, the app reads `GET /api/v2/onboarding/capabilities`.
+    A server without `compact_flow: true` gets nothing new. Otherwise the app
+    reads `GET /api/v2/onboarding/state` (with its ETag). Only `done: false`
+    shows the welcome, and `done` is shared by every surface. Last, it reads
+    `GET /api/v2/onboarding/flow?surface=tv&format=compact`, whose `sheet`
+    step's `favorites_hint` says whether to mention favorites. It reads the
+    flow for a profile that is done too, for the Settings replay. Without a
+    flow answer, favorites aren't mentioned.
+  - It shows over Home once Home has rendered, never during a deep link, over
+    the player, or over a dialog. A deep link or a phone's playback that
+    takes it off the screen before Start watching or Back leaves it due, and
+    it shows again on the next Home of that visit.
+  - Layout: the first-run message layout without a card. The headline is
+    "Welcome to {server}, {profile}" (the server's own name, else its host).
+    The body is "Favorites shape what Silo suggests. Change quality and
+    subtitles in Settings, or on your phone.", without the first sentence
+    when `favorites_hint` is false. One Start watching button follows.
+  - Start watching and Back both close it and finish the introduction. The
+    app writes `PUT /api/v2/onboarding/tasks/playback_preferences`
+    `{"state":"deferred","surface":"tv"}` when capabilities list `tasks`, so
+    the profile's next phone or web visit asks about quality and subtitles
+    once. It also writes `PUT /api/v2/onboarding/progress`
+    `{tour_id, completed: true}` with the state's exact ETag, and skips it
+    when the state had no ETag. The server keeps the two apart, so they need
+    no order; each waits in its own order line fenced to the profile. A 409
+    or 412 reads the state again and, if the profile still isn't done,
+    finishes once more. Any other failure, of either write, is logged, and
+    the welcome shows on a later visit.
+  - The app never claims or acknowledges an administrator's "show the
+    introduction again" request. Those wait for the profile's next phone or
+    web sign-in.
+  - Settings → General → Getting Started → Show Welcome Again replays it
+    while the server has the compact introduction. A replay adds "To pick
+    favorites, bring your watch history, or set quality and subtitles
+    everywhere, open Silo on your phone and go to Settings → Getting
+    started." above the button, and records nothing.
   - Time away is time since Silo was last in use on this device with a
     profile open (assumption AG-572). A Roku app is closed when the viewer
     leaves it, so a launch measures from the last use the app stamped: at
@@ -2597,7 +2641,10 @@ Settings and retains its seven-row scrolling window.
 - **General** (*App, languages, and features*): under Startup, Profile
   Selection (section 5.4), with Automatic, Every Time, After 1 Hour, and After
   12 Hours, kept on this Roku and available even when the server's settings
-  fail to load. Then, under Languages: App language (`ui.app_language`,
+  fail to load. Under Getting Started, Show Welcome Again (section 5.4, TV
+  welcome), only while the server has the compact introduction; its help
+  reads "See the welcome again, and what you can finish setting up on your
+  phone." Then, under Languages: App language (`ui.app_language`,
   written for the profile after clearing this Roku's own `profile_device`
   value, where the server's contract lists it; `"Menus and buttons for this
   profile."`) with "Match device" (no value) and each language the package has
@@ -2724,6 +2771,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | An older server is an inline error on address entry | A "Server update required" screen, whose Change server returns to the typed address | Section 7.1 |
 | A server with neither password sign-in nor device sign-in offers only "Continue as" (network sign-in) | An explanation with Try again and Change server | No network sign-in on Roku (above) |
 | "Open {name} automatically?" is an alert over the picker, before Home | A dialog over Home, once Home has rendered | Choosing a profile moves the app to Home at once (section 6.2), and Home's loading and `AppLaunchComplete` never wait for the answer (AG-574) |
+| The onboarding mockup's TV welcome puts the headline, body and button at the bottom left over the marquee art | The same text and button, centred vertically in the first-run column over the brand mesh | It reuses the first-run message layout (this section) that every other screen before Home uses; tvOS and Android TV have no TV welcome yet to match |
 | Time away runs from the moment Silo goes to the background, and a return to the foreground applies it | From the last use the app stamped (at a pick, then every five minutes under a timed choice), and from the last tick before a Roku player's suspend | Roku apps are closed rather than backgrounded, and give no notice when the viewer presses Home (AG-572) |
 | An explicit Switch Profile marks the picker as required, so quitting on the picker never reopens the previous profile | Switch Profile keeps the open profile while the picker shows, and Back returns to it; quitting there reopens it under Automatic | Roku's Switch Profile pushes the picker over the open profile rather than closing it (section 5.3, AG-576) |
 | Showing the picker this way forgets the one profile token tvOS keeps | It forgets every profile token the device keeps | Roku keeps tokens for several profiles of the login session (section 7.3), and any of them would open its profile without a PIN (AG-573) |
