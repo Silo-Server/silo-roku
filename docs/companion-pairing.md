@@ -143,6 +143,12 @@ frames and retries an unanswered send with the same ciphertext. It waits
 for the relay to accept the final `done` reply before ending setup. Direct QR
 and discovery remain available during a relay outage.
 
+If the relay returns 429 on `POST /v1/open`, Roku waits for the number of
+seconds in `Retry-After`. It waits one to 300 seconds, or 60 seconds if the
+header is missing or invalid. The wait applies to that relay origin across
+QR rotation, Try again and reopening the screen during the same app run.
+An open mailbox can still send and receive frames.
+
 Each QR frame uses the shared Sync suite with directional keys from
 HKDF-SHA256, AES-256-CBC with PKCS#7 padding and an HMAC-SHA256 tag. The
 receiver checks the tag before decryption. The unsigned 8 byte sequence

@@ -3513,6 +3513,11 @@ payload stays out of spoken text. If a code cannot load, a single
 instruction for nearby setup keeps the recovery choices in the same
 column as the remote entry button.
 
+When the relay returns 429 on an open request, Roku honors `Retry-After`
+across code rotation and screen changes. The wait applies only to new
+opens at that relay. Nearby setup and direct QR pairing stay available
+(see `companion-pairing.md` section 4.1).
+
 Roku-specific deviations from that design: by the project owner's
 decision of 2026-11-02, the picker shows one account at a time with a
 Change Account screen (servers on a rail, each server's accounts beside
