@@ -3117,7 +3117,9 @@ and `request-discover-rows.md`). The pure decisions are
 ### 5.12 Report an issue
 
 **Entry points.** Read `GET /api/v2/issues/status` when a profile opens,
-after the device wakes and again when opening Report an issue.
+after the device wakes and again when opening Report an issue. If a
+background check times out or the network or server fails, keep reporting
+hidden and check again on the next screen change.
 Only `state: available` with `allowed: true` enables the feature. A missing
 endpoint hides it. A `409 capability_disabled` closes it. Bind every request
 and answer to the server, account and profile that opened it. Remote
@@ -3130,8 +3132,9 @@ series, displayed season or active episode there. A selected episode tab
 keeps its own ID, even when the episodes share a video. Keep the original
 content ID, including a season ID. On a movie or episode with several
 files offer All versions and every file in scope, including later parts.
-Only an explicit file choice preselects a version. The form does not
-change the version Play uses.
+If a library lists no matching files, omit the version picker even when
+playback falls back to all files. Only an explicit file choice
+preselects a version. The form does not change the version Play uses.
 
 Playback options opens the same panel. Capture the playing movie or
 episode, effective file, playback session and position on the source
