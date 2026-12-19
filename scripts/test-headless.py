@@ -63,7 +63,9 @@ SHARDS = [
     ("player-caption-switching", ["player/captionSwitching.spec.bs"]),
     ("core", ["api", "deeplink", "dev", "memory", "nav", "platform"]),
     ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
-    ("detail-tracks", ["views/detailTracks.spec.bs", "auth", "control"]),
+    # Keep the pairing task probes out of the detail screen heap.
+    ("detail-tracks", ["views/detailTracks.spec.bs"]),
+    ("accounts", ["auth", "control"]),
     # The pairing screens and dialogs push the views shard over its heap limit.
     ("views-accounts", ["views/accountsScreen.spec.bs", "views/firstRun.spec.bs",
                         "views/serversScreen.spec.bs", "views/signInNearbyHint.spec.bs"]),
@@ -89,7 +91,8 @@ SHARDS = [
     # The audio track spec builds a player too, so it joins this shard rather
     # than the player shard at its heap limit.
     ("player-remote", ["player/shuffle.spec.bs", "player/remote.spec.bs", "player/voice.spec.bs", "player/audioTrack.spec.bs"]),
-    ("screens", ["library", "people", "personal", "search", "settings", "calendar"]),
+    ("screens", ["library", "people", "personal", "search", "calendar"]),
+    ("settings", ["settings"]),
     # Home's screens and the row page outgrew the screens shard's heap on CI.
     ("home", ["home"]),
     # Requests' pure logic and screens (source/requests/, components/screens/requests/).
