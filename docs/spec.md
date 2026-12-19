@@ -3144,10 +3144,17 @@ viewer. Never pause the room for a Watch Party report. Roku supplies no
 additional decoder measurements. Back returns to the control that opened
 the panel while that screen remains active.
 
-Lead with the categories from the fresh status answer in server order.
-Treat an unknown category as Other. Explain the attachment and any
-tracker sharing for the chosen category before sending. Details are
-optional except for Other. The remote’s Play key finishes text entry.
+**Report card.** Dim the current screen and center the form within the
+TV safe area. Lay out the server’s categories in order across two columns.
+Treat an unknown category as Other. The title wraps beside a separate
+playback time so a long title cannot hide the time. Open the existing
+Roku picker for targets and versions, with room for a wrapped edition
+name. Keep the attachment, sharing notice and any error above the actions.
+
+Choosing a category checks it and moves focus to Report issue, or to
+Details for Other, the only category that requires text. The remote’s
+Play key finishes text entry. Cancel leaves the form without submitting.
+While sending, keep the form visible and block duplicate presses.
 Trim the note and reject NUL and text over 2,000 Unicode code points.
 Send `POST /api/v2/issues` with a new `submission_id` per draft or changed
 submission. An unchanged retry reuses the ID and playback sample.
