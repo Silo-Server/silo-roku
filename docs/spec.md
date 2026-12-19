@@ -167,9 +167,8 @@ Requests, shown only when the server offers them to the profile
 - My Requests, and Search's Request segment for titles the library lacks
   (section 5.11).
 
-Issues (section 5.12) lets the active profile report a movie, series,
-season or episode from More or report the movie or episode playing from
-Playback options. The profile can follow its own reports in the avatar menu.
+Viewers can report an issue from More on a movie, series, season or
+episode, or from Playback options while watching (section 5.12).
 
 Personal lists:
 
@@ -463,8 +462,7 @@ their existing HD/FHD assets.
   - Header: a 44 px avatar; the profile's name in 24 px SemiBold; the
     server's display name in uppercase, 14 px, letter-spaced, at 38%.
   - Rows: History, Requests (while the server offers Requests, section
-    5.11), Issues (independently, section 5.12), and Watch Party ("Return
-    to Watch Party" in a party, while the
+    5.11), and Watch Party ("Return to Watch Party" in a party, while the
     server offers one: [`watch-party.md`](watch-party.md) section 4.1); then
     Settings, the profile row, Change Account (section 7.5) directly under
     it, and Sign Out, the same order on tvOS and Android TV. Watchlist and
@@ -3116,10 +3114,10 @@ and `request-discover-rows.md`). The pure decisions are
   `w1280` for backdrops, `w780` on the low tier), as tvOS, Android TV, and
   the web do. Brand logos come as full URLs.
 
-### 5.12 Issues
+### 5.12 Report an issue
 
 **Entry points.** Read `GET /api/v2/issues/status` when a profile opens,
-after the device wakes and again when opening Issues or Report an issue.
+after the device wakes and again when opening Report an issue.
 Only `state: available` with `allowed: true` enables the feature. A missing
 endpoint hides it. A `409 capability_disabled` closes it. Bind every request
 and answer to the server, account and profile that opened it. Remote
@@ -3128,8 +3126,9 @@ the Roku owner’s behalf during a handoff.
 
 **Reporting.** More opens one panel over the current screen. Roku shows
 seasons and episodes on their series page, so the viewer chooses the
-series, displayed season or active episode there. A selected episode tab keeps its own ID, even when the episodes
-share a video. Keep the original content ID, including a season ID. On a movie or episode with several
+series, displayed season or active episode there. A selected episode tab
+keeps its own ID, even when the episodes share a video. Keep the original
+content ID, including a season ID. On a movie or episode with several
 files offer All versions and every file in scope, including later parts.
 Only an explicit file choice preselects a version. The form does not
 change the version Play uses.
@@ -3146,27 +3145,15 @@ Lead with the categories from the fresh status answer in server order.
 Treat an unknown category as Other. Explain the attachment and any
 tracker sharing for the chosen category before sending. Details are
 optional except for Other. The remote’s Play key finishes text entry.
-Trim notes and comments and reject NUL and text over 2,000 Unicode code
-points. Send `POST /api/v2/issues` with a new `submission_id` per draft
-or changed submission. An unchanged retry reuses the ID and playback
-sample. A successful report offers Done and View issue.
+Trim the note and reject NUL and text over 2,000 Unicode code points.
+Send `POST /api/v2/issues` with a new `submission_id` per draft or changed
+submission. An unchanged retry reuses the ID and playback sample.
 
-**Follow up.** Issues in the avatar menu reads `GET /api/v2/issues` in
-pages of 20 with an optional status filter. Open `GET /api/v2/issues/{id}`
-by report ID. Use the same scrolling picker for actions and updates,
-newest first, so the player needs only a window of visible rows. OK
-opens the full text of a note or update. Show the report’s tracker
-notice beside a shared comment and send `tracker_disclosure_shown` only
-then. Post to `/comments` once and read the report again even after an
-uncertain result. Post to `/resolve` or `/reopen` and read the actual
-status again. Fixed for me can leave a note without closing an issue.
-Confirm withdrawal before `DELETE`. A receipt replaces all title data and
-offers only withdrawal alongside status, category and dates.
-
-Roku has no notification inbox. The viewer returns to Issues to read
-replies. Administration, tracker delivery and notification delivery stay
-on the server. This feature does not change the minimum OS or introduce
-a new notification or certification requirement.
+**Confirmation.** A successful submission shows **Issue reported** and
+a single **Done** button. Done or Back returns focus to More or the
+Playback options row. TV apps stop at submission to keep the remote
+flow short. Viewers use the web app to follow or manage reports. Roku
+has no report destination in the profile menu, Settings or deep links.
 
 ## 6. Application architecture
 
