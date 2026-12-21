@@ -27,6 +27,10 @@ const DEVICES_START_SECONDS = 5
 ' A grouped screen between two episodes keeps its place this long. The
 ' server's lease lasts 45 seconds.
 const DEVICES_BETWEEN_MS = 35000
+' The most a follower may stay behind because its seeks land short: the
+' longest keyframe gap measured, 12.5 s (docs/watch-party.md section 7.5),
+' and a margin.
+const DEVICES_MAX_SHORT_SECONDS = 14
 
 sub devicesInit()
     m.deviceTimer = CreateObject("roSGNode", "Timer")
@@ -219,16 +223,13 @@ sub onDeviceAnswer(event as Object)
             return
         end if
     end for
-    devicesFollow(snapshot)
+    left = devicesFollow(snapshot)
     ' A server returning early without a change cannot spin the channel.
     pause = 100
-    if d.group <> invalid and d.drift <> invalid and d.drift.landing <> invalid and d.drift.landing.settledAt <> invalid
+    if left > 0 and d.group <> invalid
         ' Look again as soon as the landing can be measured.
-        left = d.drift.landing.settledAt + watchparty.catchup.LOOP_SETTLE_MS - watchparty.time.monotonicMs(d.clock)
-        if left > 0
-            pause = left + 50
-            d.fresh = true
-        end if
+        pause = left + 50
+        d.fresh = true
     end if
     devicesWait(pause, "request")
 end sub
@@ -678,7 +679,7 @@ end function
 
 ' A start or the seek with this sequence is on its way to aim.
 sub devicesAim(session as String, aim as Dynamic, sequence as Integer, correction as Boolean)
-    devicesDrift(session).landing = { aim: aim, sequence: sequence, correction: correction, issuedAt: watchparty.time.monotonicMs(m.devices.clock), settledAt: invalid }
+    devicesDrift(session).landing = { aim: aim, sequence: sequence, correction: correction, issuedAt: watchparty.time.monotonicMs(m.devices.clock), settledAt: invalid, stillMs: 0 }
 end sub
 
 sub devicesLanded()
@@ -691,17 +692,27 @@ sub devicesLanded()
         return
     end if
     if sample.seeking then return
-    if landing.settledAt = invalid then landing.settledAt = watchparty.time.monotonicMs(d.clock)
-    if sample.body.paused then devicesMeasure(sample.body.position)
+    played = devicesPlayedMs(landing, sample)
+    if sample.body.paused then devicesMeasure(sample.body.position, played)
 end sub
 
-sub devicesMeasure(position as Dynamic)
-    d = m.devices
-    drift = d.drift
+' How long the video has played since this landing settled, now if it had not
+' yet. Buffering is lag to correct, not part of where the seek landed.
+function devicesPlayedMs(landing as Object, sample as Object) as Dynamic
+    now = watchparty.time.monotonicMs(m.devices.clock)
+    if landing.settledAt = invalid
+        landing.settledAt = now
+        landing.stillMs = sample.stillMs
+    end if
+    return now - landing.settledAt - (sample.stillMs - landing.stillMs)
+end function
+
+sub devicesMeasure(position as Dynamic, playedMs as Dynamic)
+    drift = m.devices.drift
     landing = drift.landing
     drift.landing = invalid
-    played = (watchparty.time.monotonicMs(d.clock) - landing.settledAt) / 1000#
-    drift.short = Abs(landing.aim + played - position)
+    drift.short = Abs(landing.aim + playedMs / 1000# - position)
+    if drift.short > DEVICES_MAX_SHORT_SECONDS then drift.short = DEVICES_MAX_SHORT_SECONDS
     if not landing.correction then return
     drift.lead = (landing.settledAt - landing.issuedAt) / 1000#
     if drift.lead > watchparty.catchup.MAX_LEAD_SECONDS then drift.lead = watchparty.catchup.MAX_LEAD_SECONDS
@@ -713,41 +724,43 @@ end sub
 ' follower, in place, when it is further off than its seeks land. Wait ten
 ' seconds between corrections, doubling to a minute while they keep missing.
 ' Never rebuild a stream, unpause a viewer, follow another file, or close
-' Up Next, which a seek does.
-sub devicesFollow(snapshot as Object)
+' Up Next, which a seek does. Gives the milliseconds until the last landing
+' can be measured, or 0.
+function devicesFollow(snapshot as Object) as Dynamic
     d = m.devices
     sample = deviceSample()
-    if sample = invalid or not sample.ready or not sample.playing or sample.seeking or not sample.inPlace or util.isTrue(sample.upNext) then return
+    if sample = invalid or not sample.ready or not sample.playing or sample.seeking or not sample.inPlace or util.isTrue(sample.upNext) then return 0
     now = watchparty.time.monotonicMs(d.clock)
     session = sample.body.session_id
     drift = devicesDrift(session)
     landing = drift.landing
     if landing <> invalid
         ' Roku first echoes the target, then reports where it landed.
-        if landing.settledAt = invalid then landing.settledAt = now
-        if now - landing.settledAt < watchparty.catchup.LOOP_SETTLE_MS then return
-        devicesMeasure(sample.body.position)
+        played = devicesPlayedMs(landing, sample)
+        if played < watchparty.catchup.LOOP_SETTLE_MS then return watchparty.catchup.LOOP_SETTLE_MS - played
+        devicesMeasure(sample.body.position, played)
     end if
-    if d.group = invalid or d.group.session <> session then return
+    if d.group = invalid or d.group.session <> session then return 0
     leader = d.group.leader
-    if leader = invalid or leader.id = d.selfId or util.text(leader.file_id) <> sample.file or util.text(leader.content_id) <> sample.body.content_id or util.isTrue(leader.paused) or not util.isNumber(leader.position) then return
+    if leader = invalid or leader.id = d.selfId or util.text(leader.file_id) <> sample.file or util.text(leader.content_id) <> sample.body.content_id or util.isTrue(leader.paused) or not util.isNumber(leader.position) then return 0
     ' Only the time after the snapshot counts, even for a long poll.
     target = leader.position
     serverNow = watchparty.clock.serverMs(d.offset, watchparty.time.epochMs(d.clock))
     if serverNow <> invalid and serverNow > snapshot.server_ms then target = target + (serverNow - snapshot.server_ms) / 1000#
-    if Abs(target - sample.body.position) <= drift.short + watchparty.catchup.PAUSED_SEEK_SECONDS then return
+    if Abs(target - sample.body.position) <= drift.short + watchparty.catchup.PAUSED_SEEK_SECONDS then return 0
     if drift.correctedAt <> invalid
         since = now - drift.correctedAt
         if since >= watchparty.catchup.RELOAD_MAX_MS then drift.misses = 0
         wait = watchparty.catchup.RELOAD_MIN_MS * (2 ^ drift.misses)
         if wait > watchparty.catchup.RELOAD_MAX_MS then wait = watchparty.catchup.RELOAD_MAX_MS
-        if since < wait then return
+        if since < wait then return 0
     end if
     drift.correctedAt = now
     target = target + drift.lead
     devicesAim(session, target, sample.seekSequence + 1, true)
     controlPlayer().callFunc("remoteCommand", { name: "seek", seconds: target, sessionId: session })
-end sub
+    return 0
+end function
 
 ' Play or Pause on this Roku's own remote, already done here. In a group the
 ' other screens follow it. Without a reply this stays a local change.
@@ -756,18 +769,27 @@ sub onDeviceTransport(event as Object)
     if player <> invalid and player.isSameNode(event.getRoSGNode()) then devicesTransport(event.getData())
 end sub
 
+' The session playing here now, or "".
+function devicesSession() as String
+    sample = deviceSample()
+    if sample = invalid or not sample.ready then return ""
+    return sample.body.session_id
+end function
+
 sub devicesTransport(action as String)
     d = m.devices
-    if d = invalid or d.group = invalid or d.group.leader = invalid or d.group.session <> d.session then return
+    session = devicesSession()
+    if d = invalid or session = "" or d.group = invalid or d.group.leader = invalid or d.group.session <> session then return
     ' This press is newer than a shared Play or Pause waiting for its time.
     active = d.active
     if active <> invalid and active.stage = "pending" and util.contains(["play", "pause"], active.command.action) then active.overruled = active.command.action <> action
     if d.transport <> invalid
-        d.transport.latest = action
+        ' It waits for the answer, for this session alone.
+        d.transport.latest = { action: action, session: session }
         return
     end if
     leader = d.group.leader
-    d.transport = { latest: action, retried: false, handle: invalid, body: { id: LCase(CreateObject("roDeviceInfo").GetRandomUUID()), action: action, source_id: leader.id, session_id: leader.session_id } }
+    d.transport = { session: session, latest: invalid, retried: false, handle: invalid, body: { id: LCase(CreateObject("roDeviceInfo").GetRandomUUID()), action: action, source_id: leader.id, session_id: leader.session_id } }
     devicesSendTransport()
 end sub
 
@@ -783,7 +805,8 @@ sub onDeviceTransportAnswer(event as Object)
     handle = event.getRoSGNode()
     if d = invalid or d.transport = invalid or not d.transport.handle.isSameNode(handle) then return
     result = api.resultOf(handle)
-    if (result = invalid or result.status = 0) and not d.transport.retried
+    session = devicesSession()
+    if (result = invalid or result.status = 0) and not d.transport.retried and d.transport.session = session
         ' The server may have taken it. The same ID never runs twice.
         d.transport.retried = true
         devicesSendTransport()
@@ -791,5 +814,6 @@ sub onDeviceTransportAnswer(event as Object)
     end if
     sent = d.transport
     d.transport = invalid
-    if sent.latest <> sent.body.action then devicesTransport(sent.latest)
+    if sent.latest = invalid or sent.latest.session <> session then return
+    if sent.latest.action <> sent.body.action or sent.session <> session then devicesTransport(sent.latest.action)
 end sub

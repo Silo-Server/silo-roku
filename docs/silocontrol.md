@@ -759,9 +759,10 @@ fires. The Video node ignores Pause and Play while it buffers, so the TV
 sends a shared one again when playback resumes. Group followers use the
 current leader’s projected position on the same file when the plan supports
 a seek in place. A Roku seek can land a whole keyframe gap short of its
-target. The TV measures each landing and corrects only a drift more than a
-second beyond the last one, ten seconds apart at first and up to a minute
-while corrections keep missing. It makes none while Up Next is open, since
+target. The TV measures each landing, leaving out time spent buffering, and
+allows for at most 14 seconds. It corrects only a drift more than a second
+beyond the last landing, ten seconds apart at first and up to a minute while
+corrections keep missing. It makes none while Up Next is open, since
 a seek closes that panel. Roku exposes no playback rate control. Device
 timing, decoder startup and synchronized audio still require checks on
 hardware.
