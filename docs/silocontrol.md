@@ -717,6 +717,8 @@ the poll. Each request uses the profile’s normal authenticated ApiTask and
 the active account and profile fence. A profile change, Watch Party,
 borrowed login, network loss or critical memory pressure retires the
 receiver. An interrupted startup closes only its provisional player.
+A failed first capability read is tried again after 5 seconds, then at
+doubling intervals up to 5 minutes.
 If the first frame already appeared, the same viewer can retry the previous
 reply after a network interruption. Changing profiles discards the reply.
 Stale callbacks cannot start a title. The LAN receiver remains independent.
