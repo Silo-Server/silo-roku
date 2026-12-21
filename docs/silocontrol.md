@@ -766,6 +766,11 @@ a seek closes that panel. Roku exposes no playback rate control. Device
 timing, decoder startup and synchronized audio still require checks on
 hardware.
 
+Play and Pause on the Roku’s own remote, by key or voice, act at once here
+and then go to the group as one operation. If the server cannot be reached,
+only this screen changes. Seeks and skips on the Roku’s remote stay local, and
+a follower then returns to the leader’s position.
+
 A group survives an episode change. When this TV reaches the next episode by
 itself, it reports no idle state in between, for at most 35 seconds, and
 drops a `yield` for the episode it left. Otherwise it applies the `yield`,
