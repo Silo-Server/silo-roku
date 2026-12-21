@@ -22,6 +22,11 @@ const DEVICES_RENEW_MS = 2000
 ' before the server accepts the failure and restores the source.
 const DEVICES_GIVE_UP_MS = 8000
 const DEVICES_CLOSE_MS = 3000
+' How long a start takes to show its first frame, before one was timed.
+const DEVICES_START_SECONDS = 5
+' A grouped screen between two episodes keeps its place this long. The
+' server's lease lasts 45 seconds.
+const DEVICES_BETWEEN_MS = 35000
 
 sub devicesInit()
     m.deviceTimer = CreateObject("roSGNode", "Timer")
@@ -71,7 +76,13 @@ sub devicesRefresh(changed = false as Boolean)
         m.devices = {
             identity: identity, name: controlDeviceName(), fence: sessionIdentity(),
             revision: 0, selfId: "", receipts: [], failures: 0, active: invalid,
-            offer: "", yielded: "", correctAfter: 0, fresh: true,
+            offer: "", yielded: "", fresh: true,
+            ' The roster's { session, leader } while this screen is in a group.
+            group: invalid,
+            ' The session last reported, and the last stop job that settled.
+            session: "", settled: "", betweenUntil: invalid,
+            ' What this session's seeks taught devicesFollow.
+            drift: invalid,
             clock: watchparty.time.localClock(CreateObject("roTimespan"), CreateObject("roDateTime")),
             offset: watchparty.clock.create()
         }
@@ -84,8 +95,9 @@ sub devicesRefresh(changed = false as Boolean)
     end if
     if not changed then return
     d.fresh = true
+    devicesLanded()
     if d.active <> invalid
-        devicesObserve()
+        devicesObserve(true)
         return
     end if
     ' A response that may already have committed is retried verbatim.
@@ -115,6 +127,8 @@ sub devicesRequest()
         devicesRefresh()
         return
     end if
+    sample = deviceSample()
+    if d.reply = invalid and devicesBetween(sample) then return
     request = { method: "POST", auth: "profile", fence: d.fence, timeoutMs: 15000 }
     d.longPoll = false
     if d.reply <> invalid
@@ -128,8 +142,11 @@ sub devicesRequest()
             body.wait_ms = DEVICES_POLL_MS
         end if
         d.fresh = false
-        sample = deviceSample()
-        if sample <> invalid and sample.ready then body.Append(sample.body)
+        d.session = ""
+        if sample <> invalid and sample.ready
+            body.Append(sample.body)
+            d.session = sample.body.session_id
+        end if
         request.body = body
     end if
     d.handle = api.newHandle(DEVICES_OWNER)
@@ -137,6 +154,22 @@ sub devicesRequest()
     d.sent = watchparty.time.epochMs(d.clock)
     apiSend(request, d.handle)
 end sub
+
+' Between two episodes the player has no session. Reporting an idle screen
+' would take it out of its group, so wait for the next first frame.
+function devicesBetween(sample as Dynamic) as Boolean
+    d = m.devices
+    if d.group = invalid or sample = invalid or not util.isTrue(sample.advancing)
+        d.betweenUntil = invalid
+        return false
+    end if
+    now = watchparty.time.monotonicMs(d.clock)
+    if d.betweenUntil = invalid then d.betweenUntil = now + DEVICES_BETWEEN_MS
+    if now >= d.betweenUntil then return false
+    d.fresh = true
+    devicesWait(1000, "request")
+    return true
+end function
 
 sub onDeviceAnswer(event as Object)
     d = m.devices
@@ -173,6 +206,7 @@ sub onDeviceAnswer(event as Object)
     server = playback.values.toDouble(snapshot.server_ms)
     ' Waiting on the server for a change is not a round trip measurement.
     if not d.longPoll then watchparty.clock.record(d.offset, d.sent, server, server, now)
+    devicesRoster(snapshot)
     for each command in snapshot.commands
         if util.isObject(command) and playback.values.isText(command.id) and playback.values.isText(command.operation_id)
             devicesReceive(command, server)
@@ -181,7 +215,31 @@ sub onDeviceAnswer(event as Object)
     end for
     devicesFollow(snapshot)
     ' A server returning early without a change cannot spin the channel.
-    devicesWait(100, "request")
+    pause = 100
+    if d.group <> invalid and d.drift <> invalid and d.drift.landing <> invalid and d.drift.landing.settledAt <> invalid
+        ' Look again as soon as the landing can be measured.
+        left = d.drift.landing.settledAt + watchparty.catchup.LOOP_SETTLE_MS - watchparty.time.monotonicMs(d.clock)
+        if left > 0
+            pause = left + 50
+            d.fresh = true
+        end if
+    end if
+    devicesWait(pause, "request")
+end sub
+
+sub devicesRoster(snapshot as Object)
+    d = m.devices
+    d.group = invalid
+    if not playback.values.isArray(snapshot.devices) then return
+    here = invalid
+    for each device in snapshot.devices
+        if device.id = d.selfId then here = device
+    end for
+    if here = invalid or util.text(here.group_id) = "" then return
+    d.group = { session: util.text(here.session_id), leader: invalid }
+    for each device in snapshot.devices
+        if util.isTrue(device.leader) and util.text(device.group_id) = here.group_id and playback.values.isText(device.session_id) then d.group.leader = device
+    end for
 end sub
 
 sub devicesWait(ms as Dynamic, action as String)
@@ -231,9 +289,13 @@ sub devicesReceive(command as Object, server as Double)
         budget = remaining - 500
         if mounts then budget = remaining - DEVICES_GIVE_UP_MS
     end if
-    d.active = { command: command, stage: "pending", deadline: watchparty.time.monotonicMs(d.clock) + budget }
+    d.active = { command: command, stage: "pending", server: server, deadline: watchparty.time.monotonicMs(d.clock) + budget }
     if action = "offer" or mounts
-        idle = controlPlayer() = invalid and m.remote.transition = invalid and m.remote.handoff = invalid and not controlLaunchPending() and not devicesChoosing()
+        ' Next pressed again replaces a restore before its episode showed here.
+        ' That player goes first. It belongs to this operation, not a viewer.
+        sample = deviceSample()
+        replaces = action = "restore" and sample <> invalid and util.text(sample.transferOperation) = command.operation_id
+        idle = (controlPlayer() = invalid or replaces) and m.remote.transition = invalid and m.remote.handoff = invalid and not controlLaunchPending() and not devicesChoosing()
         if action = "offer"
             if idle
                 d.offer = command.operation_id
@@ -250,8 +312,14 @@ sub devicesReceive(command as Object, server as Double)
             return
         end if
         d.offer = ""
-        d.yielded = ""
-        devicesLaunch(command)
+        if replaces
+            d.active.stage = "clearing"
+            if not devicesDeadline() then return
+            controlPlayer().callFunc("remoteCommand", { name: "stop" })
+            devicesObserve()
+        else
+            devicesLaunch(command)
+        end if
         return
     end if
     if not util.contains(["play", "pause", "seek", "stop", "yield"], action) or not playback.values.isText(command.session_id) or (action = "seek" and (not util.isNumber(command.position) or command.position < 0))
@@ -281,8 +349,21 @@ end function
 
 sub devicesLaunch(command as Object)
     d = m.devices
+    position = command.position
+    joins = util.contains(["add", "next"], util.text(command.operation_action))
+    if joins and not util.isTrue(command.paused)
+        ' The others play on while this screen starts. Aim for where they
+        ' will be at its first frame.
+        lead = DEVICES_START_SECONDS
+        if m.deviceStartSeconds <> invalid then lead = m.deviceStartSeconds
+        now = watchparty.clock.serverMs(d.offset, watchparty.time.epochMs(d.clock))
+        if now <> invalid and now > d.active.server then lead = lead + (now - d.active.server) / 1000#
+        position = position + lead
+    end if
+    d.active.position = position
+    d.active.launchedAt = watchparty.time.monotonicMs(d.clock)
     wanted = nav.player.intent(command.content_id, nav.player.RESUME)
-    nav.player.startAt(wanted, command.position)
+    nav.player.startAt(wanted, position)
     nav.player.withTracks(wanted, command.file_id, playback.tracks.AUTO, playback.tracks.AUTO, true)
     wanted.transfer = command
     params = nav.player.launchParams(wanted, invalid, "", util.text(command.source_name))
@@ -296,7 +377,7 @@ sub devicesLaunch(command as Object)
         label = ""
         title = ""
     end if
-    if util.text(command.operation_action) = "add" then label = i18n.text("remote.devices.joining")
+    if joins then label = i18n.text("remote.devices.joining")
     controlBeginTransition("device:" + command.id, command.operation_id, title, label)
     if m.remote.transition <> invalid then m.remote.transition.launched = true
     ' The server allows more startup time than the LAN watchdog.
@@ -311,10 +392,10 @@ function devicesDeadline() as Boolean
     d = m.devices
     remaining = d.active.deadline - watchparty.time.monotonicMs(d.clock)
     if remaining <= 0
-        devicesFail(d.active.stage = "starting")
+        devicesFail(devicesMounting())
         return false
     end if
-    if d.active.stage = "starting" and remaining > DEVICES_RENEW_MS
+    if devicesMounting() and remaining > DEVICES_RENEW_MS
         devicesWait(DEVICES_RENEW_MS, "renew")
     else
         devicesWait(remaining, "deadline")
@@ -322,10 +403,15 @@ function devicesDeadline() as Boolean
     return true
 end function
 
+function devicesMounting() as Boolean
+    active = m.devices.active
+    return active <> invalid and (active.stage = "starting" or active.stage = "clearing")
+end function
+
 sub devicesRenew()
     d = m.devices
     active = d.active
-    if active = invalid or active.stage <> "starting" or not devicesDeadline() or active.renew <> invalid then return
+    if not devicesMounting() or not devicesDeadline() or active.renew <> invalid then return
     active.renew = api.newHandle(DEVICES_OWNER)
     active.renew.observeField("status", "onDeviceRenewed")
     body = { name: d.name, platform: "roku", revision: d.revision, wait_ms: 0 }
@@ -337,7 +423,7 @@ sub onDeviceRenewed(event as Object)
     handle = event.getRoSGNode()
     if d = invalid or d.active = invalid or d.active.renew = invalid or not d.active.renew.isSameNode(handle) then return
     d.active.renew = invalid
-    if d.active.stage <> "starting" then return
+    if not devicesMounting() then return
     if d.identity <> devicesIdentity()
         devicesRefresh()
         return
@@ -349,33 +435,49 @@ sub onDeviceRenewed(event as Object)
             if command.id = d.active.command.id and command.playback_attempt_id = d.active.command.playback_attempt_id then return
         end for
     end if
+    ' Cancelled, or replaced by the command the next sync brings.
     devicesFail(false)
 end sub
 
 ' Check the session at execution, after any delay. The player checks again
 ' before it acts. Its callbacks complete the request, including local Back.
 sub devicesApply()
-    active = m.devices.active
+    d = m.devices
+    active = d.active
     if active = invalid or active.stage <> "pending" then return
     command = active.command
     sample = deviceSample()
-    if sample = invalid or not sample.ready or sample.body.session_id <> command.session_id
-        devicesReply("failed")
+    action = command.action
+    closes = action = "stop" or action = "yield"
+    session = command.session_id
+    live = sample <> invalid and sample.ready and sample.body.session_id = session
+    if closes and not live and sample <> invalid and util.isTrue(sample.ended) and d.session = session
+        ' The video ran out, so its session has already stopped. Only the
+        ' player showing what comes next has to close.
+        active.stopped = (d.settled = session + ":stop")
+        session = ""
+    else if not live
+        if devicesMovedOn(sample)
+            devicesDrop()
+        else
+            devicesReply("failed")
+        end if
         return
     end if
-    action = command.action
     active.stage = "transport"
-    ' A local seek can supersede this one without changing the session.
-    ' Reserve the next commit before remoteCommand notifies observers.
-    if action = "seek" then active.seekSequence = sample.seekSequence + 1
-    if action = "stop" or action = "yield"
+    if action = "seek"
+        ' A local seek can supersede this one without changing the session.
+        ' Reserve the next commit before remoteCommand notifies observers.
+        active.seekSequence = sample.seekSequence + 1
+        devicesAim(session, command.position, active.seekSequence, false)
+    else if closes
         action = "stop"
         active.stage = "stopping"
-        active.position = sample.body.position
+        if live then active.position = sample.body.position
     end if
     if not devicesDeadline() then return
     player = controlPlayer()
-    result = player.callFunc("remoteCommand", { name: action, seconds: command.position, sessionId: command.session_id })
+    result = player.callFunc("remoteCommand", { name: action, seconds: command.position, sessionId: session })
     if m.devices = invalid or m.devices.active = invalid then return
     if result = invalid or not result.ok
         devicesReply("failed")
@@ -384,11 +486,30 @@ sub devicesApply()
     end if
 end sub
 
+' The group is moving to another episode and this screen got there by
+' itself. The server withdraws the yield once it sees the new session.
+function devicesMovedOn(sample as Dynamic) as Boolean
+    command = m.devices.active.command
+    if command.action <> "yield" or util.text(command.operation_action) <> "next" or sample = invalid then return false
+    if sample.ready then return sample.body.session_id <> command.session_id
+    return util.isTrue(sample.advancing) and not util.isTrue(sample.ended)
+end function
+
+' Leaves the command unanswered and reads the current state.
+sub devicesDrop()
+    d = m.devices
+    d.active = invalid
+    d.fresh = true
+    devicesWait(100, "request")
+end sub
+
 sub onDeviceStop(event as Object)
-    if m.devices = invalid or m.devices.active = invalid then return
+    if m.devices = invalid then return
+    answer = event.getData()
+    if answer.stopped then m.devices.settled = answer.id
+    if m.devices.active = invalid then return
     active = m.devices.active
     if active.stage <> "stopping" then return
-    answer = event.getData()
     if answer.id <> active.command.session_id + ":stop" then return
     if not answer.stopped
         devicesReply("failed")
@@ -398,28 +519,40 @@ sub onDeviceStop(event as Object)
     devicesObserve()
 end sub
 
-sub devicesObserve()
+' changed says the player reported something new since the command went out.
+sub devicesObserve(changed = false as Boolean)
     d = m.devices
     if d = invalid or d.active = invalid then return
     active = d.active
     command = active.command
-    if active.stage = "pending" then return
+    sample = deviceSample()
+    if active.stage = "pending"
+        if sample <> invalid and sample.ready and devicesMovedOn(sample) then devicesDrop()
+        return
+    end if
     if active.stage = "failing"
         if not devicesOwnsPlayer(command) then devicesFail()
         return
     end if
     if watchparty.time.monotonicMs(d.clock) >= active.deadline
-        devicesFail(active.stage = "starting")
+        devicesFail(devicesMounting())
+        return
+    end if
+    if active.stage = "clearing"
+        if controlPlayer() = invalid then devicesLaunch(command)
         return
     end if
     if active.stage = "stopping"
         if controlPlayer() = invalid and util.isTrue(active.stopped)
+            ' Lets this operation bring the player back, more than once when
+            ' the group moves on before an episode shows.
             if command.action = "yield" then d.yielded = command.operation_id
-            devicesReply("ended", { position: active.position, session_id: command.session_id })
+            fields = { session_id: command.session_id }
+            if active.position <> invalid then fields.position = active.position
+            devicesReply("ended", fields)
         end if
         return
     end if
-    sample = deviceSample()
     if sample = invalid or sample.failed
         devicesFail()
         return
@@ -439,6 +572,11 @@ sub devicesObserve()
         end if
         if util.isTrue(command.paused) <> body.paused then return
         if not body.paused and not sample.playing then return
+        now = watchparty.time.monotonicMs(d.clock)
+        m.deviceStartSeconds = (now - active.launchedAt) / 1000#
+        if m.deviceStartSeconds > watchparty.catchup.REMUX_MAX_START_SECONDS then m.deviceStartSeconds = watchparty.catchup.REMUX_MAX_START_SECONDS
+        devicesAim(body.session_id, active.position, sample.seekSequence, false)
+        devicesLanded()
         devicesReply("started", { session_id: body.session_id, position: body.position })
     else if body.session_id <> command.session_id
         devicesReply("failed")
@@ -446,6 +584,9 @@ sub devicesObserve()
         devicesReply("failed")
     else if (command.action = "seek" and not sample.seeking) or (command.action = "pause" and body.paused) or (command.action = "play" and sample.playing)
         devicesReply("applied", { session_id: body.session_id, position: body.position })
+    else if changed and ((command.action = "pause" and sample.playing) or (command.action = "play" and body.paused))
+        ' The Video node ignores Pause and Play while it buffers.
+        controlPlayer().callFunc("remoteCommand", { name: command.action, sessionId: command.session_id })
     end if
 end sub
 
@@ -504,33 +645,87 @@ sub devicesReply(outcome as String, fields = {} as Object, report = true as Bool
     devicesRequest()
 end sub
 
-' The leader's sample is current as of server_ms. Correct only a
-' verified follower, in place, at most once per ten seconds. Never rebuild a
-' stream, unpause a viewer, or follow another file.
+' --- Group playback -----------------------------------------------------------
+
+' Roku seeks land on a keyframe, up to a whole gap short of their target.
+' drift remembers the last landing of this session, so a follower is never
+' sent after a position it cannot reach. lead is how long the last
+' correction took, and misses counts corrections in a row that landed short.
+function devicesDrift(session as String) as Object
+    d = m.devices
+    if d.drift = invalid or d.drift.session <> session then d.drift = { session: session, short: 0, lead: 0, misses: 0, correctedAt: invalid, landing: invalid }
+    return d.drift
+end function
+
+' A start or the seek with this sequence is on its way to aim.
+sub devicesAim(session as String, aim as Dynamic, sequence as Integer, correction as Boolean)
+    devicesDrift(session).landing = { aim: aim, sequence: sequence, correction: correction, issuedAt: watchparty.time.monotonicMs(m.devices.clock), settledAt: invalid }
+end sub
+
+sub devicesLanded()
+    d = m.devices
+    if d.drift = invalid or d.drift.landing = invalid then return
+    landing = d.drift.landing
+    sample = deviceSample()
+    if sample = invalid or not sample.ready or sample.body.session_id <> d.drift.session or sample.seekSequence <> landing.sequence
+        d.drift.landing = invalid
+        return
+    end if
+    if sample.seeking then return
+    if landing.settledAt = invalid then landing.settledAt = watchparty.time.monotonicMs(d.clock)
+    if sample.body.paused then devicesMeasure(sample.body.position)
+end sub
+
+sub devicesMeasure(position as Dynamic)
+    d = m.devices
+    drift = d.drift
+    landing = drift.landing
+    drift.landing = invalid
+    played = (watchparty.time.monotonicMs(d.clock) - landing.settledAt) / 1000#
+    drift.short = Abs(landing.aim + played - position)
+    if not landing.correction then return
+    drift.lead = (landing.settledAt - landing.issuedAt) / 1000#
+    if drift.lead > watchparty.catchup.MAX_LEAD_SECONDS then drift.lead = watchparty.catchup.MAX_LEAD_SECONDS
+    drift.misses = drift.misses + 1
+    if drift.short <= watchparty.catchup.PAUSED_SEEK_SECONDS then drift.misses = 0
+end sub
+
+' The leader's sample is current as of server_ms. Correct only a verified
+' follower, in place, when it is further off than its seeks land. Wait ten
+' seconds between corrections, doubling to a minute while they keep missing.
+' Never rebuild a stream, unpause a viewer, follow another file, or close
+' Up Next, which a seek does.
 sub devicesFollow(snapshot as Object)
     d = m.devices
-    now = watchparty.time.monotonicMs(d.clock)
-    if now < d.correctAfter or not playback.values.isArray(snapshot.devices) then return
     sample = deviceSample()
-    if sample = invalid or not sample.ready or not sample.playing or sample.seeking or not sample.inPlace then return
-    group = ""
-    for each member in snapshot.devices
-        if member.id = d.selfId and not util.isTrue(member.leader) and util.text(member.session_id) = sample.body.session_id then group = util.text(member.group_id)
-    end for
-    if group = "" then return
-    for each leader in snapshot.devices
-        if util.isTrue(leader.leader) and playback.values.isText(leader.session_id) and util.text(leader.group_id) = group and util.text(leader.file_id) = sample.file and util.text(leader.content_id) = sample.body.content_id and not util.isTrue(leader.paused) and util.isNumber(leader.position)
-            ' Only the time after the snapshot counts, even for a long poll.
-            target = leader.position
-            serverNow = watchparty.clock.serverMs(d.offset, watchparty.time.epochMs(d.clock))
-            if serverNow <> invalid and serverNow > snapshot.server_ms then target = target + (serverNow - snapshot.server_ms) / 1000#
-            drift = target - sample.body.position
-            if watchparty.catchup.loopDecision(drift, true) = "seek"
-                d.correctAfter = now + watchparty.catchup.RELOAD_MIN_MS
-                player = controlPlayer()
-                player.callFunc("remoteCommand", { name: "seek", seconds: target, sessionId: sample.body.session_id })
-            end if
-            return
-        end if
-    end for
+    if sample = invalid or not sample.ready or not sample.playing or sample.seeking or not sample.inPlace or util.isTrue(sample.upNext) then return
+    now = watchparty.time.monotonicMs(d.clock)
+    session = sample.body.session_id
+    drift = devicesDrift(session)
+    landing = drift.landing
+    if landing <> invalid
+        ' Roku first echoes the target, then reports where it landed.
+        if landing.settledAt = invalid then landing.settledAt = now
+        if now - landing.settledAt < watchparty.catchup.LOOP_SETTLE_MS then return
+        devicesMeasure(sample.body.position)
+    end if
+    if d.group = invalid or d.group.session <> session then return
+    leader = d.group.leader
+    if leader = invalid or leader.id = d.selfId or util.text(leader.file_id) <> sample.file or util.text(leader.content_id) <> sample.body.content_id or util.isTrue(leader.paused) or not util.isNumber(leader.position) then return
+    ' Only the time after the snapshot counts, even for a long poll.
+    target = leader.position
+    serverNow = watchparty.clock.serverMs(d.offset, watchparty.time.epochMs(d.clock))
+    if serverNow <> invalid and serverNow > snapshot.server_ms then target = target + (serverNow - snapshot.server_ms) / 1000#
+    if Abs(target - sample.body.position) <= drift.short + watchparty.catchup.PAUSED_SEEK_SECONDS then return
+    if drift.correctedAt <> invalid
+        since = now - drift.correctedAt
+        if since >= watchparty.catchup.RELOAD_MAX_MS then drift.misses = 0
+        wait = watchparty.catchup.RELOAD_MIN_MS * (2 ^ drift.misses)
+        if wait > watchparty.catchup.RELOAD_MAX_MS then wait = watchparty.catchup.RELOAD_MAX_MS
+        if since < wait then return
+    end if
+    drift.correctedAt = now
+    target = target + drift.lead
+    devicesAim(session, target, sample.seekSequence + 1, true)
+    controlPlayer().callFunc("remoteCommand", { name: "seek", seconds: target, sessionId: session })
 end sub

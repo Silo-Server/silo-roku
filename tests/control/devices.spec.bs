@@ -38,6 +38,11 @@ namespace tests
             return [{ id: "roku", session_id: "old", group_id: "group" }, { id: "other", leader: true, session_id: "lead", group_id: "group", file_id: "42", content_id: "title", position: position }]
         end function
 
+        ' A sync answered elapsedMs after the receiver started.
+        function synced(node as Object, index as Integer, elapsedMs as Integer, position as Dynamic, leader as Dynamic) as Object
+            return node.callFunc("probe", "answer", { index: index, elapsedMs: elapsedMs, serverMs: 1700000000000# + elapsedMs, position: position, devices: m.group(leader) })
+        end function
+
         @describe("device requests")
 
         @it("registers only with support, long polls with the last revision and ignores a retired handle")
@@ -268,6 +273,90 @@ namespace tests
             m.assertTrue(behind.commands[0].seconds = 17.5#)
         end sub
 
+        @it("leaves a follower where its seeks land and spaces out corrections that keep missing")
+        sub _()
+            node = m.follower()
+            m.assertEqual(m.synced(node, 2, 0, 14, 27).commands, [{ name: "seek", seconds: 27, sessionId: "old" }])
+            landed = m.sample("old")
+            landed.seekSequence = 1
+            landed.body.position = 20
+            node.callFunc("probe", "player", { sample: landed, elapsedMs: 1000 })
+            node.callFunc("probe", "timer")
+            m.synced(node, 3, 1100, 20.1, 27.7)
+            again = node.callFunc("probe", "timer")
+            m.assertEqual(again.sent[4].body.wait_ms, 0)
+            m.synced(node, 4, 2100, 21.1, 28.7)
+            node.callFunc("probe", "timer")
+            m.assertEqual(m.synced(node, 5, 21000, 40, 47.6).commands.Count(), 1, "a seek lands seven seconds short here")
+            node.callFunc("probe", "timer")
+            moved = m.synced(node, 6, 22200, 41.2, 60)
+            m.assertEqual(moved.commands.Count(), 2)
+            if moved.commands.Count() < 2 then return
+            m.assertEqual(moved.commands[1].seconds, 61#)
+            landed.seeking = false
+            landed.seekSequence = 2
+            landed.body.position = 53
+            node.callFunc("probe", "player", { sample: landed, elapsedMs: 23200 })
+            node.callFunc("probe", "timer")
+            m.assertEqual(m.synced(node, 7, 33000, 62.8, 90).commands.Count(), 2)
+            node.callFunc("probe", "timer")
+            m.assertEqual(m.synced(node, 8, 63000, 92.8, 120).commands.Count(), 3)
+        end sub
+
+        @it("never corrects a follower under Up Next, which a seek would close")
+        sub _()
+            node = m.receiver()
+            sample = m.sample("old")
+            sample.upNext = true
+            node.callFunc("probe", "player", { sample: sample })
+            node.callFunc("probe", "timer")
+            m.assertEqual(node.callFunc("probe", "answer", { index: 1, devices: m.group(40) }).commands, [])
+        end sub
+
+        @it("aims an added screen at where the group will be, so its first frame needs no seek")
+        sub _()
+            command = m.start()
+            command.Append({ operation_action: "add", position: 100 })
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            opened = node.callFunc("probe", "answer", { index: 1, command: command })
+            m.assertEqual(nav.player.startSecondsOf(opened.params.intent), 105)
+            presented = m.sample("old")
+            presented.body.position = 99
+            started = node.callFunc("probe", "player", { sample: presented, elapsedMs: 4000 })
+            m.assertEqual(started.sent.Peek().body.position, 99)
+            m.synced(node, 2, 4100, 99.1, 104.1)
+            node.callFunc("probe", "timer")
+            m.assertEqual(m.synced(node, 3, 5100, 100.1, 105.1).commands, [], "it landed six seconds short of 105")
+            node.callFunc("probe", "timer")
+            m.assertEqual(m.synced(node, 4, 6100, 101.1, 109).commands.Count(), 1)
+            command.paused = true
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            opened = node.callFunc("probe", "answer", { index: 1, command: command })
+            m.assertEqual(nav.player.startSecondsOf(opened.params.intent), 100)
+        end sub
+
+        @it("sends a group Pause again once the player it caught buffering plays")
+        sub _()
+            node = m.follower()
+            stalled = m.sample("old")
+            stalled.playing = false
+            node.callFunc("probe", "player", { sample: stalled })
+            node.callFunc("probe", "timer")
+            sent = node.callFunc("probe", "answer", { index: 3, devices: m.group(14), command: { action: "pause", id: "pause", operation_id: "group", session_id: "old" } })
+            m.assertEqual(sent.commands.Count(), 1)
+            m.assertEqual(sent.sent.Count(), 4)
+            again = node.callFunc("probe", "player", { sample: m.sample("old") })
+            m.assertEqual(again.commands.Count(), 2)
+            paused = m.sample("old")
+            paused.playing = false
+            paused.body.paused = true
+            done = node.callFunc("probe", "player", { sample: paused })
+            m.assertEqual(done.commands.Count(), 2)
+            m.assertEqual(done.sent.Peek().body.result, "applied")
+        end sub
+
         @it("gives up a hanging start while the server can still restore the source, once its player has closed")
         sub _()
             node = m.receiver()
@@ -293,7 +382,7 @@ namespace tests
 
         @it("brings back its own title without naming this Roku as the source")
         sub _()
-            for each action in ["move"]
+            for each action in ["move", "next"]
                 node = m.follower()
                 node.callFunc("probe", "answer", { index: 2, devices: m.group(14), command: { action: "yield", id: "yield", operation_id: "move", operation_action: action, session_id: "old" } })
                 node.callFunc("probe", "player")
@@ -305,6 +394,61 @@ namespace tests
                 m.assertEqual(opened.transition.title, "")
                 m.assertEqual(opened.transition.caption <> "", action = "next")
             end for
+        end sub
+
+        @it("closes an unfinished episode for the one that replaced it, under the same yield")
+        sub _()
+            node = m.follower()
+            node.callFunc("probe", "answer", { index: 2, devices: m.group(14), command: { action: "yield", id: "yield", operation_id: "group", operation_action: "next", session_id: "old" } })
+            node.callFunc("probe", "player")
+            node.callFunc("probe", "stop", { id: "old:stop", stopped: true })
+            first = m.start()
+            first.Append({ action: "restore", operation_id: "group", operation_action: "next", expires_at_ms: 1700000090000# })
+            node.callFunc("probe", "answer", { index: 3, command: first })
+            second = m.start()
+            second.Append(first)
+            second.Append({ id: "third", playback_attempt_id: "other-attempt", content_id: "later", file_id: "43" })
+            node.callFunc("probe", "timer", { elapsedMs: 2000 })
+            withdrawn = node.callFunc("probe", "answer", { index: 4, command: second })
+            m.assertEqual(withdrawn.commands.Peek(), { name: "stop" })
+            m.assertEqual(withdrawn.sent.Peek().path, "/api/v2/playback/remote/sync")
+            waiting = node.callFunc("probe", "answer", { index: 5, command: second })
+            m.assertEqual(waiting.mounts, 1, "the first player is still closing")
+            opened = node.callFunc("probe", "player")
+            m.assertEqual(opened.mounts, 2)
+            m.assertEqual(nav.player.pinnedFile(opened.params.intent), "43")
+            m.assertEqual(opened.sent.Count(), 6)
+        end sub
+
+        @it("keeps its place in the group when it reaches the next episode before the shared change")
+        sub _()
+            node = m.follower()
+            command = { action: "yield", id: "yield", operation_id: "group", operation_action: "next", session_id: "old", execute_at_ms: 1700000004000#, expires_at_ms: 1700000015000# }
+            node.callFunc("probe", "answer", { index: 2, devices: m.group(14), command: command })
+            between = { ready: false, failed: false, advancing: true, ended: false }
+            node.callFunc("probe", "player", { sample: between, elapsedMs: 3000 })
+            node.callFunc("probe", "timer", { elapsedMs: 4000 })
+            quiet = node.callFunc("probe", "timer", { elapsedMs: 4100 })
+            m.assertEqual(quiet.commands, [])
+            m.assertEqual(quiet.sent.Count(), 3, "an idle report would leave the group")
+            node.callFunc("probe", "player", { sample: m.sample("new"), elapsedMs: 9000 })
+            joined = node.callFunc("probe", "timer", { elapsedMs: 9060 })
+            m.assertEqual(joined.sent.Count(), 4)
+            m.assertEqual(joined.sent.Peek().path, "/api/v2/playback/remote/sync")
+            m.assertEqual(joined.sent.Peek().body.session_id, "new")
+        end sub
+
+        @it("follows the group from an episode that already ran out under Up Next")
+        sub _()
+            node = m.follower()
+            node.callFunc("probe", "answer", { index: 2, devices: m.group(14), command: { action: "yield", id: "yield", operation_id: "group", operation_action: "next", session_id: "old", execute_at_ms: 1700000004000#, expires_at_ms: 1700000015000# } })
+            node.callFunc("probe", "player", { sample: { ready: false, failed: false, advancing: true, ended: true } })
+            node.callFunc("probe", "stop", { id: "old:stop", stopped: true })
+            closing = node.callFunc("probe", "timer", { elapsedMs: 4000 })
+            m.assertEqual(closing.commands.Count(), 1)
+            m.assertEqual(closing.commands[0].name, "stop")
+            closed = node.callFunc("probe", "player")
+            m.assertEqual(closed.sent.Peek().body, { command_id: "yield", result: "ended", session_id: "old" })
         end sub
 
         @describe("transfer")

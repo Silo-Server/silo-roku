@@ -726,7 +726,7 @@ Stale callbacks cannot start a title. The LAN receiver remains independent.
 The TV replies through `POST /api/v2/playback/remote/responses`. It keeps
 the latest 32 replies in memory for duplicate deliveries. It refreshes
 expired commands and renews its registration every 2 seconds during a
-startup, so a cancelled start closes its player soon. A move or
+startup, so a cancelled or replaced start closes its player soon. A move or
 group addition first gets `ready` only while this screen is free, and
 `declined` while someone is choosing a profile or account. If the viewer
 begins another title, the TV refuses the transfer. An accepted `start` or
@@ -745,14 +745,30 @@ A Roku can receive a move or a group addition, and a move can take playback
 away from it. It cannot start either one, save a group or show the other
 screens. Use a phone, tablet or browser with Remote for that.
 
+The other screens of a group play on while a new one starts. For an `add`
+or `next`, the TV therefore starts ahead of the command’s position by the
+time its last start took, 5 seconds before it has timed one.
+
 The TV applies `yield` and `stop` only to the named session. Back’s normal
 stop job carries the final progress sample. Both the Video node’s exit
 and the API response to the stop must arrive before the TV sends `ended`.
 The server verifies that session again. Play, pause and seek use the
 server’s `execute_at_ms` and the clock estimate from replies that did not
 wait for changes. The receiver checks the session again when the timer
-fires. Group followers use the current leader’s projected position on the
-same file, correcting drift over one second at most once every ten seconds
-when the plan supports a seek in place. Roku exposes no playback rate
-control. Device timing, decoder startup and synchronized audio still
-require checks on hardware.
+fires. The Video node ignores Pause and Play while it buffers, so the TV
+sends a shared one again when playback resumes. Group followers use the
+current leader’s projected position on the same file when the plan supports
+a seek in place. A Roku seek can land a whole keyframe gap short of its
+target. The TV measures each landing and corrects only a drift more than a
+second beyond the last one, ten seconds apart at first and up to a minute
+while corrections keep missing. It makes none while Up Next is open, since
+a seek closes that panel. Roku exposes no playback rate control. Device
+timing, decoder startup and synchronized audio still require checks on
+hardware.
+
+A group survives an episode change. When this TV reaches the next episode by
+itself, it reports no idle state in between, for at most 35 seconds, and
+drops a `yield` for the episode it left. Otherwise it applies the `yield`,
+also when the video has ended and Up Next holds the player, and opens the
+episode the `restore` names. Another `restore` of the same operation replaces
+an episode that has not shown yet.
