@@ -216,7 +216,10 @@ Platform:
 - the SiloControl receiver: a Silo phone app on the network controls
   playback, launches titles, and hands off its profile
   ([`silocontrol.md`](silocontrol.md)), on in every build since 2026-10-25
-  (decision D-7, section 15);
+  (decision D-7, section 15). The receiver can collect a phone's approved
+  profile as soon as the phone signals approval. It shows the incoming title
+  through the player’s first playing frame. Low memory devices and Audio
+  Guide users get the same status without motion;
 - Watch Party on Roku OS 16 or later. Host or join, choose a title or
   vote, then watch in sync. Servers advertising `party_upgrades` support
   shared bookmarks, personal picks, manual skips for permitted guests,

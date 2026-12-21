@@ -32,6 +32,9 @@ const CONTROL_LAUNCH_WAIT_MS = 30000
 
 sub controlInit()
     m.remote = { task: invalid, taskReady: false, queued: [], origin: "", serverIdentity: "", listening: invalid, controllers: [], ready: {}, issued: invalid, launchAt: invalid, launchContentId: "", launchSeen: false, launchClock: CreateObject("roTimespan"), stateKey: "", starts: 0, playing: false, identityHandle: invalid, handoff: invalid, borrowed: invalid, pairingKey: "", pairingHandle: invalid, starting: false, retiring: [], memoryPaused: false }
+    m.controlOverlay = m.top.findNode("transition")
+    m.transitionWait = m.top.findNode("transitionWait")
+    m.transitionWait.observeField("fire", "onTransitionTimeout")
     m.controlTimer = m.top.findNode("controlTimer")
     m.controlTimer.observeField("fire", "onControlTick")
     m.controlPollTimer = m.top.findNode("controlPollTimer")
@@ -117,6 +120,9 @@ sub controlRun()
 end sub
 
 sub controlStop(reason as String)
+    controlFinishTransition()
+    m.remote.launchAt = invalid
+    m.remote.launchSeen = false
     m.remote.starting = false
     if m.remote.pairingHandle <> invalid
         m.remote.pairingHandle.unobserveField("status")
@@ -247,10 +253,16 @@ sub onControlEvent(event as Object)
         log.info("silocontrol", "phone connected")
         controlNotice(i18n.text("connect.connected", { name: util.text(data.deviceName) }))
     else if kind = "gone"
+        controlCancelTransition(data.id)
         m.remote.ready.Delete(data.id)
         if m.remote.issued <> invalid and m.remote.issued.connection = data.id then m.remote.issued.connection = ""
         if m.remote.handoff <> invalid and m.remote.handoff.controllerId = data.id then controlDropHandoff()
+    else if kind = "handoffApproved"
+        #if handoff
+            controlApproved(data)
+        #end if
     else if kind = "handoffCancel"
+        controlCancelTransition(data.id, data.payload.requestId)
         pending = m.remote.handoff
         if pending <> invalid and pending.controllerId = data.id and pending.requestId = data.payload.requestId then controlDropHandoff()
     else if kind = "control"
@@ -373,6 +385,51 @@ sub onRemoteNoticeTimer()
     m.remoteNotice.visible = false
 end sub
 
+' Keep the same layer and animation alive from the accepted offer through
+' player replacement. Commands from a previous controller cannot dismiss it.
+sub controlBeginTransition(id as String, requestId as String, title as String)
+    if m.controlOverlay = invalid then return
+    if m.remoteNotice <> invalid then m.remoteNotice.visible = false
+    m.remote.transition = {
+        id: id,
+        requestId: requestId,
+        title: CreateObject("roRegex", "[[:cntrl:]]+", "").ReplaceAll(Left(title.Trim(), 140), " "),
+        switching: controlPlayer() <> invalid,
+        staticView: m.memoryState = invalid or m.memoryState.tier = "low" or CreateObject("roDeviceInfo").IsAudioGuideEnabled(),
+        launched: false
+    }
+    m.controlOverlay.callFunc("present", m.remote.transition)
+    m.transitionWait.control = "stop"
+    m.transitionWait.control = "start"
+end sub
+
+sub controlCancelTransition(id as String, requestId = "" as String)
+    pending = m.remote.transition
+    if pending = invalid or pending.launched or pending.id <> id then return
+    if requestId = "" or requestId = pending.requestId then controlFinishTransition()
+end sub
+
+sub controlFinishTransition(rendered = false as Boolean)
+    if m.remote.transition = invalid then return
+    m.remote.transition = invalid
+    m.transitionWait.control = "stop"
+    m.controlOverlay.callFunc("finish", rendered)
+    if not rendered and m.remote.task <> invalid and controlPlayer() = invalid and m.remote.stateKey <> "idle"
+        m.remote.stateKey = "idle"
+        controlCommand({ kind: "state", body: silocontrol.state.idle() })
+    end if
+end sub
+
+sub onTransitionTimeout()
+    controlFinishTransition()
+end sub
+
+' Only the player still in the stack may publish its first frame or error.
+sub onControlPresentation(event as Object)
+    player = controlPlayer()
+    if player <> invalid and player.isSameNode(event.getRoSGNode()) and m.remote.task <> invalid then controlSendState()
+end sub
+
 ' ---- State (section 6.4)
 
 ' The player screen, or invalid.
@@ -424,8 +481,14 @@ end sub
 sub controlSendState()
     player = controlPlayer()
     if player = invalid
+        ' A profile change can close the outgoing player before launch.
+        ' Keep the previous state until the launch identifies its replacement.
+        if m.remote.transition <> invalid and not m.remote.transition.launched and m.remote.transition.switching then return
         ' The launched title's player closed before it finished loading.
-        if m.remote.launchSeen then m.remote.launchAt = invalid
+        if m.remote.launchSeen
+            m.remote.launchAt = invalid
+            controlFinishTransition()
+        end if
         m.remote.launchSeen = false
         key = "idle"
         body = silocontrol.state.idle()
@@ -439,7 +502,20 @@ sub controlSendState()
         snapshot = player.callFunc("remoteState")
         if util.isObject(snapshot)
             if util.isNumber(m.remote.launchAt) and util.text(snapshot.contentId) = m.remote.launchContentId then m.remote.launchSeen = true
-            if not util.isTrue(snapshot.isLoading) then m.remote.launchAt = invalid
+            if m.remote.launchSeen
+                pending = m.remote.transition
+                if not util.isTrue(snapshot.isLoading)
+                    m.remote.launchAt = invalid
+                    m.remote.launchSeen = false
+                    controlFinishTransition(util.text(snapshot.error) = "")
+                else if pending <> invalid
+                    if pending.title = "" and snapshot.title <> "Loading" and util.text(snapshot.title) <> ""
+                        pending.title = snapshot.title
+                        m.controlOverlay.callFunc("present", pending)
+                    end if
+                    if pending.title <> "" then snapshot.title = pending.title
+                end if
+            end if
         end if
         body = silocontrol.state.build(snapshot)
         m.remote.stateKey = ""
@@ -513,7 +589,12 @@ sub controlOffer(data as Object)
     end if
     ' A newer offer supersedes a handoff awaiting approval, however it is
     ' answered (section 8.2).
+    if controlLaunchPending()
+        controlCancel(id, requestId, "launch_pending", "A title is already starting on this Roku.")
+        return
+    end if
     controlSupersedeHandoff(data)
+    if not watchPartyActive() and util.isTrue(data.controller.authorized) then controlBeginTransition(id, requestId, util.text(offer.title))
     if offer.profileId = view.profile.id
         ' Section 8.1: the profile open on the Roku needs no handoff.
         controlReady(data, controlOwnKey(), offer.profileId, controlIsoIn(CONTROL_SESSION_SECONDS))
@@ -599,6 +680,7 @@ sub controlSupersedeHandoff(data as Object)
 end sub
 
 sub controlCancel(id as String, requestId as String, reason as String, message as String)
+    controlCancelTransition(id, requestId)
     controlSend(id, silocontrol.protocol.handoffCancel(requestId, reason, message), true)
 end sub
 
@@ -617,7 +699,7 @@ end function
         handle.observeField("status", "onControlHandoffStarted")
         m.remote.starts = m.remote.starts + 1
         startKey = "s" + m.remote.starts.ToStr()
-        m.remote.handoff = { controllerId: data.id, requestId: data.payload.requestId, data: data, handoffId: "", startKey: startKey, handle: handle, interval: 3, deadline: invalid, borrowing: false }
+        m.remote.handoff = { controllerId: data.id, requestId: data.payload.requestId, data: data, handoffId: "", startKey: startKey, handle: handle, interval: 3, deadline: invalid, borrowing: false, polling: false, hinted: false, wake: false }
         apiSend({ session: "handoffStart", deviceName: controlDeviceName(), startKey: startKey }, handle)
         log.info("silocontrol", "handoff started")
     end sub
@@ -644,7 +726,28 @@ end function
         controlSchedulePoll(pending.interval)
     end sub
 
+    ' One wakeup for this controller's current challenge. The poll remains
+    ' the only place where a phone's identity can be approved.
+    sub controlApproved(data as Object)
+        pending = m.remote.handoff
+        if pending = invalid or pending.controllerId <> data.id or pending.requestId <> data.payload.requestId then return
+        if pending.handoffId = "" or pending.borrowing or pending.hinted then return
+        pending.hinted = true
+        if pending.polling
+            pending.wake = true
+        else
+            m.controlPollTimer.control = "stop"
+            onControlPoll()
+        end if
+    end sub
+
     sub controlSchedulePoll(seconds as Integer)
+        pending = m.remote.handoff
+        if pending.wake
+            pending.wake = false
+            onControlPoll()
+            return
+        end if
         if seconds < 1 then seconds = 1
         m.controlPollTimer.duration = seconds
         m.controlPollTimer.control = "start"
@@ -652,7 +755,7 @@ end function
 
     sub onControlPoll()
         pending = m.remote.handoff
-        if pending = invalid or pending.handoffId = "" then return
+        if pending = invalid or pending.handoffId = "" or pending.polling or pending.borrowing then return
         if controlClockMs() > pending.deadline
             controlFailHandoff("Profile handoff expired.")
             return
@@ -660,12 +763,14 @@ end function
         handle = api.newHandle(CONTROL_OWNER)
         handle.observeField("status", "onControlPolled")
         pending.handle = handle
+        pending.polling = true
         apiSend({ session: "handoffPoll", handoffId: pending.handoffId }, handle)
     end sub
 
     sub onControlPolled(event as Object)
         pending = m.remote.handoff
-        if pending = invalid or not pending.handle.isSameNode(event.getRoSGNode()) then return
+        if pending = invalid or not pending.polling or not pending.handle.isSameNode(event.getRoSGNode()) then return
+        pending.polling = false
         result = api.resultOf(pending.handle)
         if result = invalid or result.ok <> true
             ' A network blip or a 5xx while the phone approves: poll again.
@@ -767,6 +872,7 @@ end function
     sub controlDropHandoff()
         pending = m.remote.handoff
         if pending = invalid then return
+        controlCancelTransition(pending.controllerId, pending.requestId)
         m.remote.handoff = invalid
         m.controlPollTimer.control = "stop"
         if pending.handle <> invalid then pending.handle.unobserveField("status")
@@ -875,6 +981,7 @@ sub controlLaunch(data as Object)
     borrowedKey = controlBorrowedKey()
     playsBorrowed = key <> invalid and key <> "" and key = borrowedKey
     if key = invalid or (key <> controlOwnKey() and not playsBorrowed)
+        controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("handoff_required", "Prepare the phone profile before playing."))
         return
     end if
@@ -883,10 +990,12 @@ sub controlLaunch(data as Object)
     peerIdentity = ""
     if util.isString(launch.serverId) and launch.serverId <> "" then peerIdentity = util.text(controller.serverIdentity)
     if not silocontrol.protocol.serverMatches(launch.serverId, peerIdentity, m.remote.origin, m.remote.serverIdentity)
+        controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("server_mismatch", "This Roku is connected to a different Silo server."))
         return
     end if
     if m.navShell.phase <> nav.phase.MAIN
+        controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("player_not_ready", "The Roku player is not ready yet."))
         return
     end if
@@ -896,14 +1005,25 @@ sub controlLaunch(data as Object)
     end if
     ' A Watch Party plays the room's title (docs/watch-party.md section 9).
     if watchPartyActive()
+        controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("command_failed", i18n.text("watchParty.player.notAllowed")))
         return
     end if
     wanted = silocontrol.policy.launchIntent(launch.playback)
     log.info("silocontrol", "launch", { startPositionRule: wanted.startPositionRule, tracks: wanted.tracks <> invalid, borrowed: playsBorrowed })
+    if m.remote.transition = invalid or m.remote.transition.id <> id then controlBeginTransition(id, "", "")
+    if m.remote.transition <> invalid
+        m.remote.transition.launched = true
+        m.controlOverlay.callFunc("present", m.remote.transition)
+        m.transitionWait.control = "stop"
+        m.transitionWait.control = "start"
+    end if
     m.remote.launchAt = controlClockMs()
     m.remote.launchContentId = wanted.contentId
     m.remote.launchSeen = false
+    body = silocontrol.state.loading(wanted.contentId)
+    if m.remote.transition <> invalid and m.remote.transition.title <> "" then body.title = m.remote.transition.title
+    controlCommand({ kind: "state", body: body })
     identity = invalid
     profileName = ""
     if playsBorrowed

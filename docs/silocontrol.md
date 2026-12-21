@@ -282,7 +282,7 @@ The Roku writes its hello as soon as a connection is accepted (and, at
 | `serverName` | The server's name from `GET /api/v2/system/info` |
 | `serverIdentity` | `server_id` from `GET /api/v2/system/identity`, read at sign-in and each launch |
 | `supportedVersions` | `[2]` |
-| `features` | `multi_controller`, `close_reason`, `resume_token`, `replace_confirmation`, `presence`, `volume_mute_only`, `no_playback_speed` (section 6.5) |
+| `features` | `multi_controller`, `close_reason`, `resume_token`, `replace_confirmation`, `presence`, `handoff_approved`, `volume_mute_only`, `no_playback_speed` (section 6.5) |
 
 A phone hello must have `role: "phone"`, a non-empty `serverId`, and list 2;
 otherwise the Roku sends `error version_unsupported` and `close
@@ -381,6 +381,13 @@ Roku has accepted.
 
 ### 7.2 What a launch does
 
+An accepted offer from an authorized phone shows its title above the existing
+screen. The same layer covers player replacement, including a change of profile.
+The first playing frame of the incoming player releases the layer. A failure,
+cancellation, Back during startup or a 30 second timeout clears it too. Roku
+reports the launch, the first playing frame and player errors immediately to
+listening phones.
+
 - `playback` maps onto the player's existing intent: `contentId`; `fileId`
   with `pinsVersion` (the start plays `fileId` either way, and pins it only
   with `pinsVersion`); `audioTrackIndex` and `subtitleTrackIndex` as server
@@ -431,7 +438,12 @@ For any other profile on the Roku's server:
    `temporary: true`. The answer must echo the purpose and `temporary`.
 3. The Roku sends `handoff_challenge` with `requestId`, `userCode`,
    `matchCode`, and `expiresAt`. The phone looks the code up, approves it with
-   `approve-handoff` under its own profile, and the Roku shows nothing.
+   `approve-handoff` under its own profile, and can send
+   `handoff_approved` with `handoffApproved.requestId` when both peers list
+   the feature. The Roku wakes one poll for the current connection and
+   request. If a poll is running, a pending result or a transient failure
+   consumes that wakeup. Duplicate hints do nothing. Only the server can
+   grant approval.
 4. The Roku polls `POST /api/v2/auth/device/poll` at the answer's
    `poll_after` (else `interval`) until `expires_in` runs out. `denied`,
    `expired`, `canceled`, and `consumed` end it with `handoff_cancel
