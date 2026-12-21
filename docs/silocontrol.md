@@ -725,9 +725,10 @@ Stale callbacks cannot start a title. The LAN receiver remains independent.
 
 The TV replies through `POST /api/v2/playback/remote/responses`. It keeps
 the latest 32 replies in memory for duplicate deliveries. It refreshes
-expired commands and renews its registration every 20 seconds during a
-long startup, keeping the server’s absolute deadline. A move or group
-addition first gets `ready` only while this screen is free. If the viewer
+expired commands and renews its registration every 2 seconds during a
+startup, so a cancelled start closes its player soon. A move or
+group addition first gets `ready` only while this screen is free, and
+`declined` while someone is choosing a profile or account. If the viewer
 begins another title, the TV refuses the transfer. An accepted `start` or
 a matching `restore` after a yield uses the reserved `playback_attempt_id`,
 the pinned file, the exact source position including zero, the playback
@@ -735,7 +736,14 @@ plan’s track IDs and the original pause choice. A missing version fails
 the move. The transition stays over the player until it presents the
 matching attempt and reaches the requested play state. The TV reports
 `started` with that session. A failure closes only the corresponding
-launch and returns focus to the previous screen.
+launch and returns focus to the previous screen. A start that hangs gives up
+8 seconds before the server’s deadline. The TV closes the player before it
+reports `failed`, because the server refuses that reply while the attempt
+holds a stream, and then restores the source.
+
+A Roku can receive a move or a group addition, and a move can take playback
+away from it. It cannot start either one, save a group or show the other
+screens. Use a phone, tablet or browser with Remote for that.
 
 The TV applies `yield` and `stop` only to the named session. Back’s normal
 stop job carries the final progress sample. Both the Video node’s exit

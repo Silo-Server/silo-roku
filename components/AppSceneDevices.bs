@@ -2,6 +2,7 @@ import "pkg:/source/api/client.bs"
 import "pkg:/source/nav/phase.bs"
 import "pkg:/source/nav/player.bs"
 import "pkg:/source/nav/routes.bs"
+import "pkg:/source/nav/stack.bs"
 import "pkg:/source/playback/values.bs"
 import "pkg:/source/util/i18n.bs"
 import "pkg:/source/util/values.bs"
@@ -15,7 +16,12 @@ import "pkg:/source/watchparty/time.bs"
 const DEVICES_OWNER = "remote.devices"
 const DEVICES_POLL_MS = 10000
 const DEVICES_COMMAND_MS = 12500
-const DEVICES_RENEW_MS = 20000
+' A starting screen asks this often whether the server still wants it.
+const DEVICES_RENEW_MS = 2000
+' A start gives up this long before the server does. The player has to stop
+' before the server accepts the failure and restores the source.
+const DEVICES_GIVE_UP_MS = 8000
+const DEVICES_CLOSE_MS = 3000
 
 sub devicesInit()
     m.deviceTimer = CreateObject("roSGNode", "Timer")
@@ -214,17 +220,20 @@ sub devicesReceive(command as Object, server as Double)
     now = watchparty.clock.serverMs(d.offset, watchparty.time.epochMs(d.clock))
     if now = invalid or now < server then now = server
     budget = DEVICES_COMMAND_MS
+    mounts = action = "start" or action = "restore"
     if util.isNumber(command.expires_at_ms)
-        budget = playback.values.toDouble(command.expires_at_ms) - now - 500
-        if budget <= 0
+        remaining = playback.values.toDouble(command.expires_at_ms) - now
+        if remaining <= 500
             d.fresh = true
             devicesWait(100, "request")
             return
         end if
+        budget = remaining - 500
+        if mounts then budget = remaining - DEVICES_GIVE_UP_MS
     end if
     d.active = { command: command, stage: "pending", deadline: watchparty.time.monotonicMs(d.clock) + budget }
-    if action = "offer" or action = "start" or action = "restore"
-        idle = controlPlayer() = invalid and m.remote.transition = invalid and m.remote.handoff = invalid and not controlLaunchPending()
+    if action = "offer" or mounts
+        idle = controlPlayer() = invalid and m.remote.transition = invalid and m.remote.handoff = invalid and not controlLaunchPending() and not devicesChoosing()
         if action = "offer"
             if idle
                 d.offer = command.operation_id
@@ -236,7 +245,7 @@ sub devicesReceive(command as Object, server as Double)
             return
         end if
         allowed = (action = "start" and command.operation_id = d.offer) or (action = "restore" and command.operation_id = d.yielded)
-        if not idle or not allowed or not playback.values.isText(command.playback_attempt_id) or not playback.values.isText(command.file_id) or not playback.values.isText(command.content_id) or not util.isNumber(command.position) or command.position < 0
+        if budget <= 0 or not idle or not allowed or not playback.values.isText(command.playback_attempt_id) or not playback.values.isText(command.file_id) or not playback.values.isText(command.content_id) or not util.isNumber(command.position) or command.position < 0
             devicesReply("failed")
             return
         end if
@@ -263,6 +272,13 @@ sub devicesReceive(command as Object, server as Double)
     devicesApply()
 end sub
 
+' Someone is choosing who watches here. Playback under the profile they are
+' leaving would cover the picker.
+function devicesChoosing() as Boolean
+    top = nav.stack.topEntry(m.navStack)
+    return top <> invalid and util.contains([nav.route.PROFILE, nav.route.PIN, nav.route.CREATE_PROFILE, nav.route.ACCOUNTS], top.route)
+end function
+
 sub devicesLaunch(command as Object)
     d = m.devices
     wanted = nav.player.intent(command.content_id, nav.player.RESUME)
@@ -273,8 +289,15 @@ sub devicesLaunch(command as Object)
     deepLinkClose()
     d.active.stage = "starting"
     label = i18n.text("remote.devices.moving")
+    title = util.text(command.source_name)
+    if command.action = "restore"
+        ' The source is this Roku. The overlay says Loading until the player
+        ' names the title.
+        label = ""
+        title = ""
+    end if
     if util.text(command.operation_action) = "add" then label = i18n.text("remote.devices.joining")
-    controlBeginTransition("device:" + command.id, command.operation_id, util.text(command.source_name), label)
+    controlBeginTransition("device:" + command.id, command.operation_id, title, label)
     if m.remote.transition <> invalid then m.remote.transition.launched = true
     ' The server allows more startup time than the LAN watchdog.
     if m.transitionWait <> invalid then m.transitionWait.control = "stop"
@@ -288,7 +311,7 @@ function devicesDeadline() as Boolean
     d = m.devices
     remaining = d.active.deadline - watchparty.time.monotonicMs(d.clock)
     if remaining <= 0
-        devicesFail(false)
+        devicesFail(d.active.stage = "starting")
         return false
     end if
     if d.active.stage = "starting" and remaining > DEVICES_RENEW_MS
@@ -302,12 +325,11 @@ end function
 sub devicesRenew()
     d = m.devices
     active = d.active
-    if active = invalid or active.stage <> "starting" or not devicesDeadline() then return
-    if active.renew <> invalid then apiCancel(active.renew.requestId)
+    if active = invalid or active.stage <> "starting" or not devicesDeadline() or active.renew <> invalid then return
     active.renew = api.newHandle(DEVICES_OWNER)
     active.renew.observeField("status", "onDeviceRenewed")
     body = { name: d.name, platform: "roku", revision: d.revision, wait_ms: 0 }
-    apiSend({ method: "POST", path: "/api/v2/playback/remote/sync", auth: "profile", fence: d.fence, body: body }, active.renew)
+    apiSend({ method: "POST", path: "/api/v2/playback/remote/sync", auth: "profile", fence: d.fence, timeoutMs: 10000, body: body }, active.renew)
 end sub
 
 sub onDeviceRenewed(event as Object)
@@ -315,6 +337,7 @@ sub onDeviceRenewed(event as Object)
     handle = event.getRoSGNode()
     if d = invalid or d.active = invalid or d.active.renew = invalid or not d.active.renew.isSameNode(handle) then return
     d.active.renew = invalid
+    if d.active.stage <> "starting" then return
     if d.identity <> devicesIdentity()
         devicesRefresh()
         return
@@ -377,11 +400,16 @@ end sub
 
 sub devicesObserve()
     d = m.devices
+    if d = invalid or d.active = invalid then return
     active = d.active
     command = active.command
     if active.stage = "pending" then return
+    if active.stage = "failing"
+        if not devicesOwnsPlayer(command) then devicesFail()
+        return
+    end if
     if watchparty.time.monotonicMs(d.clock) >= active.deadline
-        devicesFail(false)
+        devicesFail(active.stage = "starting")
         return
     end if
     if active.stage = "stopping"
@@ -421,27 +449,39 @@ sub devicesObserve()
     end if
 end sub
 
+' report is false once the server has withdrawn the command.
 sub devicesFail(report = true as Boolean)
     d = m.devices
     if d.active = invalid then return
-    if d.active.stage = "starting"
-        command = d.active.command
-        devicesReply("failed", {}, report)
-        devicesDiscardLaunch(command)
+    active = d.active
+    if active.stage = "starting" and report
+        ' The server refuses a failure while the attempt still holds a
+        ' stream. Close the player first, then answer.
+        active.stage = "failing"
+        active.deadline = watchparty.time.monotonicMs(d.clock) + DEVICES_CLOSE_MS
+        devicesWait(DEVICES_CLOSE_MS, "deadline")
+        devicesDiscardLaunch(active.command)
+        devicesObserve()
+        return
+    end if
+    devicesReply("failed", {}, report)
+    if active.stage = "failing"
         showNotice(i18n.text("remote.devices.failed"))
-    else
-        devicesReply("failed", {}, report)
+    else if active.stage = "starting"
+        devicesDiscardLaunch(active.command)
     end if
 end sub
 
 ' Up Next can reuse a screen whose entry still names the original launch.
 ' Only the actual player intent and attempt can identify an unfinished start.
-sub devicesDiscardLaunch(command as Object)
+function devicesOwnsPlayer(command as Object) as Boolean
     sample = deviceSample()
-    if sample = invalid or util.text(sample.transferId) <> command.id then return
-    if util.text(sample.attempt) <> "" and sample.attempt <> command.playback_attempt_id then return
-    player = controlPlayer()
-    if player <> invalid then player.callFunc("remoteCommand", { name: "stop" })
+    if sample = invalid or util.text(sample.transferId) <> command.id then return false
+    return util.text(sample.attempt) = "" or sample.attempt = command.playback_attempt_id
+end function
+
+sub devicesDiscardLaunch(command as Object)
+    if devicesOwnsPlayer(command) then controlPlayer().callFunc("remoteCommand", { name: "stop" })
 end sub
 
 sub devicesClearTransition(d as Object, presented as Boolean)
