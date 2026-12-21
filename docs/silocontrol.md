@@ -769,7 +769,9 @@ hardware.
 Play and Pause on the Roku’s own remote, by key or voice, act at once here
 and then go to the group as one operation. If the server cannot be reached,
 only this screen changes. Seeks and skips on the Roku’s remote stay local, and
-a follower then returns to the leader’s position.
+a follower then returns to the leader’s position. While it is in a group, the
+player skips no intro, recap or credits by itself. It offers the pill instead,
+as Android does, and follows the profile’s settings again when it leaves.
 
 A group survives an episode change. When this TV reaches the next episode by
 itself, it reports no idle state in between, for at most 35 seconds, and
