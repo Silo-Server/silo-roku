@@ -219,7 +219,9 @@ Platform:
   (decision D-7, section 15). The receiver can collect a phone's approved
   profile as soon as the phone signals approval. It shows the incoming title
   through the player’s first playing frame. Low memory devices and Audio
-  Guide users get the same status without motion;
+  Guide users get the same status without motion. Phones that negotiate
+  context actions can press the current skip or Up Next buttons. Command
+  receipts report acceptance and protect the next title from stale controls;
 - Watch Party on Roku OS 16 or later. Host or join, choose a title or
   vote, then watch in sync. Servers advertising `party_upgrades` support
   shared bookmarks, personal picks, manual skips for permitted guests,

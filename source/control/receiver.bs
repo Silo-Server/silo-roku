@@ -31,7 +31,7 @@ namespace silocontrol.receiver
     const MAX_MISSED_PONGS = 3
 
     function create(config as Object) as Object
-        return { config: config, controllers: {}, nextSeq: 0, stateText: "" }
+        return { config: config, controllers: {}, nextSeq: 0, revision: 0, snapshot: invalid, frames: {} }
     end function
 
     ' The configured identity changed (a server name or identity learned
@@ -67,7 +67,7 @@ namespace silocontrol.receiver
         end if
         if decision <> "admit" then actions.Append(closeController(state, decision, "too_many_controllers"))
         state.nextSeq = state.nextSeq + 1
-        state.controllers[id] = { id: id, seq: state.nextSeq, acceptedAt: now, didHello: false, authorized: false, handingOff: false, passive: false, deviceName: "", deviceId: "", serverId: "", serverIdentity: "", features: [], missed: 0, pingsOut: 0, nextPingAt: now + PING_INTERVAL_MS, budget: silocontrol.policy.budget(), noticeAt: invalid }
+        state.controllers[id] = { id: id, seq: state.nextSeq, acceptedAt: now, didHello: false, authorized: false, handingOff: false, passive: false, deviceName: "", deviceId: "", serverId: "", serverIdentity: "", features: [], missed: 0, pingsOut: 0, nextPingAt: now + PING_INTERVAL_MS, budget: silocontrol.policy.budget(), noticeAt: invalid, receipts: [] }
         actions.Push(send(id, silocontrol.protocol.hello(state.config)))
         actions.Push(controllersEvent(state))
         return actions
@@ -108,13 +108,35 @@ namespace silocontrol.receiver
             return [forward("handoffApproved", controller, payload)]
         end if
         if kind = "handoff_cancel" then return [forward("handoffCancel", controller, payload)]
-        if not controller.authorized then return [send(id, silocontrol.protocol.error("unauthorized", "Connect with a matching Silo account first."))]
+        receipts = kind = "control" and util.text(payload.commandId) <> "" and util.contains(controller.features, "command_receipt_v1")
+        if not controller.authorized
+            if receipts then return [send(id, silocontrol.protocol.receipt(payload.commandId, false, "unauthorized"))]
+            return [send(id, silocontrol.protocol.error("unauthorized", "Connect with a matching Silo account first."))]
+        end if
         if kind = "launch" then return [forward("launch", controller, payload)]
-        ' A control command.
         if not silocontrol.policy.allow(controller.budget, now)
+            if receipts then return [send(id, silocontrol.protocol.receipt(payload.commandId, false, "rate_limited"))]
             if util.isNumber(controller.noticeAt) and now - controller.noticeAt < silocontrol.policy.RATE_NOTICE_MS then return []
             controller.noticeAt = now
             return [send(id, silocontrol.protocol.error("rate_limited", "Too many commands. Slow down and try again."))]
+        end if
+        if payload.name = "context_action" and not util.contains(controller.features, "context_actions_v1")
+            if receipts then return [send(id, silocontrol.protocol.receipt(payload.commandId, false, "command_failed"))]
+            return []
+        end if
+        if receipts
+            ' IDs are opaque and case sensitive. A duplicate while the TV
+            ' decides gets the same reply as the first delivery.
+            for each seen in controller.receipts
+                if seen.id = payload.commandId and seen.session = util.text(payload.sessionId)
+                    if seen.reply = "" then return []
+                    return [send(id, seen.reply)]
+                end if
+            end for
+            if controller.receipts.Count() >= 64 then controller.receipts.Shift()
+            controller.receipts.Push({ id: payload.commandId, session: util.text(payload.sessionId), reply: "" })
+        else
+            payload.Delete("commandId")
         end if
         return [forward("control", controller, payload)]
     end function
@@ -156,7 +178,7 @@ namespace silocontrol.receiver
     ' A newly authorized controller gets the state, and the TV announces it.
     function welcome(state as Object, controller as Object) as Object
         actions = []
-        if state.stateText <> "" then actions.Push(sendState(controller.id, state.stateText))
+        if state.snapshot <> invalid then actions.Push(currentState(state, controller))
         ' A passive controller (a silent auto-resume, an integration) is
         ' not announced on the TV.
         if not controller.passive then actions.Push({ kind: "emit", event: { type: "connected", id: controller.id, deviceName: controller.deviceName } })
@@ -215,15 +237,51 @@ namespace silocontrol.receiver
         return dropController(state, id)
     end function
 
-    ' The latest state text: sent to every authorized controller now, and to
-    ' each one authorized later.
-    function setState(state as Object, text as String) as Object
-        state.stateText = text
+    function receipt(state as Object, id as String, commandId as String, ok as Boolean, code as String, session = "" as String) as Object
+        controller = state.controllers[id]
+        if controller = invalid then return []
+        for each seen in controller.receipts
+            if seen.id = commandId and seen.session = session and seen.reply = ""
+                seen.reply = silocontrol.protocol.receipt(commandId, ok, code)
+                return [send(id, seen.reply)]
+            end if
+        end for
+        return []
+    end function
+
+    ' Encode each negotiated variant once per snapshot, including for
+    ' controllers that join between updates.
+    function setState(state as Object, body as Object) as Object
+        state.snapshot = body
+        state.revision = state.revision + 1
+        state.frames = {}
         actions = []
         for each id in state.controllers
-            if state.controllers[id].authorized then actions.Push(sendState(id, text))
+            controller = state.controllers[id]
+            if controller.authorized then actions.Push(currentState(state, controller))
         end for
         return actions
+    end function
+
+    function currentState(state as Object, controller as Object) as Object
+        contextual = util.contains(controller.features, "context_actions_v1")
+        ordered = util.contains(controller.features, "command_receipt_v1")
+        key = "base"
+        if contextual then key = key + "actions"
+        if ordered then key = key + "revision"
+        if not state.frames.DoesExist(key)
+            body = {}
+            body.Append(state.snapshot)
+            body.Delete("contextActions")
+            if contextual
+                list = state.snapshot.contextActions
+                if type(list) <> "roArray" then list = []
+                body.AddReplace("contextActions", list)
+            end if
+            if ordered then body.AddReplace("revision", state.revision)
+            state.frames[key] = silocontrol.protocol.state(body)
+        end if
+        return sendState(controller.id, state.frames[key])
     end function
 
     ' text to every authorized controller.

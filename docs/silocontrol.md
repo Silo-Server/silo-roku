@@ -282,7 +282,7 @@ The Roku writes its hello as soon as a connection is accepted (and, at
 | `serverName` | The server's name from `GET /api/v2/system/info` |
 | `serverIdentity` | `server_id` from `GET /api/v2/system/identity`, read at sign-in and each launch |
 | `supportedVersions` | `[2]` |
-| `features` | `multi_controller`, `close_reason`, `resume_token`, `replace_confirmation`, `presence`, `handoff_approved`, `volume_mute_only`, `no_playback_speed` (section 6.5) |
+| `features` | `multi_controller`, `close_reason`, `resume_token`, `replace_confirmation`, `presence`, `handoff_approved`, `context_actions_v1`, `command_receipt_v1`, `volume_mute_only`, `no_playback_speed` (section 6.5) |
 
 A phone hello must have `role: "phone"`, a non-empty `serverId`, and list 2;
 otherwise the Roku sends `error version_unsupported` and `close
@@ -350,6 +350,23 @@ spec section 11 keeps out of logs and displays, and the LAN channel is
 treated the same way. The phone already has the title's artwork from its own
 server. `overview` is left out to keep frames small.
 
+When both peers list `context_actions_v1`, state includes `contextActions`,
+an array of the visible and enabled `skip_intro`, `skip_recap`, `skip_credits`,
+`keep_watching`, and `play_next` choices. Each has an opaque `id` and a `name`.
+A running Up Next countdown adds integer `remainingSeconds` to `play_next`.
+The ID lasts only for the current prompt, selection and session. A Watch
+Intro button after an automatic skip is a different action and is omitted.
+
+When both list `command_receipt_v1`, each new snapshot has an increasing
+`revision`. A phone can include `commandId` and the observed `sessionId` in
+a control. The Roku checks the session again when applying it. A command
+with an ID receives a `command_receipt` frame with
+`commandReceipt: {commandId, accepted, code?}`. Acceptance means the player
+accepted the command. Subsequent state reports the actual result. Each
+connection remembers the latest 64 IDs with their session and reply so a
+duplicate does not press a button twice. Older phones keep the normal error
+frames and state fields.
+
 ### 6.5 Controls on Roku
 
 | `control.name` | Roku |
@@ -357,6 +374,7 @@ server. `overview` is left out to keep frames small.
 | `play`, `pause`, `play_pause` | The player's own play and pause |
 | `seek` | The player's seek path, as a committed scrub; under Up Next, Keep Watching first, and after the end a replay from there (spec section 5.7) |
 | `stop` | Closes the player as Back does, final progress included |
+| `context_action` | Press the current choice named by `value` once. Refuse an expired or changed choice with `command_failed`. Watch Party controls stay under room policy. |
 | `play_next` | Up Next's Play Next Up on its pick; `error command_failed` without one |
 | `select_audio_track`, `select_subtitle_track` | The Options menu's track change (a replan where the plan needs one); `trackId` absent means subtitles off |
 | `set_quality` | The Options menu's quality change |
