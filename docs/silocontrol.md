@@ -402,8 +402,11 @@ Roku has accepted.
 An accepted offer from an authorized phone shows its title above the existing
 screen. The same layer covers player replacement, including a change of profile.
 The first playing frame of the incoming player releases the layer. A failure,
-cancellation, Back during startup or a 30 second timeout clears it too. Roku
-reports the launch, the first playing frame and player errors immediately to
+cancellation, Back during startup or a 30 second timeout clears it too.
+Before launch, the layer keeps keys away from the screen it covers. Back
+or an unscoped Stop on the idle player restores focus and cancels readiness,
+so a late launch cannot reopen it. After launch, Back belongs to the player.
+Roku reports the launch, the first playing frame and errors immediately to
 listening phones.
 
 - `playback` maps onto the player's existing intent: `contentId`; `fileId`
