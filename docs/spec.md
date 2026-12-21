@@ -762,14 +762,16 @@ their existing HD/FHD assets.
     it shows again on the next Home of that visit.
   - Layout: the first-run message layout without a card. The headline is
     "Welcome to {server}, {profile}" (the server's own name, else its host).
-    The body is "Favorites shape what Silo suggests. Change quality and
-    subtitles in Settings, or on your phone.", without the first sentence
-    when `favorites_hint` is false. One Start watching button follows.
+    The body is "Favorites shape what Silo suggests. Change subtitles in
+    Settings, or on your phone.", without the first sentence when
+    `favorites_hint` is false. Like every Silo introduction, it never
+    mentions quality, so people stay on Auto. One Start watching button
+    follows.
   - Start watching and Back both close it and finish the introduction. The
     app writes `PUT /api/v2/onboarding/tasks/playback_preferences`
     `{"state":"deferred","surface":"tv"}` when capabilities list `tasks`, so
-    the profile's next phone or web visit asks about quality and subtitles
-    once. It also writes `PUT /api/v2/onboarding/progress`
+    the profile's next phone or web visit asks once about playback choices
+    such as subtitles. It also writes `PUT /api/v2/onboarding/progress`
     `{tour_id, completed: true}` with the state's exact ETag, and skips it
     when the state had no ETag. The server keeps the two apart, so they need
     no order; each waits in its own order line fenced to the profile. A 409
@@ -781,9 +783,8 @@ their existing HD/FHD assets.
     web sign-in.
   - Settings → General → Getting Started → Show Welcome Again replays it
     while the server has the compact introduction. A replay adds "To pick
-    favorites, bring your watch history, or set quality and subtitles
-    everywhere, open Silo on your phone and go to Settings → Getting
-    started." above the button, and records nothing.
+    favorites, bring your watch history, or set subtitles everywhere, open
+    Silo on your phone and go to Settings → Getting started." above the button, and records nothing.
   - Time away is time since Silo was last in use on this device with a
     profile open (assumption AG-572). A Roku app is closed when the viewer
     leaves it, so a launch measures from the last use the app stamped: at
