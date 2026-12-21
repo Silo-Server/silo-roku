@@ -52,6 +52,7 @@ end sub
 sub setup()
     m.port = CreateObject("roMessagePort")
     m.pairCallbacks = {}
+    m.relayOpenAfter = {}
     for each field in ["pairRequest", "request", "cancel", "config", "shedPrefetch"]
         m.top.observeFieldScopedEx(field, m.port)
     end for
@@ -212,6 +213,27 @@ sub onField(field as String, data as Dynamic)
         execute(api.scheduler.setShedding(m.scheduler, data = true, clockMs()))
     end if
 end sub
+
+' ApiTask outlives the pairing screen. Check at dispatch in case a 429
+' arrived while the next code was queued. Only a real response can
+' extend the wait, so mark the origin only when allowing the request.
+function relayOpenWait(callback as Object, request as Object) as Dynamic
+    origin = api.request.originOf(request.url)
+    if origin = invalid then return invalid
+    t = workerMs()
+    for each key in m.relayOpenAfter.Keys()
+        if m.relayOpenAfter[key] <= t then m.relayOpenAfter.Delete(key)
+    end for
+    deadline = m.relayOpenAfter[origin]
+    if deadline = invalid
+        callback.origin = origin
+        return invalid
+    end if
+    result = api.response.envelope(request, 429)
+    result.error = api.response.error("http", 429)
+    result.error.retryAfterSeconds = (deadline - t + 999) \ 1000
+    return result
+end function
 
 sub submit(input as Dynamic)
     if type(input) <> "roAssociativeArray" or not api.request.isString(input.requestId)
@@ -405,6 +427,16 @@ sub start(request as Object)
         end if
         return
     end if
+    if m.pairCallbacks <> invalid and m.pairCallbacks.DoesExist(request.requestId)
+        callback = m.pairCallbacks[request.requestId]
+        if callback.operation = "open"
+            held = relayOpenWait(callback, request)
+            if held <> invalid
+                execute(api.scheduler.finish(m.scheduler, request.requestId, clockMs()), held)
+                return
+            end if
+        end if
+    end if
     ' Capture the origin that supplied this response for relative artwork.
     ' Keep only the origin, never the request's query or credential headers.
     if util.isObject(request.map) then request.map.origin = api.request.originOf(url)
@@ -502,10 +534,10 @@ end sub
 ' Stops a running transfer whose body is over its budget, answering too_large
 ' with status, or 0 before the response status is known; size is the bytes
 ' received, or the length the response declared.
-sub cutOff(request as Object, status as Integer, size as Dynamic)
+sub cutOff(request as Object, status as Integer, size as Dynamic, retry = invalid as Dynamic)
     abort(request.requestId)
     log.warn("api", "response too large", { requestId: request.requestId, status: status, size: size })
-    execute(api.scheduler.finish(m.scheduler, request.requestId, clockMs()), api.response.tooLarge(request, status))
+    execute(api.scheduler.finish(m.scheduler, request.requestId, clockMs()), api.response.tooLarge(request, status, retry))
 end sub
 
 ' Cuts off each running transfer whose response file has grown past its
@@ -516,11 +548,14 @@ sub checkSizes()
         entry = m.transfers[key]
         if entry.responseFile <> ""
             size = fileSize(entry.responseFile)
-            if api.response.exceedsBudget(size, entry.budget) then over.Push({ request: entry.request, size: size })
+            if api.response.exceedsBudget(size, entry.budget) then over.Push({ request: entry.request, size: size, retry: entry.retry, limited: util.isTrue(entry.limited) })
         end if
     end for
     for each cut in over
-        cutOff(cut.request, 0, cut.size)
+        ' A 429 without a usable Retry-After still takes its default wait.
+        status = 0
+        if cut.limited then status = 429
+        cutOff(cut.request, status, cut.size, cut.retry)
     end for
 end sub
 
@@ -535,7 +570,11 @@ sub onTransfer(event as Object)
     if event.GetInt() <> 1
         ' Roku's transfer-started event, when it comes, has the headers: a body
         ' declared over its budget is refused before it downloads.
-        if api.response.declaresTooLarge(headers, entry.budget) then cutOff(request, code, api.problem.header(headers, "content-length"))
+        ' Retain only the delay if a later size check must abort the transfer.
+        entry.retry = invalid
+        entry.limited = (code = 429)
+        if entry.limited then entry.retry = api.problem.retryAfter(headers)
+        if api.response.declaresTooLarge(headers, entry.budget) then cutOff(request, code, api.problem.header(headers, "content-length"), entry.retry)
         return
     end if
     m.transfers.Delete(key)
@@ -772,6 +811,11 @@ sub deliver(result as Object)
     if m.pairCallbacks <> invalid and m.pairCallbacks.DoesExist(result.requestId)
         callback = m.pairCallbacks[result.requestId]
         m.pairCallbacks.Delete(result.requestId)
+        if callback.origin <> invalid and result.status = 429
+            deadline = workerMs() + silocontrol.pairing.openRetrySeconds(result) * 1000#
+            prior = m.relayOpenAfter[callback.origin]
+            if prior = invalid or deadline > prior then m.relayOpenAfter[callback.origin] = deadline
+        end if
         callback.node.command = { kind: "relayAnswer", code: callback.code, operation: callback.operation, result: result }
         return
     end if
