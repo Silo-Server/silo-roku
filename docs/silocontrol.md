@@ -407,9 +407,11 @@ it too. A successful poll renews the timer while the viewer confirms
 the request. The server still decides when the challenge expires.
 Before launch, the layer keeps keys away from the screen it covers. Back,
 an accepted Stop on the outgoing player or an unscoped Stop on an idle
-screen restores focus and revokes readiness. A late launch cannot reopen it. After launch, Back belongs to the player.
-Roku reports the launch, the first playing frame and errors immediately to
-listening phones.
+screen restores focus and revokes readiness. A late launch cannot reopen it.
+Back or Stop sends the phone `handoff_cancel` with `controller_cancelled`.
+The inactivity timer sends `handoff_cancel` with `launch_timeout`.
+After launch, Back belongs to the player. Roku reports the launch, the
+first playing frame and errors immediately to listening phones.
 
 - `playback` maps onto the player's existing intent: `contentId`; `fileId`
   with `pinsVersion` (the start plays `fileId` either way, and pins it only
@@ -505,9 +507,11 @@ and `serverEndpoints` are never contacted in this phase.
   sends `error temporary_session_expired`, and drops the identity.
 - It ends when its player closes for any reason: after the final progress and
   stop, the Roku calls `POST /api/v2/auth/logout` once, without retrying,
-  and forgets the tokens. It also ends 60 seconds after `handoff_ready` if no
-  launch came (`error launch_timeout`), and on sign-out, server change, and
-  app exit. On app exit the server's 24-hour cap ends the session; the
+  and forgets the tokens. While the launch layer is visible, the Roku returns
+  an unused profile on Back, Stop or 30 seconds of inactivity (section 7.2). A second
+  timer returns any remaining unused profile 60 seconds after `handoff_ready`
+  and sends `error launch_timeout`. Sign-out and server changes end the
+  handoff too. On app exit the server's 24-hour cap ends the session. The
   account owner can also revoke it from the session list.
 - One borrowed identity exists at a time. A handoff for a different profile
   ends the current one first, after replace confirmation.
@@ -656,16 +660,19 @@ itself, accepted while `plain` is the default.
 | Sealing | `source/control/sealed.bs` | Key derivation and frame seal and open |
 | Hub | `components/AppSceneControl.bs` | Starts and stops the receiver with the session; state ticks; commands, launch, and section 8's handoff flow; Connect a Phone's status, pairing, and the connected notice |
 | State | `source/control/state.bs` | Builds `state` from the player's snapshot |
+| Launch layer | `components/RemoteTransition.xml/.bs` | Presents the incoming title, holds focus through approval and reveals the player after its first frame |
+| Server destinations | `components/AppSceneDevices.bs` | Registers the active profile, receives commands and reports outcomes through ApiTask. See [Server playback destinations](#server-playback-destinations) |
 | Borrowed identity | `source/auth/handoff.bs` (part of the coordinator) | The device-login operations and the second identity lane (section 8.3); `AppScene.apiSend` fences a borrowed player's requests by owner, and the playback worker keeps that identity's jobs live |
-| Player bridge | `components/player/PlayerRemote.bs` | `remoteState()` and `remoteCommand()` interface functions; commands take the Options and key paths |
+| Player bridge | `components/player/PlayerRemote.bs` | `remoteState()` supplies phone controls. `deviceState()` reports the actual plan, playback attempt and presentation state for transfers. `remoteCommand()` uses the same actions as the Roku remote. |
 | Screen | `components/screens/connect/` | Connect a Phone and its QR code |
 | QR encoder | `source/util/qr.bs` | Byte-mode encoder and PNG writer |
 | `QrTask` | `components/tasks/QrTask.xml/.bs` | Writes Connect a Phone's QR code to `tmp:/` and deletes the previous one |
 | Development controller | `scripts/silocontrol-phone.mjs` | A phone's part, plain or `sealed`, for device tests |
 
-The `silocontrol` build switch (bs_const) builds the receiver into the app;
-`handoff` adds section 8.2. Both are on in `manifest`, so every build has
-them (decision D-7).
+The `silocontrol` build switch (bs_const) builds the LAN receiver into the
+app. The `handoff` switch adds section 8.2. Both are on in `manifest`, so
+every build has them (decision D-7). The server advertises support for
+playback destinations separately.
 
 The player keeps sole ownership of the `Video` node (spec section 6.3); the
 receiver only asks it to act.
@@ -698,3 +705,44 @@ receiver only asks it to act.
 | Peer address check | Private and link-local IPv4 only | Done: Roku reports the peer (section 5.1) |
 | Pairing key source | The Roku, per section 9.3 | Roku's answer on randomness |
 | Cross-server handoff | After the first handoff release | Demand; second-origin API work |
+
+## Server playback destinations
+
+A signed in channel on a verified server checks the profile’s playback
+capabilities along with its connection settings. With `remote_devices_v1`
+and `playback_move_v1` or `playback_group_v1`, it registers through
+`POST /api/v2/playback/remote/sync` and keeps one long poll open for up
+to ten seconds. A player change, pause, resume or committed seek interrupts
+the poll. Each request uses the profile’s normal authenticated ApiTask and
+the active account and profile fence. A profile change, Watch Party,
+borrowed login, network loss or critical memory pressure retires the
+receiver. An interrupted startup closes only its provisional player.
+If the first frame already appeared, the same viewer can retry the previous
+reply after a network interruption. Changing profiles discards the reply.
+Stale callbacks cannot start a title. The LAN receiver remains independent.
+
+The TV replies through `POST /api/v2/playback/remote/responses`. It keeps
+the latest 32 replies in memory for duplicate deliveries. It refreshes
+expired commands and renews its registration every 20 seconds during a
+long startup, keeping the server’s absolute deadline. A move or group
+addition first gets `ready` only while this screen is free. If the viewer
+begins another title, the TV refuses the transfer. An accepted `start` or
+a matching `restore` after a yield uses the reserved `playback_attempt_id`,
+the pinned file, the exact source position including zero, the playback
+plan’s track IDs and the original pause choice. A missing version fails
+the move. The transition stays over the player until it presents the
+matching attempt and reaches the requested play state. The TV reports
+`started` with that session. A failure closes only the corresponding
+launch and returns focus to the previous screen.
+
+The TV applies `yield` and `stop` only to the named session. Back’s normal
+stop job carries the final progress sample. Both the Video node’s exit
+and the API response to the stop must arrive before the TV sends `ended`.
+The server verifies that session again. Play, pause and seek use the
+server’s `execute_at_ms` and the clock estimate from replies that did not
+wait for changes. The receiver checks the session again when the timer
+fires. Group followers use the current leader’s projected position on the
+same file, correcting drift over one second at most once every ten seconds
+when the plan supports a seek in place. Roku exposes no playback rate
+control. Device timing, decoder startup and synchronized audio still
+require checks on hardware.

@@ -1,0 +1,221 @@
+namespace tests
+    @suite("remote devices")
+    class RemoteDeviceTests extends rooibos.BaseTestSuite
+
+        function receiver() as Object
+            node = CreateObject("roSGNode", "RemoteDeviceProbe")
+            node.callFunc("probe", "register", { enabled: true })
+            return node
+        end function
+
+        function sample(session as String) as Object
+            return { ready: true, failed: false, playing: true, inPlace: true, seeking: false, attempt: "attempt", file: "42", body: { session_id: session, content_id: "title", paused: false, position: 14 } }
+        end function
+
+        function offer() as Object
+            return { action: "offer", id: "first", operation_id: "move" }
+        end function
+
+        function start() as Object
+            return { action: "start", id: "second", operation_id: "move", content_id: "title", file_id: "42", position: 0, playback_attempt_id: "attempt" }
+        end function
+
+        @describe("device requests")
+
+        @it("registers only with support, long polls with the last revision and ignores a retired handle")
+        sub _()
+            node = CreateObject("roSGNode", "RemoteDeviceProbe")
+            m.assertEqual(node.callFunc("probe", "register").sent.Count(), 0)
+            first = node.callFunc("probe", "register", { enabled: true }).sent[0]
+            m.assertEqual(first.auth, "profile")
+            m.assertEqual(first.fence.profile, "p")
+            m.assertEqual(first.path, "/api/v2/playback/remote/sync")
+            m.assertEqual(first.body, { platform: "roku", name: "Screen", wait_ms: 0, revision: 0 })
+            node.callFunc("probe", "answer", { index: 0 })
+            poll = node.callFunc("probe", "timer").sent[1]
+            m.assertEqual(poll.body.wait_ms, 10000)
+            m.assertEqual(poll.body.revision, 2)
+            node.callFunc("probe", "party")
+            result = node.callFunc("probe", "answer", { index: 1, command: m.offer() })
+            m.assertFalse(result.active)
+            m.assertEqual(result.sent.Count(), 2)
+        end sub
+
+        @it("holds the transition until a matching presentation, retries the reply and never launches a duplicate")
+        sub _()
+            node = m.receiver()
+            ready = node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            m.assertEqual(ready.sent[1].body, { command_id: "first", result: "ready" })
+            m.assertEqual(ready.mounts, 0)
+            opened = node.callFunc("probe", "answer", { index: 1, command: m.start() })
+            m.assertEqual(opened.mounts, 1)
+            m.assertTrue(opened.visible)
+            m.assertEqual(opened.sent.Count(), 2)
+            m.assertEqual(nav.player.pinnedFile(opened.params.intent), "42")
+            m.assertEqual(nav.player.startSecondsOf(opened.params.intent), 0)
+            presented = node.callFunc("probe", "player", { sample: m.sample("session") })
+            m.assertFalse(presented.visible)
+            body = presented.sent[2].body
+            m.assertEqual(body, { command_id: "second", result: "started", session_id: "session", position: 14 })
+            node.callFunc("probe", "answer", { index: 2, offline: true })
+            m.assertEqual(node.callFunc("probe", "timer").sent[3].body, body)
+            node.callFunc("probe", "answer", { index: 3, command: m.start() })
+            duplicate = node.callFunc("probe", "timer")
+            m.assertEqual(duplicate.sent[4].body, body)
+            m.assertEqual(duplicate.mounts, 1)
+        end sub
+
+        @it("refreshes an expired command without launching or replying to it")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            command = m.start()
+            command.expires_at_ms = 1699999999999#
+            ignored = node.callFunc("probe", "answer", { index: 1, command: command })
+            m.assertEqual(ignored.mounts, 0)
+            request = node.callFunc("probe", "timer").sent[2]
+            m.assertEqual(request.path, "/api/v2/playback/remote/sync")
+            m.assertEqual(request.body.wait_ms, 0)
+        end sub
+
+        @it("renews the device lease during a long startup without launching the command twice")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            command = m.start()
+            command.expires_at_ms = 1700000090000#
+            node.callFunc("probe", "answer", { index: 1, command: command })
+            renew = node.callFunc("probe", "timer").sent[2]
+            m.assertEqual(renew.path, "/api/v2/playback/remote/sync")
+            m.assertFalse(renew.body.DoesExist("session_id"))
+            alive = node.callFunc("probe", "answer", { index: 2, command: command })
+            m.assertEqual(alive.mounts, 1)
+            m.assertTrue(alive.visible)
+            played = node.callFunc("probe", "player", { sample: m.sample("new") })
+            m.assertEqual(played.sent[3].body.result, "started")
+        end sub
+
+        @it("withdraws only the provisional launch when this receiver loses its network")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            node.callFunc("probe", "answer", { index: 1, command: m.start() })
+            offline = node.callFunc("probe", "network", { up: false })
+            m.assertFalse(offline.visible)
+            m.assertFalse(offline.active)
+            m.assertEqual(offline.commands, [{ name: "stop" }])
+            m.assertEqual(offline.sent.Count(), 2)
+        end sub
+
+        @it("replays a lost first frame reply verbatim only when the same viewer returns")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            node.callFunc("probe", "answer", { index: 1, command: m.start() })
+            presented = node.callFunc("probe", "player", { sample: m.sample("live") })
+            node.callFunc("probe", "network", { up: false })
+            resumed = node.callFunc("probe", "network", { up: true })
+            m.assertEqual(resumed.commands, [])
+            m.assertEqual(resumed.sent[3].path, "/api/v2/playback/remote/responses")
+            m.assertEqual(resumed.sent[3].body, presented.sent[2].body)
+            old = node.callFunc("probe", "answer", { index: 2, command: m.start() })
+            m.assertEqual(old.sent.Count(), 4)
+            m.assertEqual(old.mounts, 1)
+            node.callFunc("probe", "network", { up: false })
+            node.callFunc("probe", "player")
+            node.callFunc("probe", "profile", { id: "someone-else" })
+            changed = node.callFunc("probe", "network", { up: true })
+            m.assertEqual(changed.sent[4].fence.profile, "someone-else")
+            m.assertEqual(changed.sent[4].path, "/api/v2/playback/remote/sync")
+            m.assertFalse(changed.sent[4].body.DoesExist("command_id"))
+        end sub
+
+        @it("rejects a new player between offer and commit without closing it")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            node.callFunc("probe", "player", { sample: m.sample("new") })
+            result = node.callFunc("probe", "answer", { index: 1, command: m.start() })
+            m.assertEqual(result.sent[2].body.result, "failed")
+            m.assertEqual(result.mounts, 0)
+            m.assertEqual(result.commands, [])
+        end sub
+
+        @it("waits for both the player to close and the correct durable stop to land")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "player", { sample: m.sample("old") })
+            synced = node.callFunc("probe", "timer").sent[1]
+            m.assertEqual(synced.body.session_id, "old")
+            begin = node.callFunc("probe", "answer", { index: 1, command: { action: "yield", id: "yield", operation_id: "move", session_id: "old" } })
+            m.assertEqual(begin.commands[0].name, "stop")
+            node.callFunc("probe", "player")
+            other = node.callFunc("probe", "stop", { id: "else:stop", stopped: true })
+            m.assertEqual(other.sent.Count(), 2)
+            stopped = node.callFunc("probe", "stop", { id: "old:stop", stopped: true })
+            m.assertEqual(stopped.sent[2].body, { command_id: "yield", result: "ended", position: 14, session_id: "old" })
+            restore = m.start()
+            restore.action = "restore"
+            returned = node.callFunc("probe", "answer", { index: 2, command: restore })
+            m.assertEqual(returned.mounts, 1)
+        end sub
+
+        @it("never stops a replacement player on a late presentation for an older transfer")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "answer", { index: 0, command: m.offer() })
+            node.callFunc("probe", "answer", { index: 1, command: m.start() })
+            nextItem = m.sample("new")
+            nextItem.transferId = "second"
+            nextItem.attempt = "replacement"
+            result = node.callFunc("probe", "player", { sample: nextItem })
+            m.assertEqual(result.sent[2].body.result, "failed")
+            m.assertEqual(result.commands, [])
+        end sub
+
+        @it("rechecks the session when the shared execution time arrives")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "player", { sample: m.sample("old") })
+            node.callFunc("probe", "timer")
+            node.callFunc("probe", "answer", { index: 1, command: { action: "pause", id: "pause", operation_id: "group", session_id: "old", execute_at_ms: 1700000000500# } })
+            node.callFunc("probe", "player", { sample: m.sample("new") })
+            result = node.callFunc("probe", "timer")
+            m.assertEqual(result.commands, [])
+            m.assertEqual(result.sent[2].body.result, "failed")
+        end sub
+
+        @it("only aligns the current follower to the leader of its own group and file")
+        sub _()
+            node = m.receiver()
+            node.callFunc("probe", "player", { sample: m.sample("old") })
+            node.callFunc("probe", "timer")
+            leader = { id: "other", leader: true, session_id: "other-session", group_id: "group", file_id: "wrong", content_id: "title", position: 27 }
+            group = [{ id: "roku", session_id: "old", group_id: "group" }, leader]
+            m.assertEqual(node.callFunc("probe", "answer", { index: 1, devices: group }).commands, [])
+            node.callFunc("probe", "timer")
+            leader.file_id = "42"
+            result = node.callFunc("probe", "answer", { index: 2, devices: group })
+            m.assertEqual(result.commands, [{ name: "seek", seconds: 27, sessionId: "old" }])
+        end sub
+
+        @describe("transfer")
+
+        @it("carries the reserved attempt, explicit zero, opaque tracks and pause into v3")
+        sub _()
+            state = playback.session.create({ identity: { server: "server", account: "a", profile: "p" }, installationId: "i", features: [], outputContextId: "output" })
+            env = tests.fakeEnv()
+            transfer = { playback_attempt_id: "attempt-id", audio_track_id: "some-track", subtitle_track_id: "some-caption", paused: true }
+            playback.session.reduce(state, { type: "play", intent: { fileId: "42", pinsVersion: true }, startPosition: 0, transfer: transfer }, env)
+            command = state.mutation.command
+            m.assertEqual(command.playback_attempt_id, transfer.playback_attempt_id)
+            m.assertEqual(command.start_position, 0#)
+            m.assertFalse(state.attempt.request.playIntent)
+            m.assertEqual(command.selected_tracks.audio.id, "some-track")
+            m.assertEqual(command.selected_tracks.subtitle.id, "some-caption")
+            m.assertFalse(command.selected_tracks.audio.DoesExist("index"))
+            m.assertFalse(state.attempt.request.DoesExist("attemptId"))
+        end sub
+
+    end class
+end namespace

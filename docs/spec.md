@@ -222,6 +222,13 @@ Platform:
   Guide users get the same status without motion. Phones that negotiate
   context actions can press the current skip or Up Next buttons. Command
   receipts report acceptance and protect the next title from stale controls;
+- the Roku as a destination for playback moves and synchronized groups
+  when the signed in server advertises support. The channel must be open
+  on the same viewer profile. An occupied screen refuses a new transfer.
+  The receiver waits for a matching playback session and a presented frame,
+  or for a confirmed stop, before reporting success. Group playback uses
+  scheduled commands and limited correction seeks. The Roku cannot adjust
+  playback rate or set a volume level ([receiver details](silocontrol.md#server-playback-destinations));
 - Watch Party on Roku OS 16 or later. Host or join, choose a title or
   vote, then watch in sync. Servers advertising `party_upgrades` support
   shared bookmarks, personal picks, manual skips for permitted guests,

@@ -1,0 +1,487 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/nav/phase.bs"
+import "pkg:/source/nav/player.bs"
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/playback/values.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+import "pkg:/source/watchparty/catchup.bs"
+import "pkg:/source/watchparty/clock.bs"
+import "pkg:/source/watchparty/time.bs"
+
+' A device is one foreground profile. ApiTask handles each request, including
+' profile fencing, serialization and refresh. One request or command can be
+' active at a time. A delayed completion must still own the handle.
+const DEVICES_OWNER = "remote.devices"
+const DEVICES_POLL_MS = 10000
+const DEVICES_COMMAND_MS = 12500
+const DEVICES_RENEW_MS = 20000
+
+sub devicesInit()
+    m.deviceTimer = CreateObject("roSGNode", "Timer")
+    m.deviceTimer.observeField("fire", "onDeviceTimer")
+    m.deviceTimer.repeat = false
+end sub
+
+function devicesViewer() as String
+    view = m.apiSession
+    if view = invalid or view.status <> "signed_in" or view.originStatus <> "verified" or not util.isObject(view.profile) then return ""
+    if m.navShell.phase <> nav.phase.MAIN or m.remote.memoryPaused or watchPartyActive() then return ""
+    if m.remote.borrowed <> invalid or view.borrowed <> invalid then return ""
+    identity = view.origin + "|" + view.accountId + "|" + view.profile.id
+    if identity <> m.conn.identity then return ""
+    return identity + "|" + util.text(view.deviceId)
+end function
+
+function devicesIdentity() as String
+    caps = m.conn.caps
+    if not connectionUp() or caps = invalid or not util.isTrue(caps.devices) then return ""
+    return devicesViewer()
+end function
+
+sub devicesRefresh(changed = false as Boolean)
+    if m.deviceTimer = invalid then return
+    identity = devicesIdentity()
+    viewer = devicesViewer()
+    supported = m.conn.caps = invalid or util.isTrue(m.conn.caps.devices)
+    if m.deviceRecovery <> invalid and (m.deviceRecovery.identity <> viewer or not supported) then m.deviceRecovery = invalid
+    d = m.devices
+    if d <> invalid and d.identity <> identity
+        m.devices = invalid
+        m.deviceTimer.control = "stop"
+        apiRelease(DEVICES_OWNER)
+        devicesClearTransition(d, false)
+        ' Only a transient network or capability interruption can keep a
+        ' reply. It may already have committed on the server. Never retain
+        ' an API handle, a provisional player or another viewer's approval.
+        if d.identity = viewer and supported
+            m.deviceRecovery = { identity: d.identity, selfId: d.selfId, reply: d.reply, receipts: d.receipts, offer: d.offer, yielded: d.yielded }
+        end if
+        if d.active <> invalid and d.active.stage = "starting" then devicesDiscardLaunch(d.active.command)
+        d = invalid
+    end if
+    if identity = "" then return
+    if d = invalid
+        m.devices = {
+            identity: identity, name: controlDeviceName(), fence: sessionIdentity(),
+            revision: 0, selfId: "", receipts: [], failures: 0, active: invalid,
+            offer: "", yielded: "", correctAfter: 0, fresh: true,
+            clock: watchparty.time.localClock(CreateObject("roTimespan"), CreateObject("roDateTime")),
+            offset: watchparty.clock.create()
+        }
+        if m.deviceRecovery <> invalid
+            m.devices.Append(m.deviceRecovery)
+            m.deviceRecovery = invalid
+        end if
+        devicesRequest()
+        return
+    end if
+    if not changed then return
+    d.fresh = true
+    if d.active <> invalid
+        devicesObserve()
+        return
+    end if
+    ' A response that may already have committed is retried verbatim.
+    if d.reply <> invalid then return
+    if d.handle <> invalid
+        apiCancel(d.handle.requestId)
+        d.handle = invalid
+    end if
+    devicesWait(60, "request")
+end sub
+
+function deviceSample() as Dynamic
+    player = controlPlayer()
+    if player = invalid or nav.player.identityOf(player.entry.params) <> invalid then return invalid
+    return player.callFunc("deviceState")
+end function
+
+sub onDevicePlayback(event as Object)
+    player = controlPlayer()
+    if player <> invalid and player.isSameNode(event.getRoSGNode()) then devicesRefresh(true)
+end sub
+
+sub devicesRequest()
+    d = m.devices
+    if d = invalid or d.active <> invalid or d.handle <> invalid then return
+    if d.identity <> devicesIdentity()
+        devicesRefresh()
+        return
+    end if
+    request = { method: "POST", auth: "profile", fence: d.fence, timeoutMs: 15000 }
+    d.longPoll = false
+    if d.reply <> invalid
+        request.path = "/api/v2/playback/remote/responses"
+        request.body = d.reply
+    else
+        request.path = "/api/v2/playback/remote/sync"
+        body = { name: d.name, platform: "roku", revision: d.revision, wait_ms: 0 }
+        if not d.fresh
+            d.longPoll = true
+            body.wait_ms = DEVICES_POLL_MS
+        end if
+        d.fresh = false
+        sample = deviceSample()
+        if sample <> invalid and sample.ready then body.Append(sample.body)
+        request.body = body
+    end if
+    d.handle = api.newHandle(DEVICES_OWNER)
+    d.handle.observeField("status", "onDeviceAnswer")
+    d.sent = watchparty.time.epochMs(d.clock)
+    apiSend(request, d.handle)
+end sub
+
+sub onDeviceAnswer(event as Object)
+    d = m.devices
+    handle = event.getRoSGNode()
+    if d = invalid or d.handle = invalid or not d.handle.isSameNode(handle) then return
+    d.handle = invalid
+    if d.identity <> devicesIdentity()
+        devicesRefresh()
+        return
+    end if
+    result = api.resultOf(handle)
+    if result = invalid or result.ok <> true or not util.isObject(result.body) or not util.isNumber(result.body.revision) or not util.isNumber(result.body.server_ms) or not playback.values.isArray(result.body.commands) or not playback.values.isText(result.body.self_id)
+        if result <> invalid and (result.status = 404 or result.status = 409 or result.status = 422)
+            d.reply = invalid
+            d.fresh = true
+        end if
+        d.failures = d.failures + 1
+        if d.failures > 5 then d.failures = 5
+        devicesWait(250 * (2 ^ d.failures), "request")
+        return
+    end if
+    snapshot = result.body
+    if d.selfId <> "" and d.selfId <> snapshot.self_id
+        ' An expired lease cannot authorize a later transfer.
+        d.receipts = []
+        d.offer = ""
+        d.yielded = ""
+    end if
+    d.selfId = snapshot.self_id
+    d.revision = snapshot.revision
+    d.reply = invalid
+    d.failures = 0
+    now = watchparty.time.epochMs(d.clock)
+    server = playback.values.toDouble(snapshot.server_ms)
+    ' Waiting on the server for a change is not a round trip measurement.
+    if not d.longPoll then watchparty.clock.record(d.offset, d.sent, server, server, now)
+    for each command in snapshot.commands
+        if util.isObject(command) and playback.values.isText(command.id) and playback.values.isText(command.operation_id)
+            devicesReceive(command, server)
+            return
+        end if
+    end for
+    devicesFollow(snapshot)
+    ' A server returning early without a change cannot spin the channel.
+    devicesWait(100, "request")
+end sub
+
+sub devicesWait(ms as Dynamic, action as String)
+    m.deviceTimer.control = "stop"
+    m.devices.wake = action
+    m.deviceTimer.duration = ms / 1000#
+    m.deviceTimer.control = "start"
+end sub
+
+sub onDeviceTimer()
+    d = m.devices
+    if d = invalid then return
+    if d.identity <> devicesIdentity()
+        devicesRefresh()
+    else if d.wake = "renew"
+        devicesRenew()
+    else if d.wake = "apply"
+        devicesApply()
+    else if d.wake = "deadline"
+        devicesFail()
+    else
+        devicesRequest()
+    end if
+end sub
+
+sub devicesReceive(command as Object, server as Double)
+    d = m.devices
+    for each reply in d.receipts
+        if reply.command_id = command.id
+            d.reply = reply
+            devicesWait(100, "request")
+            return
+        end if
+    end for
+    action = util.text(command.action)
+    now = watchparty.clock.serverMs(d.offset, watchparty.time.epochMs(d.clock))
+    if now = invalid or now < server then now = server
+    budget = DEVICES_COMMAND_MS
+    if util.isNumber(command.expires_at_ms)
+        budget = playback.values.toDouble(command.expires_at_ms) - now - 500
+        if budget <= 0
+            d.fresh = true
+            devicesWait(100, "request")
+            return
+        end if
+    end if
+    d.active = { command: command, stage: "pending", deadline: watchparty.time.monotonicMs(d.clock) + budget }
+    if action = "offer" or action = "start" or action = "restore"
+        idle = controlPlayer() = invalid and m.remote.transition = invalid and m.remote.handoff = invalid and not controlLaunchPending()
+        if action = "offer"
+            if idle
+                d.offer = command.operation_id
+                devicesReply("ready")
+            else
+                ' A local viewer took this screen after its last advertisement.
+                devicesReply("declined")
+            end if
+            return
+        end if
+        allowed = (action = "start" and command.operation_id = d.offer) or (action = "restore" and command.operation_id = d.yielded)
+        if not idle or not allowed or not playback.values.isText(command.playback_attempt_id) or not playback.values.isText(command.file_id) or not playback.values.isText(command.content_id) or not util.isNumber(command.position) or command.position < 0
+            devicesReply("failed")
+            return
+        end if
+        d.offer = ""
+        d.yielded = ""
+        devicesLaunch(command)
+        return
+    end if
+    if not util.contains(["play", "pause", "seek", "stop", "yield"], action) or not playback.values.isText(command.session_id) or (action = "seek" and (not util.isNumber(command.position) or command.position < 0))
+        devicesReply("failed")
+        return
+    end if
+    if util.isNumber(command.execute_at_ms)
+        delay = playback.values.toDouble(command.execute_at_ms) - now
+        if delay > 5000 or delay >= budget
+            devicesReply("failed")
+            return
+        end if
+        if delay >= 10
+            devicesWait(delay, "apply")
+            return
+        end if
+    end if
+    devicesApply()
+end sub
+
+sub devicesLaunch(command as Object)
+    d = m.devices
+    wanted = nav.player.intent(command.content_id, nav.player.RESUME)
+    nav.player.startAt(wanted, command.position)
+    nav.player.withTracks(wanted, command.file_id, playback.tracks.AUTO, playback.tracks.AUTO, true)
+    wanted.transfer = command
+    params = nav.player.launchParams(wanted, invalid, "", util.text(command.source_name))
+    deepLinkClose()
+    d.active.stage = "starting"
+    label = i18n.text("remote.devices.moving")
+    if util.text(command.operation_action) = "add" then label = i18n.text("remote.devices.joining")
+    controlBeginTransition("device:" + command.id, command.operation_id, util.text(command.source_name), label)
+    if m.remote.transition <> invalid then m.remote.transition.launched = true
+    ' The server allows more startup time than the LAN watchdog.
+    if m.transitionWait <> invalid then m.transitionWait.control = "stop"
+    if not devicesDeadline() then return
+    navPush(nav.route.PLAYER, params)
+end sub
+
+' A startup may outlast a device lease. Refresh the idle registration,
+' without reporting a session or dispatching the same start a second time.
+function devicesDeadline() as Boolean
+    d = m.devices
+    remaining = d.active.deadline - watchparty.time.monotonicMs(d.clock)
+    if remaining <= 0
+        devicesFail(false)
+        return false
+    end if
+    if d.active.stage = "starting" and remaining > DEVICES_RENEW_MS
+        devicesWait(DEVICES_RENEW_MS, "renew")
+    else
+        devicesWait(remaining, "deadline")
+    end if
+    return true
+end function
+
+sub devicesRenew()
+    d = m.devices
+    active = d.active
+    if active = invalid or active.stage <> "starting" or not devicesDeadline() then return
+    if active.renew <> invalid then apiCancel(active.renew.requestId)
+    active.renew = api.newHandle(DEVICES_OWNER)
+    active.renew.observeField("status", "onDeviceRenewed")
+    body = { name: d.name, platform: "roku", revision: d.revision, wait_ms: 0 }
+    apiSend({ method: "POST", path: "/api/v2/playback/remote/sync", auth: "profile", fence: d.fence, body: body }, active.renew)
+end sub
+
+sub onDeviceRenewed(event as Object)
+    d = m.devices
+    handle = event.getRoSGNode()
+    if d = invalid or d.active = invalid or d.active.renew = invalid or not d.active.renew.isSameNode(handle) then return
+    d.active.renew = invalid
+    if d.identity <> devicesIdentity()
+        devicesRefresh()
+        return
+    end if
+    result = api.resultOf(handle)
+    if result = invalid or result.ok <> true or not util.isObject(result.body) then return
+    if result.body.self_id = d.selfId and playback.values.isArray(result.body.commands)
+        for each command in result.body.commands
+            if command.id = d.active.command.id and command.playback_attempt_id = d.active.command.playback_attempt_id then return
+        end for
+    end if
+    devicesFail(false)
+end sub
+
+' Check the session at execution, after any delay. The player checks again
+' before it acts. Its callbacks complete the request, including local Back.
+sub devicesApply()
+    active = m.devices.active
+    if active = invalid or active.stage <> "pending" then return
+    command = active.command
+    sample = deviceSample()
+    if sample = invalid or not sample.ready or sample.body.session_id <> command.session_id
+        devicesReply("failed")
+        return
+    end if
+    action = command.action
+    active.stage = "transport"
+    if action = "stop" or action = "yield"
+        action = "stop"
+        active.stage = "stopping"
+        active.position = sample.body.position
+    end if
+    if not devicesDeadline() then return
+    player = controlPlayer()
+    result = player.callFunc("remoteCommand", { name: action, seconds: command.position, sessionId: command.session_id })
+    if m.devices = invalid or m.devices.active = invalid then return
+    if result = invalid or not result.ok
+        devicesReply("failed")
+    else
+        devicesObserve()
+    end if
+end sub
+
+sub onDeviceStop(event as Object)
+    if m.devices = invalid or m.devices.active = invalid then return
+    active = m.devices.active
+    if active.stage <> "stopping" then return
+    answer = event.getData()
+    if answer.id <> active.command.session_id + ":stop" then return
+    if not answer.stopped
+        devicesReply("failed")
+        return
+    end if
+    active.stopped = true
+    devicesObserve()
+end sub
+
+sub devicesObserve()
+    d = m.devices
+    active = d.active
+    command = active.command
+    if active.stage = "pending" then return
+    if watchparty.time.monotonicMs(d.clock) >= active.deadline
+        devicesFail(false)
+        return
+    end if
+    if active.stage = "stopping"
+        if controlPlayer() = invalid and util.isTrue(active.stopped)
+            if command.action = "yield" then d.yielded = command.operation_id
+            devicesReply("ended", { position: active.position, session_id: command.session_id })
+        end if
+        return
+    end if
+    sample = deviceSample()
+    if sample = invalid or sample.failed
+        devicesFail()
+        return
+    end if
+    if not sample.ready
+        if active.stage = "starting" and m.controlOverlay <> invalid and m.remote.transition <> invalid and m.remote.transition.id = "device:" + command.id and util.text(sample.title) <> ""
+            m.remote.transition.title = sample.title
+            m.controlOverlay.callFunc("present", m.remote.transition)
+        end if
+        return
+    end if
+    body = sample.body
+    if active.stage = "starting"
+        if sample.attempt <> command.playback_attempt_id or sample.file <> command.file_id or body.content_id <> command.content_id
+            devicesFail()
+            return
+        end if
+        if util.isTrue(command.paused) <> body.paused then return
+        if not body.paused and not sample.playing then return
+        devicesReply("started", { session_id: body.session_id, position: body.position })
+    else if body.session_id <> command.session_id
+        devicesReply("failed")
+    else if (command.action = "seek" and not sample.seeking and Abs(body.position - command.position) <= 2) or (command.action = "pause" and body.paused) or (command.action = "play" and sample.playing)
+        devicesReply("applied", { session_id: body.session_id, position: body.position })
+    end if
+end sub
+
+sub devicesFail(report = true as Boolean)
+    d = m.devices
+    if d.active = invalid then return
+    if d.active.stage = "starting"
+        command = d.active.command
+        devicesReply("failed", {}, report)
+        devicesDiscardLaunch(command)
+        showNotice(i18n.text("remote.devices.failed"))
+    else
+        devicesReply("failed", {}, report)
+    end if
+end sub
+
+' Up Next can reuse a screen whose entry still names the original launch.
+' Only the actual player intent and attempt can identify an unfinished start.
+sub devicesDiscardLaunch(command as Object)
+    sample = deviceSample()
+    if sample = invalid or util.text(sample.transferId) <> command.id then return
+    if util.text(sample.attempt) <> "" and sample.attempt <> command.playback_attempt_id then return
+    player = controlPlayer()
+    if player <> invalid then player.callFunc("remoteCommand", { name: "stop" })
+end sub
+
+sub devicesClearTransition(d as Object, presented as Boolean)
+    if d.active = invalid or m.remote.transition = invalid then return
+    if m.remote.transition.id = "device:" + d.active.command.id then controlFinishTransition(presented)
+end sub
+
+sub devicesReply(outcome as String, fields = {} as Object, report = true as Boolean)
+    d = m.devices
+    reply = { command_id: d.active.command.id, result: outcome }
+    reply.Append(fields)
+    if d.active.renew <> invalid then apiCancel(d.active.renew.requestId)
+    devicesClearTransition(d, outcome = "started")
+    d.active = invalid
+    d.receipts.Push(reply)
+    if d.receipts.Count() > 32 then d.receipts.Shift()
+    if report then d.reply = reply
+    d.fresh = true
+    m.deviceTimer.control = "stop"
+    devicesRequest()
+end sub
+
+' The leader's sample is already projected to server_ms. Correct only a
+' verified follower, in place, at most once per ten seconds. Never rebuild a
+' stream, unpause a viewer, or follow another file.
+sub devicesFollow(snapshot as Object)
+    d = m.devices
+    now = watchparty.time.monotonicMs(d.clock)
+    if now < d.correctAfter or not playback.values.isArray(snapshot.devices) then return
+    sample = deviceSample()
+    if sample = invalid or not sample.ready or not sample.playing or sample.seeking or not sample.inPlace then return
+    group = ""
+    for each member in snapshot.devices
+        if member.id = d.selfId and not util.isTrue(member.leader) and util.text(member.session_id) = sample.body.session_id then group = util.text(member.group_id)
+    end for
+    if group = "" then return
+    for each leader in snapshot.devices
+        if util.isTrue(leader.leader) and playback.values.isText(leader.session_id) and util.text(leader.group_id) = group and util.text(leader.file_id) = sample.file and util.text(leader.content_id) = sample.body.content_id and not util.isTrue(leader.paused) and util.isNumber(leader.position)
+            drift = leader.position - sample.body.position
+            if watchparty.catchup.loopDecision(drift, true) = "seek"
+                d.correctAfter = now + watchparty.catchup.RELOAD_MIN_MS
+                player = controlPlayer()
+                player.callFunc("remoteCommand", { name: "seek", seconds: leader.position, sessionId: sample.body.session_id })
+            end if
+            return
+        end if
+    end for
+end sub
