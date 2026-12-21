@@ -402,10 +402,12 @@ Roku has accepted.
 An accepted offer from an authorized phone shows its title above the existing
 screen. The same layer covers player replacement, including a change of profile.
 The first playing frame of the incoming player releases the layer. A failure,
-cancellation, Back during startup or a 30 second timeout clears it too.
-Before launch, the layer keeps keys away from the screen it covers. Back
-or an unscoped Stop on the idle player restores focus and cancels readiness,
-so a late launch cannot reopen it. After launch, Back belongs to the player.
+cancellation, Back during startup or 30 seconds without progress clears
+it too. A successful poll renews the timer while the viewer confirms
+the request. The server still decides when the challenge expires.
+Before launch, the layer keeps keys away from the screen it covers. Back,
+an accepted Stop on the outgoing player or an unscoped Stop on an idle
+screen restores focus and revokes readiness. A late launch cannot reopen it. After launch, Back belongs to the player.
 Roku reports the launch, the first playing frame and errors immediately to
 listening phones.
 
