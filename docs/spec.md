@@ -167,6 +167,9 @@ Requests, shown only when the server offers them to the profile
 - My Requests, and Search's Request segment for titles the library lacks
   (section 5.11).
 
+Viewers can report an issue from More on a movie, series, season or
+episode, or from Playback options while watching (section 5.12).
+
 Personal lists:
 
 - Watchlist and Favorites pages, opened from the For You menu, and the
@@ -3111,6 +3114,57 @@ and `request-discover-rows.md`). The pure decisions are
   image base before them (`https://image.tmdb.org/t/p/w342` for posters,
   `w1280` for backdrops, `w780` on the low tier), as tvOS, Android TV, and
   the web do. Brand logos come as full URLs.
+
+### 5.12 Report an issue
+
+**Entry points.** Read `GET /api/v2/issues/status` when a profile opens,
+after the device wakes and again when opening Report an issue. If a
+background check times out or the network or server fails, keep reporting
+hidden and check again on the next screen change.
+Only `state: available` with `allowed: true` enables the feature. A missing
+endpoint hides it. A `409 capability_disabled` closes it. Bind every request
+and answer to the server, account and profile that opened it. Remote
+playback handoffs have no permission for Issues. Don’t offer a report on
+the Roku owner’s behalf during a handoff.
+
+**Reporting.** More opens one panel over the current screen. Roku shows
+seasons and episodes on their series page, so the viewer chooses the
+series, displayed season or active episode there. A selected episode tab
+keeps its own ID, even when the episodes share a video. Keep the original
+content ID, including a season ID. On a movie or episode with several
+files offer All versions and every file in scope, including later parts.
+If a library lists no matching files, omit the version picker even when
+playback falls back to all files. Only an explicit file choice
+preselects a version. The form does not change the version Play uses.
+
+Playback options opens the same panel. Capture the playing movie or
+episode, effective file, playback session and position on the source
+timeline in milliseconds when the viewer selects the row. Keep the
+player mounted. Pause solo playback if playing and leave resuming to the
+viewer. Never pause the room for a Watch Party report. Roku supplies no
+additional decoder measurements. Back returns to the control that opened
+the panel while that screen remains active.
+
+**Report card.** Dim the current screen and center the form within the
+TV safe area. Lay out the server’s categories in order across two columns.
+Treat an unknown category as Other. The title wraps beside a separate
+playback time so a long title cannot hide the time. Open the existing
+Roku picker for targets and versions, with room for a wrapped edition
+name. Keep the attachment, sharing notice and any error above the actions.
+
+Choosing a category checks it and moves focus to Report issue, or to
+Details for Other, the only category that requires text. The remote’s
+Play key finishes text entry. Cancel leaves the form without submitting.
+While sending, keep the form visible and block duplicate presses.
+Trim the note and reject NUL and text over 2,000 Unicode code points.
+Send `POST /api/v2/issues` with a new `submission_id` per draft or changed
+submission. An unchanged retry reuses the ID and playback sample.
+
+**Confirmation.** A successful submission shows **Issue reported** and
+a single **Done** button. Done or Back returns focus to More or the
+Playback options row. TV apps stop at submission to keep the remote
+flow short. Viewers use the web app to follow or manage reports. Roku
+has no report destination in the profile menu, Settings or deep links.
 
 ## 6. Application architecture
 

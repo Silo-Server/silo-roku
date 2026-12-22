@@ -1,0 +1,252 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/issues/reports.bs"
+import "pkg:/source/issues/subjects.bs"
+import "pkg:/source/util/i18n.bs"
+
+' One owner and one outstanding operation. The handle itself identifies
+' both the owner generation and the probe: even a reply queued before
+' cancellation cannot satisfy a newer read.
+sub init()
+    initView()
+    m.generation = 0
+    m.page = ""
+end sub
+
+sub follow(context as Object)
+    moved = context.owner <> m.top.screenOwner
+    if context.changed or moved
+        if m.top.visible then dismiss(false)
+        m.top.screenOwner = context.owner
+    end if
+    if context.changed
+        if m.generation > 0 then api.release(m.owner)
+        m.pending = invalid
+        m.generation = m.generation + 1
+        m.owner = "issues." + m.generation.ToStr()
+        m.identity = context.identity
+        m.top.allowed = false
+        m.status = invalid
+    end if
+    if m.identity.server = "" or m.identity.account = "" or m.identity.profile = "" then return
+    if context.changed or context.refresh or (moved and util.isTrue(m.retryOnNavigation))
+        if m.pending <> invalid and m.operation = "create"
+            m.checkAfterWrite = true
+        else
+            checkAccess()
+        end if
+    end if
+end sub
+
+sub open(input as Object)
+    if not m.top.allowed or m.top.visible or input.subjects.Count() = 0 then return
+    m.i18nStrings = invalid
+    m.returnTo = input.returnTo
+    m.subjects = input.subjects
+    m.top.visible = true
+    openView()
+    m.page = "targets"
+    checkAccess()
+end sub
+
+sub checkAccess()
+    if m.keyboard <> invalid then takeEdit()
+    m.retryOnNavigation = false
+    m.checkAfterWrite = false
+    ' Opening a form always supersedes a background probe. The old
+    ' permission is never used for the disclosure or a submission.
+    if m.pending <> invalid then api.cancel(m.pending)
+    m.pending = invalid
+    m.status = invalid
+    send("status")
+end sub
+
+sub dismiss(restore = true as Boolean)
+    if not m.top.visible then return
+    if m.pending <> invalid then api.cancel(m.pending)
+    m.pending = invalid
+    m.top.visible = false
+    closeView()
+    m.i18nStrings = invalid
+    m.draft = invalid
+    m.subjects = []
+    m.page = ""
+    if restore and m.returnTo <> invalid then m.returnTo.setFocus(true)
+    m.returnTo = invalid
+end sub
+
+sub send(operation as String, data = invalid as Dynamic)
+    if m.pending <> invalid then return
+    if operation = "status"
+        req = mediaIssues.statusRequest(m.identity)
+    else if operation = "watch"
+        req = m.draft.subject.watchRequest
+        req.fence = m.identity
+    else if operation = "create" and data <> invalid
+        req = mediaIssues.createRequest(m.identity, data)
+    else
+        return
+    end if
+    m.operation = operation
+    m.pending = api.newHandle(m.owner)
+    m.pending.observeField("status", "onAnswer")
+    ' A wake can refresh permission behind Done. The report has
+    ' already succeeded, so that read must never replace its confirmation.
+    if m.top.visible and m.page <> "sent"
+        if operation = "create"
+            m.notice.text = ""
+            m.send.text = issueText("report.sending")
+            m.send.busy = true
+            m.cancel.visible = false
+            placeActions(m.actions.translation[1])
+            speak(m.send.text)
+        else
+            showFeedback("loading")
+        end if
+    end if
+    api.send(req, m.pending)
+end sub
+
+sub onAnswer(event as Object)
+    handle = event.getRoSGNode()
+    if m.pending = invalid or not handle.isSameNode(m.pending) then return
+    answer = api.resultOf(handle)
+    m.pending = invalid
+    op = m.operation
+    if mediaIssues.disabled(answer)
+        m.top.allowed = false
+        m.status = invalid
+        if m.top.visible and m.page <> "sent"
+            dismiss()
+            m.top.getScene().callFunc("showNotice", issueText("report.error.disabled"))
+        end if
+    else if op = "status"
+        onStatus(answer)
+    else if answer.status = 403 or answer.status = 404
+        dismiss()
+        m.top.getScene().callFunc("showNotice", issueText("report.error.unavailable"))
+    else if op = "watch"
+        target = m.draft.subject.context.target
+        if answer.ok and util.isObject(answer.body) and answer.body.id = target.content_id
+            startDraft(mediaIssues.subject(target.kind, target.content_id, m.draft.subject.title, answer.body, util.text(m.draft.subject.choice)))
+        else
+            showFeedback("retry")
+        end if
+    else if op = "create"
+        ' The server confirms creation with 201. Roku never opens the
+        ' returned report or needs its identifier.
+        if answer.ok and answer.status = 201
+            m.draft = invalid
+            m.subjects = []
+            showFeedback("sent")
+        else
+            showForm("send", i18n.text(mediaIssues.errorKey(answer)))
+        end if
+        if m.checkAfterWrite then checkAccess()
+    end if
+end sub
+
+sub onStatus(answer as Object)
+    ' A transient form read cannot invalidate the row under the panel:
+    ' removing it would lose the player's selection. checkAccess cleared
+    ' m.status, so only a fresh answer can enable sending.
+    if m.top.visible and not answer.ok and not util.contains([401, 403, 404], answer.status)
+        if m.page <> "sent" then showFeedback("retry")
+        return
+    end if
+    m.top.allowed = answer.ok and mediaIssues.available(answer.body)
+    ' After a failed background read, keep the gate closed and use the
+    ' next screen change to recover without polling or retrying a denial.
+    if not m.top.visible then m.retryOnNavigation = answer.status = 0 or answer.status = 408 or answer.status >= 500
+    if not m.top.visible or m.page = "sent" then return
+    if not m.top.allowed
+        dismiss()
+        m.top.getScene().callFunc("showNotice", issueText("report.error.disabled"))
+        return
+    end if
+    m.status = answer.body
+    m.categories = mediaIssues.categories(m.status)
+    buildCategories()
+    if m.categories.Count() = 0
+        showFeedback("retry")
+    else if m.draft <> invalid
+        if m.draft.subject.watchRequest <> invalid
+            send("watch")
+        else
+            if not util.contains(m.categories, m.draft.category) then m.draft.category = ""
+            showForm()
+        end if
+    else if m.subjects.Count() = 1
+        startDraft(m.subjects[0])
+    else
+        showPicker("targets")
+    end if
+end sub
+
+sub startDraft(subject as Object)
+    m.draft = { subject: subject, fileId: subject.selected, category: "", note: "", previous: invalid }
+    if subject.watchRequest <> invalid then send("watch") else showForm()
+end sub
+
+sub submit()
+    draft = m.draft
+    if m.status = invalid or not m.top.allowed or not util.contains(m.categories, draft.category) then return
+    problem = mediaIssues.textError(draft.note.Trim(), draft.category = "other")
+    if problem <> ""
+        showForm("note", i18n.text(problem, { max: mediaIssues.TEXT_LIMIT }))
+        return
+    end if
+    send("create", mediaIssues.submission(draft, CreateObject("roDeviceInfo").GetRandomUUID()))
+end sub
+
+sub onPick()
+    if m.pending <> invalid then return
+    index = m.list.picked
+    if m.page = "targets"
+        startDraft(m.subjects[index])
+    else if m.page = "version"
+        m.draft.fileId = ""
+        if index > 0 then m.draft.fileId = m.draft.subject.files[index - 1].id
+        showForm("version")
+    end if
+end sub
+
+' The picker also closes after OK. onPick has already moved on in that case.
+sub onPickerClosed()
+    if m.page = "version"
+        showForm("version")
+    else if m.page = "targets"
+        dismiss()
+    end if
+end sub
+
+sub activate(control as Object)
+    if m.page = "retry"
+        send(m.operation)
+    else if m.page = "sent" or control.isSameNode(m.cancel)
+        dismiss()
+    else if control.isSameNode(m.send)
+        submit()
+    else if control.isSameNode(m.version)
+        showPicker("version")
+    else if control.isSameNode(m.note)
+        editNote(m.note.placeholder)
+    else
+        m.draft.category = m.categories[m.controlAt.row * 2 + m.controlAt.col]
+        if m.draft.category = "other" then showForm("note") else showForm("send")
+    end if
+end sub
+
+function onKeyEvent(key as String, press as Boolean) as Boolean
+    if not press then return true
+    if key = "back"
+        if m.pending = invalid and m.page = "form" and m.subjects.Count() > 1 and m.draft.category = ""
+            m.draft = invalid
+            showPicker("targets")
+        else
+            dismiss()
+        end if
+    else if m.controlAt <> invalid and (m.pending = invalid or m.page = "sent")
+        if key = "OK" then activate(highlightedControl()) else moveHighlight(key)
+    end if
+    return true
+end function
