@@ -5061,6 +5061,11 @@ builds.
 
 Subtitle sources:
 
+The rows below say how each source reaches Roku. Chinese, Japanese and Korean
+text tracks take the same routes, but Silo draws them (section 9.7), and
+downloads the server's font once and, for a track Roku takes from the stream,
+its text.
+
 | Source | What the viewer gets | Cohorts | Evidence |
 | --- | --- | --- | --- |
 | External or downloaded SRT | The original file (`subrip_sidecar_v1`), downloaded to `tmp:/` with its cues moved onto the plan's timeline and their ASS override tags (`{\an8}`) removed, shown as a Roku SRT track | All | Roku TV: runs 1, 4, 6 (T3), 7 (T1d); tag removal headless only |
