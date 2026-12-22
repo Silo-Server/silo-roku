@@ -2485,3 +2485,28 @@ show which one Roku plays. Assumption AG-663.
   models, MP4 originals, a plan adopted while paused, and Watch Party.
 - The TV's `*` key opens its own settings during full-screen playback, so
   Roku's audio overlay was not exercised.
+
+## 2026-12-22 Chinese, Japanese and Korean subtitles (TCL, OS 16.0.4)
+
+A 55R625 on Roku OS 16.0.4 (853) against an isolated server that offers
+`subtitle-fonts`, with caption mode On and every Roku caption style setting on
+Default. Each capture was compared with the cues the track has at the position
+Roku reported just before and after it.
+
+| Check | Result |
+| --- | --- |
+| Base build, an MKV's own Chinese track | Every character drew as a box |
+| Chinese as an HLS rendition; the same after a quality change in mid-film | Drew, on the cues the track has |
+| Korean and Japanese as an HLS rendition; an external Japanese WebVTT file | Drew |
+| Chinese and Korean as an MKV's own track, on an earlier build of the change | Drew, on the cues the track has |
+| Captions Off in the Subtitles menu, then On again | Drew nothing, then drew again without a reload |
+| Controls shown | Drew nothing |
+| Up Next | Drew inside the reduced picture, and nothing once the video ended |
+| Leaving the player while the font download was stalled | The download was cancelled, and the next play fetched it again and drew |
+| English, as an HLS rendition | Roku drew it as before, and no font was requested |
+| Font, 19.5 MB | 1.8 to 2.6 s on seven downloads, 19.7 s on one; a kept font drew with no download after a relaunch |
+| App memory while playing | At most 21% of the limit, with 322 MB available |
+
+- Not covered: other Roku models, a 512 MB device, On replay, On mute, and
+  Roku's caption style settings other than Default. On Default, Roku draws its
+  own captions in light grey and Silo draws white.

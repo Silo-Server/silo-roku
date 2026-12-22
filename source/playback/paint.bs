@@ -1,0 +1,283 @@
+import "pkg:/source/playback/media.bs"
+import "pkg:/source/playback/sidecars.bs"
+import "pkg:/source/playback/values.bs"
+import "pkg:/source/util/values.bs"
+
+' Subtitles Silo draws itself. Roku's caption font has no Chinese, Japanese,
+' or Korean characters, an app cannot give its captions another, and each
+' such character drew as a box (hardware, 2026-11-01 and 2026-12-22). So the
+' player draws those tracks in the font the server serves
+' (components/player/captions/CaptionPainter): Roku still holds the
+' selection and the caption mode, and only its drawing is suppressed. Pure.
+namespace playback.paint
+    ' Where the server says which fonts it has, and serves one region's.
+    const CAPABILITY_PATH = "/api/v2/capabilities/subtitle-fonts"
+    const FONT_PATH = "/api/v2/subtitle-fonts/cjk/"
+    const TRADITIONAL = "|hant|tw|"
+    const HONG_KONG = "|hk|mo|"
+    ' How much of a track regionIn reads.
+    const DETECT_CHARACTERS = 4000
+    const CJK_SHARE = 10
+    ' A track's text is asked for at most this many times when the download or
+    ' a proxy times out (playback.sidecars.RETRY_STATUSES):
+    ' the server goes on extracting it and keeps the result, as for a
+    ' sidecar (playback.sidecars.ATTEMPT_MS).
+    const TEXT_ATTEMPTS = 3
+    const FONT_TIMEOUT_MS = 120000
+
+    ' The font region of a subtitle language: "SC", "TC", "HK", "JP", or
+    ' "KR", or "" for a language Roku's own font draws or an unknown one.
+    ' language is a BCP 47 tag, or an older row's ISO 639-2 code. A script
+    ' subtag decides before a region, as in "zh-Hans-HK"; Chinese that names
+    ' neither is Simplified, whose face draws Traditional characters too.
+    function regionOf(language as Dynamic) as String
+        parts = LCase(util.text(language)).Replace("_", "-").Split("-")
+        if parts.Count() = 0 then return ""
+        primary = parts[0]
+        if primary = "ja" or primary = "jpn" then return "JP"
+        if primary = "ko" or primary = "kor" then return "KR"
+        if primary = "yue" then return "HK"
+        if Instr(1, "|zh|chi|zho|cmn|", "|" + primary + "|") = 0 or primary = "" then return ""
+        region = "SC"
+        for i = 1 to parts.Count() - 1
+            part = "|" + parts[i] + "|"
+            if part = "|hans|" then return "SC"
+            if Instr(1, TRADITIONAL, part) > 0 and region <> "HK" then region = "TC"
+            if Instr(1, HONG_KONG, part) > 0 then region = "HK"
+        end for
+        return region
+    end function
+
+    ' The region of a track whose language is unknown, from its text: "KR",
+    ' "JP", or "SC", or "" when Roku's font draws it. One such character in an
+    ' English or Arabic track is not enough: they must be a CJK_SHARE-th of the
+    ' other letters, which a bilingual Chinese and English track passes, and
+    ' more than the letters from Hebrew to Tibetan, which this font lacks.
+    ' Reads the first DETECT_CHARACTERS characters.
+    function regionIn(text as String) as String
+        han = 0
+        kana = 0
+        hangul = 0
+        missing = 0
+        letters = 0
+        last = Len(text)
+        if last > DETECT_CHARACTERS then last = DETECT_CHARACTERS
+        for i = 1 to last
+            code = Asc(Mid(text, i, 1))
+            if code >= &hAC00 and code <= &hD7AF
+                hangul = hangul + 1
+            else if code >= &h3041 and code <= &h30FA
+                kana = kana + 1
+            else if code >= &h3400 and code <= &h9FFF
+                han = han + 1
+            else if code >= &h0590 and code <= &h0FFF
+                missing = missing + 1
+            else if (code >= 65 and code <= 122) or (code >= &h00C0 and code <= &h058F)
+                letters = letters + 1
+            end if
+        end for
+        drawn = han + kana + hangul
+        if drawn = 0 or drawn * CJK_SHARE < letters or drawn < missing then return ""
+        if hangul > han + kana then return "KR"
+        if kana * CJK_SHARE >= han then return "JP"
+        return "SC"
+    end function
+
+    ' What to draw for plan's subtitle while the content shows it at path
+    ' (playback.sidecars.planPath), or invalid when Roku draws it: {
+    ' trackId, region, path, download }. A sidecar's text is the SRT the
+    ' content carries, at path. The server also keeps a text URL on a track
+    ' Roku takes from the stream, an MKV's own or an HLS rendition ("url
+    ' stays the fallback"): download is that, as { url, format,
+    ' shiftSeconds }. region is "" for a sidecar whose language is unknown,
+    ' to be found in its text (regionIn).
+    function wanted(plan as Dynamic, path as String, baseUrl as String) as Dynamic
+        if not util.isObject(plan) or not playback.sidecars.clientRendered(plan) then return invalid
+        trackId = playback.media.selectedSubtitle(plan)
+        if trackId = "" then return invalid
+        entry = playback.media.inventoryEntry(plan.subtitle, trackId)
+        if not util.isObject(entry) then return invalid
+        region = regionOf(entry.language)
+        if playback.sidecars.isFile(path)
+            language = LCase(util.text(entry.language))
+            if region = "" and language <> "" and language <> "und" then return invalid
+            return { trackId: trackId, region: region, path: path, download: invalid }
+        end if
+        if region = "" or playback.media.subtitleArtifact(plan) <> invalid then return invalid
+        format = playback.sidecars.formatOf(entry.url)
+        if format = "" then return invalid
+        offset = 0
+        if util.isObject(plan.timeline) then offset = plan.timeline.timeline_offset_seconds
+        url = playback.media.subtitleUrl(playback.media.resolve(baseUrl, entry.url), format, offset)
+        if url = "" or playback.media.isProxy(url, baseUrl) then return invalid
+        return { trackId: trackId, region: region, path: "", download: { url: url, format: format, shiftSeconds: playback.media.shiftSeconds(format, offset) } }
+    end function
+
+    ' Whether the player draws under Roku's caption mode
+    ' (Video.globalCaptionMode): only On. "When mute" shows captions at times
+    ' Roku alone knows, so its own stay; "Instant replay" is On while the
+    ' player replays (Player.replayCaptions).
+    function drawsIn(captionMode as String) as Boolean
+        return LCase(captionMode) = "on"
+    end function
+
+    ' The region to ask the server for: region, another Chinese one the
+    ' server has when it lacks that, or "". capability is
+    ' getSubtitleFontsCapability's body.
+    function served(capability as Dynamic, region as String) as String
+        if not util.isObject(capability) or util.text(capability.state) <> "available" or not playback.values.isArray(capability.cjk_regions) then return ""
+        for each choice in [region, "SC", "JP"]
+            if util.contains(capability.cjk_regions, choice) then return choice
+        end for
+        return ""
+    end function
+
+    ' The cues of an SRT playback.subtitles wrote, by start time, as three
+    ' arrays: starts and ends in milliseconds, and texts without the tags a
+    ' Label would print. An SRT or WebVTT file's own order can be any.
+    function cuesOf(srt as String) as Object
+        cues = []
+        tags = CreateObject("roRegex", "</?(?:[biu]|font[^>]*)>", "i")
+        timing = CreateObject("roRegex", "^(\d+):(\d\d):(\d\d),(\d{3}) --> (\d+):(\d\d):(\d\d),(\d{3})$", "")
+        rows = []
+        for each row in visible(srt).Split(Chr(10))
+            times = timing.Match(row)
+            if times.Count() = 9
+                endCue(cues, rows)
+                rows = []
+                cues.Push({ start: milliseconds(times, 1), finish: milliseconds(times, 5), text: "" })
+            else
+                rows.Push(row)
+            end if
+        end for
+        ' The last cue has no next cue's number after its text.
+        rows.Push("")
+        rows.Push("")
+        endCue(cues, rows)
+        cues.SortBy("start")
+        out = { starts: [], ends: [], texts: [] }
+        for each cue in cues
+            out.starts.Push(cue.start)
+            out.ends.Push(cue.finish)
+            out.texts.Push(tags.ReplaceAll(cue.text, ""))
+        end for
+        return out
+    end function
+
+    ' text without the characters that only steer layout, which a Label draws
+    ' as boxes: subtitle files open lines with direction marks (TCL run,
+    ' 2026-12-22). Zero-width characters, direction marks and isolates, word
+    ' joiners, the soft hyphen, the byte order mark, and variation selectors.
+    function visible(text as String) as String
+        out = text
+        for each span in [[&h00AD, &h00AD], [&h200B, &h200F], [&h202A, &h202E], [&h2060, &h206F], [&hFE00, &hFE0F], [&hFEFF, &hFEFF]]
+            for code = span[0] to span[1]
+                if Instr(1, out, Chr(code)) > 0 then out = out.Replace(Chr(code), "")
+            end for
+        end for
+        return out
+    end function
+
+    ' The texts of the cues at ms, the earliest first; from is where to
+    ' start looking (seek), so a long track is not read from its start.
+    function textAt(cues as Object, ms as Integer, from as Integer) as String
+        found = []
+        i = from
+        while i < cues.starts.Count() and cues.starts[i] <= ms
+            if ms < cues.ends[i] and not util.contains(found, cues.texts[i]) then found.Push(cues.texts[i])
+            i = i + 1
+        end while
+        return found.Join(Chr(10))
+    end function
+
+    ' The first cue textAt must look at for ms: the first whose end, or any
+    ' earlier cue's, is after it. latest[i] is the latest end up to cue i
+    ' (latestEnds), which only grows, so this halves its way there.
+    function seek(latest as Object, ms as Integer) as Integer
+        low = 0
+        high = latest.Count()
+        while low < high
+            middle = (low + high) \ 2
+            if latest[middle] > ms then high = middle else low = middle + 1
+        end while
+        return low
+    end function
+
+    function latestEnds(ends as Object) as Object
+        out = []
+        latest = 0
+        for each value in ends
+            if value > latest then latest = value
+            out.Push(latest)
+        end for
+        return out
+    end function
+
+    ' line in parts of about the same length, cut at a space within a few
+    ' characters of the place when there is one.
+    function cut(line as String, parts as Integer) as Object
+        out = []
+        rest = line
+        while parts > 1 and Len(rest) > parts
+            at = (Len(rest) + parts - 1) \ parts
+            for back = 0 to 8
+                if at - back > 1 and Mid(rest, at - back, 1) = " "
+                    at = at - back
+                    exit for
+                end if
+            end for
+            out.Push(Left(rest, at).Trim())
+            rest = Mid(rest, at + 1).Trim()
+            parts = parts - 1
+        end while
+        out.Push(rest)
+        return out
+    end function
+
+    ' The style to draw in from Roku's caption settings
+    ' (roDeviceInfo.GetCaptionsOption, by option name): { size, color,
+    ' background }. "default" and names not known here give white text on a
+    ' black plate.
+    function styleOf(options as Object) as Object
+        sizes = { small: 40, medium: 50, large: 62, extralarge: 76 }
+        size = sizes[plain(options["text/size"])]
+        if size = invalid then size = sizes.medium
+        return { size: size, color: colorOf(options["text/color"], "FFFFFF") + alphaOf(options["text/opacity"], "FF"), background: colorOf(options["background/color"], "000000") + alphaOf(options["background/opacity"], "CC") }
+    end function
+
+    function plain(value as Dynamic) as String
+        return LCase(util.text(value)).Replace(" ", "").Replace("_", "").Replace("-", "")
+    end function
+
+    function colorOf(value as Dynamic, fallback as String) as String
+        colors = { white: "FFFFFF", black: "000000", red: "FF0000", green: "00FF00", blue: "0000FF", yellow: "FFFF00", magenta: "FF00FF", cyan: "00FFFF" }
+        color = colors[plain(value)]
+        if color = invalid then color = fallback
+        return "0x" + color
+    end function
+
+    ' "75%" as "BF".
+    function alphaOf(value as Dynamic, fallback as String) as String
+        text = plain(value).Replace("%", "")
+        if text = "off" or text = "transparent" then text = "0"
+        if text = "" or text.ToInt().ToStr() <> text then return fallback
+        percent = text.ToInt()
+        if percent > 100 then percent = 100
+        return Right("0" + UCase(StrI(Int(percent * 255 / 100 + 0.5), 16)), 2)
+    end function
+
+    ' rows hold a cue's text, then the blank line and the number of the
+    ' next cue. Those before the first cue hold only its number.
+    sub endCue(cues as Object, rows as Object)
+        if cues.Count() = 0 then return
+        if rows.Count() > 0 then rows.Pop()
+        while rows.Count() > 0 and rows[rows.Count() - 1] = ""
+            rows.Pop()
+        end while
+        cues[cues.Count() - 1].text = rows.Join(Chr(10))
+    end sub
+
+    function milliseconds(times as Object, at as Integer) as Integer
+        return ((times[at].ToInt() * 60 + times[at + 1].ToInt()) * 60 + times[at + 2].ToInt()) * 1000 + times[at + 3].ToInt()
+    end function
+end namespace

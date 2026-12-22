@@ -2754,6 +2754,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Heavy and Black titles; the detail title in Black Compressed at 92 px | Inter Bold; the detail title at 84 px | Package size: four weights only, and Inter ships no compressed width at that weight |
 | Letter-spaced small text (badge chips, uppercase headers) | Spacing approximated with hair spaces (`theme.tracked`) | Roku `Label` has no letter-spacing field |
 | System fonts cover every script | Titles in scripts outside Latin, Greek, Cyrillic, and Vietnamese (for example CJK and Arabic) render as boxes, except in Japanese and Simplified Chinese, where the characters the interface itself uses draw | Neither the packaged Inter subset nor Roku's system font covers them, and a full CJK font does not fit the 4 MB package; a font the server serves for metadata is a later follow-up |
+| Subtitles in every script draw in the player's own subtitle style | Roku draws captions, except Chinese, Japanese and Korean text tracks, which Silo draws in the Noto Sans CJK the server serves, following the size, colour and opacity of Roku's caption settings; its font, edge effect and window settings do not apply. On mute keeps Roku's own drawing, and so does a server without the font, where these tracks still draw as boxes | Roku's caption font has no such characters and takes no font from an app, and a full CJK font does not fit the 4 MB package (section 9.7) |
 | The app follows the system language, and Arabic lays out right to left | Arabic is not offered; a profile or device set to Arabic gets the device's other language or English | Roku documents no right-to-left layout or Arabic shaping in SceneGraph, and every screen places its controls by fixed x positions |
 | Korean and Traditional Chinese are interface languages | Neither is offered; a profile set to either, or a device reporting `zh-TW`, `zh-HK` or `zh-Hant`, gets the device's other language or English | Neither the Inter subset nor the Japanese and Simplified Chinese Noto subsets draw Hangul or Traditional characters, SceneGraph has no font fallback, and another CJK subset would cost package budget |
 | One system font draws every language | Japanese and Simplified Chinese replace Inter everywhere with one weight of Noto Sans JP or SC, subset to the characters the interface uses (`scripts/subset-cjk-fonts.sh`) plus what Noto has of Latin-1, Latin Extended-A, and common symbols; Latin text in those languages draws in Noto, and Greek, Cyrillic, Vietnamese, and the accented letters Noto lacks show as boxes there; timecodes stay in Inter's tabular digits, and letter-spaced text is not spaced | SceneGraph has no font fallback, so a locale's font must cover all its text; package size allows one weight per language; Noto has no hair space |
@@ -4565,6 +4566,18 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   selects no subtitle and the content carries sidecars, the client sends a
   `track_change` that keeps the selection and reloads into content without
   them.
+- Roku's caption font has no Chinese, Japanese or Korean characters, so the
+  client draws those text tracks itself (`source/playback/paint.bs`,
+  `components/player/captions/`). Selection stays with Roku: its track, the
+  checks below, and the caption mode are the same, and only its drawing is
+  suppressed. The track's language decides; a sidecar without one is judged
+  by its text. The text is the SRT the content carries, or, for a track Roku
+  takes from the stream (an MKV's own, an HLS rendition), the inventory row's
+  `url`. The font is `GET /api/v2/subtitle-fonts/cjk/{region}` when
+  `GET /api/v2/capabilities/subtitle-fonts` offers it: about 19 MB, fetched
+  when such a track first plays and kept in `cachefs:` for later launches.
+  Until text and font are in, nothing draws; if either fails, or the server
+  has no font, Roku draws as before.
 - The client, not Roku, decides which subtitle Roku draws, including the
   text tracks embedded in an original's container, which no content can
   leave out. Whenever its caption mode is on and nothing it can draw is
@@ -5096,7 +5109,8 @@ Caption modes and styles:
 | Choosing a subtitle turns captions On from Off, choosing Off turns them Off, and nothing writes the mode at load | All | Roku TV: runs 6 (T3), 7 (T1d) |
 | A mode changed in Roku's own menu is followed the same way, and a burned-in subtitle follows Off and On | All | Roku TV: run 6 (T3), partly |
 | Replay in On replay shows captions for the replayed span | All | Roku TV: run 6 (T3) |
-| Roku's caption style settings apply to every track Roku draws; the client sets no style and drops the source's | All, except burned-in subtitles | None |
+| Roku's caption style settings apply to every track Roku draws; the client sets no style and drops the source's. Tracks Silo draws (section 9.7) follow the text and background settings except the font and edge effect | All, except burned-in subtitles | None |
+| Chinese, Japanese and Korean text tracks draw in the server's font, under caption modes On and On replay | All | Roku TV: 2026-12-22 (direct play, external file, HLS remux and transcode, Off) |
 | A track chosen in Roku's `*` overlay during playback becomes a `track_change` or is undone | 4K and HD players; a Roku TV opens its own menu (section 5.9) | None (implementation plan test H15) |
 
 Audio Guide (the client never reads whether it is on; Roku speaks only when it

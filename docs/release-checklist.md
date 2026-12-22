@@ -268,7 +268,7 @@ Spec 12.4 per-device list, on the Roku TV:
 | API restart during playback | PASS (run 8 T2a, T2b); run 8's T2c resume-point regression PASS after the fix in run 9 |
 | Quality, audio, subtitle, forced burn-in replans | PASS or PARTIAL (runs 6, 7) |
 | Skip markers, next-episode countdown | PASS (run 7) |
-| Unicode metadata and subtitles | Partial: CJK and Arabic render as boxes (assumption A-17) |
+| Unicode metadata and subtitles | Partial: Chinese, Japanese and Korean subtitles draw against a server that offers the font; CJK metadata, and Arabic metadata and subtitles, render as boxes (assumptions A-17, AG-667) |
 | Memory-monitor events, app resume | Events PASS (run 5 memory check); app resume not run |
 | Valid, invalid, inaccessible, unauthenticated deep links | PASS (runs 4, 5) |
 
