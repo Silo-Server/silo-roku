@@ -2508,5 +2508,17 @@ Roku reported just before and after it.
 | App memory while playing | At most 21% of the limit, with 322 MB available |
 
 - Not covered: other Roku models, a 512 MB device, On replay, On mute, and
-  Roku's caption style settings other than Default. On Default, Roku draws its
-  own captions in light grey and Silo draws white.
+  the caption style page of the TV's own settings.
+
+Roku's caption styles, measured from screenshots of its own SRT captions with
+each value set through `Video.captionStyle`, and used for the captions Silo
+draws (`playback.paint.styleOf`):
+
+| Setting | Roku draws |
+| --- | --- |
+| Text and background colour | White is `AAAAAA`, and Red, Green, Blue, Yellow, Magenta, and Cyan are also at two thirds (`AA0000`); Bright White, which Roku's documentation does not list, is `FFFFFF` |
+| Default colour | Text as White; background Black |
+| Opacity | The percentage as it says; Default is 100% for text and background |
+| Size, by text width | Small 0.75, Large 1.3, and Extra Large 1.41 times Medium; Default is Medium |
+
+`Label` text in the same colours and opacities measured the same.
