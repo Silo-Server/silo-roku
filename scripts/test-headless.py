@@ -79,7 +79,7 @@ SHARDS = [
     # native-subtitle specs tipped the shared shard over its heap once the
     # transport gained its menu buttons.
     ("player-tracks", ["player/hlsRenditions.spec.bs"]),
-    ("player-native", ["player/nativeSubtitles.spec.bs"]),
+    ("player-native", ["player/nativeSubtitles.spec.bs", "player/paintedCaptions.spec.bs"]),
     # The player shard sat at its heap limit (it ran out at 1,900 MB before
     # the shared catalog arrived), and the catalog's larger tables tipped it
     # over on CI: the card overlay specs run on their own.

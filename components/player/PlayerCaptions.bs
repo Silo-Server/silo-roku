@@ -1,0 +1,298 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/api/playback.bs"
+import "pkg:/source/playback/paint.bs"
+import "pkg:/source/util/log.bs"
+import "pkg:/source/util/values.bs"
+
+' The subtitles Silo draws itself (source/playback/paint.bs), in Player's
+' scope. Everything that picks a subtitle stays as it is: Roku holds the
+' track and the caption mode, and drawCaptions suppresses Roku's drawing
+' while the painter has the track. Its text and the font load side by side;
+' until both are in, nothing draws, and if either fails Roku draws as it
+' would without this.
+'
+' m.paint is the active content's subtitle as { load, trackId, path
+' (m.activeTrack), state, region, cues, attempts, download, handle }. state is
+' "roku" (not Silo's to draw, or it failed), "unknown" (a sidecar without a
+' language, Roku's until its text says), "loading", or "ready".
+' m.fontLoad is the font on its way, { id, region, served, size, handle }, or
+' invalid; id tells its CaptionTask from one an earlier title left running.
+
+' Shows or hides the painter for the active content's subtitle, and gives
+' whether Roku must not draw it. covered: the controls hide captions. Content
+' still settling (holdsSubtitle) keeps what it has, since the answer writes
+' Video.suppressCaptions; settlePaint asks again.
+function paintCaptions(covered as Boolean) as Boolean
+    draws = m.replayForced or playback.paint.drawsIn(m.captionMode)
+    followPaint(draws)
+    painted = draws and m.paint <> invalid and (m.paint.state = "loading" or m.paint.state = "ready")
+    if not holdsSubtitle() then m.painted = painted
+    m.paintWaits = m.painted <> painted
+    shown = m.painted and painted and m.paint.state = "ready" and not m.subtitleSuppressed and not covered
+    if m.captionPainter.shown <> shown then m.captionPainter.shown = shown
+    return m.painted
+end function
+
+' At each position report: a change paintCaptions put off.
+sub settlePaint()
+    if m.paintWaits and not holdsSubtitle() then drawCaptions()
+end sub
+
+' While newer content is on its way, the painter keeps the active one's. With
+' captions off nothing loads.
+sub followPaint(draws as Boolean)
+    if m.leaving or m.activeLoad = invalid or not isCurrent(m.activeLoad) then return
+    trackId = playback.media.selectedSubtitle(m.current.plan)
+    same = m.paint <> invalid and m.paint.load = m.activeLoad and m.paint.trackId = trackId
+    if same and m.paint.path = m.activeTrack then return
+    if not draws
+        dropPaint()
+        return
+    end if
+    wanted = playback.paint.wanted(m.current.plan, m.activeTrack, captionServer())
+    if same and wanted <> invalid and wanted.path = "" and m.paint.download <> invalid
+        ' A rendition's name can come after its content opens
+        ' (relistRenditions).
+        m.paint.path = m.activeTrack
+        return
+    end if
+    dropPaint()
+    m.paint = { load: m.activeLoad, trackId: trackId, path: m.activeTrack, state: "roku", region: "", cues: invalid, attempts: 0, download: invalid, handle: invalid }
+    if wanted = invalid or captionFont().unavailable then return
+    m.paint.region = wanted.region
+    m.paint.download = wanted.download
+    m.paint.state = "loading"
+    if wanted.region = "" then m.paint.state = "unknown"
+    if wanted.download = invalid
+        captionWork({ kind: "text", path: wanted.path, region: wanted.region })
+    else
+        downloadText()
+    end if
+    if wanted.region <> "" then wantFont()
+end sub
+
+' The configured server's origin, which serves the text and the font.
+function captionServer() as String
+    return serverBase()
+end function
+
+sub dropPaint()
+    if m.paint <> invalid then cancelPaint(m.paint.handle)
+    m.paint = invalid
+    m.captionPainter.shown = false
+end sub
+
+' The player leaves its content: nothing it asked for is wanted any more.
+sub stopPainting()
+    dropPaint()
+    if m.fontLoad <> invalid then cancelPaint(m.fontLoad.handle)
+    m.fontLoad = invalid
+    m.painted = false
+    m.paintWaits = false
+end sub
+
+sub cancelPaint(handle as Dynamic)
+    if handle = invalid then return
+    m.requests.Delete(handle.requestId)
+    api.cancel(handle)
+end sub
+
+sub paintFailed(reason as String)
+    log.warn("player", "Roku draws the subtitle itself", { reason: reason })
+    m.paint.state = "roku"
+    drawCaptions()
+end sub
+
+' --- The text ---------------------------------------------------------------------
+
+sub downloadText()
+    m.paint.attempts = m.paint.attempts + 1
+    m.paint.handle = handleFor("onPaintText")
+    m.requests[api.playback.subtitle(m.paint.download.url, m.paint.download.format, playback.sidecars.ATTEMPT_MS, m.paint.handle)] = { load: m.paint.load, trackId: m.paint.trackId }
+end sub
+
+sub onPaintText(event as Object)
+    handle = event.getRoSGNode()
+    asked = takeRequest(handle)
+    result = api.resultOf(handle)
+    if asked = invalid or not paints(asked)
+        dropDownload(result)
+        return
+    end if
+    m.paint.handle = invalid
+    if result <> invalid and result.ok = true
+        captionWork({ kind: "text", path: "", input: result.body.path, format: m.paint.download.format, shiftSeconds: m.paint.download.shiftSeconds, region: m.paint.region })
+        return
+    end if
+    kind = "network"
+    timedOut = false
+    if result <> invalid and util.isObject(result.error)
+        kind = util.text(result.error.kind)
+        timedOut = kind = "timeout" or (util.isNumber(result.error.status) and Instr(1, playback.sidecars.RETRY_STATUSES, "|" + result.error.status.ToStr() + "|") > 0)
+    end if
+    if timedOut and m.paint.attempts < playback.paint.TEXT_ATTEMPTS then downloadText() else paintFailed("text " + kind)
+end sub
+
+function paints(asked as Object) as Boolean
+    return m.paint <> invalid and m.paint.load = asked.load and m.paint.trackId = asked.trackId
+end function
+
+' A download that arrives for nobody.
+sub dropDownload(result as Dynamic)
+    if result <> invalid and result.ok = true then DeleteFile(result.body.path)
+end sub
+
+' --- The font ---------------------------------------------------------------------
+
+' The font file is kept between launches where Roku has room (CaptionTask), and
+' for the run in m.global.captionFont { server, region, path, unavailable }. A
+' server without the capability, or without a font, is asked once per run.
+function captionFont() as Object
+    if not m.global.hasField("captionFont") then m.global.addFields({ captionFont: { server: "", region: "", path: "", unavailable: false } })
+    font = m.global.captionFont
+    if font.server <> captionServer() then font = { server: captionServer(), region: "", path: "", unavailable: false }
+    return font
+end function
+
+sub keepCaptionFont(region as String, path as String, unavailable = false as Boolean)
+    captionFont()
+    m.global.captionFont = { server: captionServer(), region: region, path: path, unavailable: unavailable }
+end sub
+
+' One region loads at a time; the next is asked for once it ends.
+sub wantFont()
+    if captionFont().region = m.paint.region
+        paintReady()
+    else if m.fontLoad = invalid
+        m.fontLoads = m.fontLoads + 1
+        m.fontLoad = { id: m.fontLoads, region: m.paint.region, served: "", size: 0, handle: handleFor("onFontCapability") }
+        m.requests[api.send({ path: playback.paint.CAPABILITY_PATH, auth: "profile" }, m.fontLoad.handle)] = "captionFont"
+    end if
+end sub
+
+sub onFontCapability(event as Object)
+    handle = event.getRoSGNode()
+    if takeRequest(handle) = invalid or m.fontLoad = invalid then return
+    result = api.resultOf(handle)
+    m.fontLoad.handle = invalid
+    if result <> invalid and result.ok = true then m.fontLoad.served = playback.paint.served(result.body, m.fontLoad.region)
+    if m.fontLoad.served = ""
+        ' A server without any font is not asked again in this run. One that
+        ' lacks only this region's, or did not answer, is.
+        fontFailed(result <> invalid and (result.status = 404 or (result.ok = true and not playback.paint.offers(result.body))))
+        return
+    end if
+    m.fontLoad.size = result.body.cjk_size_bytes
+    fontWork("")
+end sub
+
+sub onFontDownloaded(event as Object)
+    handle = event.getRoSGNode()
+    asked = takeRequest(handle)
+    result = api.resultOf(handle)
+    if asked = invalid or m.fontLoad = invalid
+        dropDownload(result)
+        return
+    end if
+    m.fontLoad.handle = invalid
+    if result = invalid or result.ok <> true
+        fontFailed(false)
+        return
+    end if
+    fontWork(result.body.path)
+end sub
+
+' CaptionTask looks for a kept font, or keeps the download at input.
+sub fontWork(input as String)
+    captionWork({ kind: "font", id: m.fontLoad.id, server: captionServer(), region: m.fontLoad.region, served: m.fontLoad.served, size: m.fontLoad.size, input: input })
+end sub
+
+' CaptionTask looked for a kept font (asked), or kept a download. A task an
+' earlier title left running answers for nobody: its own load was dropped.
+sub onFontFile(id as Integer, result as Object)
+    if m.fontLoad = invalid or m.fontLoad.id <> id then return
+    if result.asked and not result.ok
+        m.fontLoad.handle = handleFor("onFontDownloaded")
+        m.requests[api.playback.font(playback.paint.FONT_PATH + m.fontLoad.served, playback.paint.FONT_TIMEOUT_MS, m.fontLoad.handle)] = "captionFont"
+        return
+    end if
+    if not result.ok
+        fontFailed(false)
+        return
+    end if
+    m.fontLoad = invalid
+    keepCaptionFont(result.region, result.path)
+    ' The track may have changed language while the font loaded.
+    if m.paint <> invalid and m.paint.state = "loading" then wantFont()
+end sub
+
+sub fontFailed(unavailable as Boolean)
+    m.fontLoad = invalid
+    if unavailable then keepCaptionFont("", "", true)
+    if m.paint <> invalid and m.paint.state = "loading" then paintFailed("font")
+end sub
+
+' --- CaptionTask ------------------------------------------------------------------
+
+sub captionWork(request as Object)
+    if m.paint <> invalid
+        request.load = m.paint.load
+        request.trackId = m.paint.trackId
+    end if
+    task = CreateObject("roSGNode", "CaptionTask")
+    task.request = request
+    task.observeField("result", "onCaptionWork")
+    ' Held until it answers; a Task node nothing holds stops.
+    m.captionTasks.Push(task)
+    task.control = "run"
+end sub
+
+sub onCaptionWork(event as Object)
+    task = event.getRoSGNode()
+    kept = []
+    for each other in m.captionTasks
+        if not other.isSameNode(task) then kept.Push(other)
+    end for
+    m.captionTasks = kept
+    result = event.getData()
+    if result.kind = "font"
+        onFontFile(task.request.id, result)
+    else if paints(task.request)
+        onCues(result)
+    end if
+end sub
+
+sub onCues(result as Object)
+    ' The font failed first, and Roku draws.
+    if m.paint.state = "roku" then return
+    if not result.ok
+        paintFailed("no text it can draw")
+        return
+    end if
+    m.paint.cues = result.cues
+    m.paint.region = result.region
+    m.paint.state = "loading"
+    drawCaptions()
+    wantFont()
+end sub
+
+' The text and the font are both in.
+sub paintReady()
+    font = captionFont()
+    if m.paint = invalid or m.paint.state <> "loading" or m.paint.cues = invalid or font.region <> m.paint.region then return
+    ' Set anew each time: a font that comes back does so at the same path.
+    m.captionPainter.fontUri = ""
+    m.captionPainter.fontUri = font.path
+    if not m.captionPainter.fontDraws
+        ' Roku emptied cachefs:, or the file is damaged: the next track that
+        ' needs it downloads it again.
+        DeleteFile(font.path)
+        keepCaptionFont("", "")
+        paintFailed("the font does not draw")
+        return
+    end if
+    m.captionPainter.cues = m.paint.cues
+    m.paint.state = "ready"
+    log.info("player", "Silo draws the subtitle", { region: m.paint.region, cues: m.paint.cues.starts.Count() })
+    drawCaptions()
+end sub
