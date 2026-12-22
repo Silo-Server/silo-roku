@@ -4575,7 +4575,8 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   takes from the stream (an MKV's own, an HLS rendition), the inventory row's
   `url`. The font is `GET /api/v2/subtitle-fonts/cjk/{region}` when
   `GET /api/v2/capabilities/subtitle-fonts` offers it: about 19 MB, fetched
-  when such a track first plays and kept in `cachefs:` for later launches.
+  when such a track first plays and kept in `cachefs:` for later launches,
+  for the server it came from.
   Until text and font are in, nothing draws; if either fails, or the server
   has no font, Roku draws as before.
 - The client, not Roku, decides which subtitle Roku draws, including the
@@ -5097,8 +5098,9 @@ too large to show.", one that fails to download or convert shows
 "Subtitles are not available.", and playback continues without it. Not supported in the first release: styled
 ASS, subtitles drawn by the client from bitmaps, font attachments, and
 captions carried inside the video stream (CEA-608/708), which the server's
-inventory does not list. Cues are verified only in Latin script; other scripts
-are not claimed until tested (section 5.9 records the same gap for titles).
+inventory does not list. Cues are verified in Latin script and in Chinese,
+Japanese and Korean (section 9.7); other scripts are not claimed until tested
+(section 5.9 records the same gap for titles).
 
 Caption modes and styles:
 
