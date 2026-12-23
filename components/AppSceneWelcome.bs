@@ -1,0 +1,250 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/deeplink/route.bs"
+import "pkg:/source/nav/phase.bs"
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/nav/stack.bs"
+import "pkg:/source/onboarding/address.bs"
+import "pkg:/source/onboarding/welcome.bs"
+import "pkg:/source/util/log.bs"
+import "pkg:/source/util/values.bs"
+
+' AppScene's TV welcome (spec section 5.4, source/onboarding/welcome.bs).
+' When a profile opens, it asks the server whether it has the compact
+' introduction and whether this profile still needs it, and for the
+' favorites hint; a profile that does sees the welcome over Home once
+' Home has rendered, with no deep link under way, no player, and no
+' dialog. The welcome goes before "Open {name} automatically?"
+' (AppSceneLaunch.bs), which then waits for the profile's next visit, so
+' one visit never stacks two prompts.
+'
+' Start watching, or Back, finishes the introduction for every surface
+' and leaves playback choices to the next phone or web visit. Both
+' writes wait in order lines fenced to the profile, so a profile change
+' never sends them as another. A finish that fails is not retried this
+' run; the welcome shows again on a later visit, unless another device
+' finished it meanwhile.
+
+const WELCOME_OWNER = "welcome"
+
+sub welcomeInit()
+    m.welcome = welcomeFresh("")
+    m.welcomeDeferHandle = invalid
+end sub
+
+' stage: "idle" (nothing asked), "checking", "due" (waiting for Home),
+' "showing", "done" (shown this visit, or finished), or "off" (the server
+' has no compact introduction, or the profile is done).
+function welcomeFresh(profileId as String) as Object
+    return { profileId: profileId, stage: "idle", offered: false, keepsTasks: false, due: false, favorites: false, tourId: "", etag: "", handle: invalid, retried: false }
+end function
+
+' Called after each session change (AppScene.bs sessionFollowersChanged):
+' a newly opened profile is checked; a sign-out or a change of profile
+' drops what the last one had.
+sub welcomeSessionChanged()
+    profileId = welcomeProfileId()
+    if profileId = m.welcome.profileId
+        welcomeCheck()
+        return
+    end if
+    ' A finish already sent stays: its order line is fenced to the profile
+    ' that sent it.
+    if m.welcome.stage <> "done" then welcomeDrop()
+    m.welcome = welcomeFresh(profileId)
+    if profileId = "" then return
+    m.welcome.stage = "checking"
+    welcomeAsk(onboarding.welcome.capabilitiesRequest(), "onWelcomeCapabilities")
+end sub
+
+' The signed-in profile's ID, else "". A phone's borrowed identity never
+' changes it: that fences only the borrowing screen's requests (AppScene.bs).
+' The checks start as soon as a profile is open; welcomeCheck waits for
+' the main shell before showing anything.
+function welcomeProfileId() as String
+    session = m.apiSession
+    if session = invalid or session.status <> "signed_in" or not util.isObject(session.profile) then return ""
+    return util.text(session.profile.id)
+end function
+
+sub welcomeAsk(request as Object, callback as String)
+    handle = api.newHandle(WELCOME_OWNER)
+    handle.observeField("status", callback)
+    m.welcome.handle = handle
+    apiSend(request, handle)
+end sub
+
+' Drops the request in flight, if any; its answer is ignored.
+sub welcomeDrop()
+    handle = m.welcome.handle
+    if handle = invalid then return
+    handle.unobserveField("status")
+    apiCancel(handle.requestId)
+    m.welcome.handle = invalid
+end sub
+
+' The answer to the request in flight, or invalid for one since dropped.
+function welcomeTake(event as Object) as Dynamic
+    handle = m.welcome.handle
+    if handle = invalid or not handle.isSameNode(event.getRoSGNode()) then return invalid
+    m.welcome.handle = invalid
+    return api.resultOf(handle)
+end function
+
+sub onWelcomeCapabilities(event as Object)
+    result = welcomeTake(event)
+    if result = invalid then return
+    if not result.ok or not onboarding.welcome.offered(result.body)
+        welcomeOff()
+        return
+    end if
+    m.welcome.offered = true
+    m.welcome.keepsTasks = onboarding.welcome.keepsTasks(result.body)
+    welcomeAsk(onboarding.welcome.stateRequest(), "onWelcomeState")
+end sub
+
+' The flow is read for a profile that is done too: Settings' replay
+' mentions favorites when the server does.
+sub onWelcomeState(event as Object)
+    result = welcomeTake(event)
+    if result = invalid then return
+    if not result.ok
+        welcomeOff()
+        return
+    end if
+    m.welcome.due = onboarding.welcome.due(result.body)
+    m.welcome.tourId = util.text(result.body.tour_id)
+    m.welcome.etag = util.text(result.headers.etag)
+    welcomeAsk(onboarding.welcome.flowRequest(), "onWelcomeFlow")
+end sub
+
+' Without a flow the welcome still shows, without the favorites line.
+sub onWelcomeFlow(event as Object)
+    result = welcomeTake(event)
+    if result = invalid then return
+    if result.ok then m.welcome.favorites = onboarding.welcome.favoritesHint(result.body)
+    if not m.welcome.due
+        welcomeOff()
+        return
+    end if
+    m.welcome.stage = "due"
+    log.info("welcome", "due")
+    welcomeCheck()
+end sub
+
+' Nothing to show for this profile; the offer may now show.
+sub welcomeOff()
+    if m.welcome.stage = "checking" then m.welcome.stage = "off"
+    launchOfferCheck()
+end sub
+
+' Whether "Open {name} automatically?" waits: while the welcome is being
+' checked or shown, and for the rest of a visit that showed it.
+function welcomeHolds() as Boolean
+    stage = m.welcome.stage
+    return stage = "checking" or stage = "due" or stage = "showing" or stage = "done"
+end function
+
+' Shows the welcome once it is due and Home has rendered on top, with
+' nothing else under way (AppSceneLaunch.bs launchOfferCheck's rules).
+' A welcome a deep link or a phone's playback took off the stack before
+' Start watching or Back is due again, so it shows on the next Home.
+sub welcomeCheck()
+    if m.welcome.stage = "showing" and not welcomeOnStack()
+        m.welcome.stage = "due"
+        log.info("welcome", "interrupted")
+    end if
+    if m.welcome.stage <> "due" then return
+    if m.navShell.phase <> nav.phase.MAIN or m.languageHeld <> invalid or deeplink.route.busy(m.deepLink) or m.top.dialog <> invalid then return
+    top = nav.stack.topEntry(m.navStack)
+    if top = invalid or top.route <> nav.route.HOME then return
+    screen = m.navScreens[top.id]
+    if screen = invalid or not screen.ready then return
+    m.welcome.stage = "showing"
+    log.info("welcome", "show")
+    navPush(nav.route.WELCOME, welcomeParams())
+end sub
+
+' Whether the first-run welcome (not a Settings replay) is on the stack.
+function welcomeOnStack() as Boolean
+    for each entry in m.navStack.entries
+        if entry.route = nav.route.WELCOME and not (util.isObject(entry.params) and util.isTrue(entry.params.replay)) then return true
+    end for
+    return false
+end function
+
+function welcomeParams() as Object
+    session = m.apiSession
+    name = ""
+    server = ""
+    if session <> invalid
+        if util.isObject(session.profile) then name = util.text(session.profile.name)
+        server = util.text(session.serverName)
+        if server = "" then server = onboarding.address.hostOf(util.text(session.origin))
+    end if
+    return { server: server, name: name, favorites: m.welcome.favorites }
+end function
+
+' Settings → General → Getting started: shown while the server has the
+' compact introduction, replaying the welcome with the phone's part.
+function welcomeInfo() as Object
+    info = welcomeParams()
+    info.available = m.welcome.offered and m.welcome.profileId <> "" and m.welcome.profileId = welcomeProfileId()
+    return info
+end function
+
+' The welcome's Start watching, or Back. A replay records nothing.
+sub welcomeDone(args as Object)
+    if util.isObject(args) and util.isTrue(args.replay) then return
+    if m.welcome.stage <> "showing" then return
+    m.welcome.stage = "done"
+    log.info("welcome", "finished")
+    ' The server keeps tasks apart from the introduction's progress, so the
+    ' two writes need no order between them.
+    if m.welcome.keepsTasks
+        handle = api.newHandle(WELCOME_OWNER)
+        handle.observeField("status", "onWelcomeDeferred")
+        m.welcomeDeferHandle = handle
+        apiSend(onboarding.welcome.deferRequest(), handle)
+    end if
+    welcomeFinish()
+end sub
+
+sub onWelcomeDeferred(event as Object)
+    handle = m.welcomeDeferHandle
+    if handle = invalid or not handle.isSameNode(event.getRoSGNode()) then return
+    m.welcomeDeferHandle = invalid
+    handle.unobserveField("status")
+    result = api.resultOf(handle)
+    if not result.ok then log.warn("welcome", "defer failed", { status: result.status })
+end sub
+
+' The server finishes only with the state's ETag; without one the finish
+' could never succeed, so it isn't sent.
+sub welcomeFinish()
+    if m.welcome.etag = ""
+        log.warn("welcome", "finish skipped", { reason: "no etag" })
+        return
+    end if
+    welcomeAsk(onboarding.welcome.finishRequest(m.welcome.tourId, m.welcome.etag), "onWelcomeFinished")
+end sub
+
+' Another device wrote first: read the state again, and finish once more
+' with its ETag if the profile still needs it.
+sub onWelcomeFinished(event as Object)
+    result = welcomeTake(event)
+    if result = invalid or result.ok then return
+    if m.welcome.retried or not onboarding.welcome.stale(result.status)
+        log.warn("welcome", "finish failed", { status: result.status })
+        return
+    end if
+    m.welcome.retried = true
+    welcomeAsk(onboarding.welcome.stateRequest(), "onWelcomeStateAgain")
+end sub
+
+sub onWelcomeStateAgain(event as Object)
+    result = welcomeTake(event)
+    if result = invalid or not result.ok or not onboarding.welcome.due(result.body) then return
+    m.welcome.tourId = util.text(result.body.tour_id)
+    m.welcome.etag = util.text(result.headers.etag)
+    welcomeFinish()
+end sub
