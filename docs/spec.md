@@ -779,8 +779,10 @@ their existing HD/FHD assets.
       authentication and the applied language tag in `locale`. It displays
       categories and pictures in server order with the labels the server
       supplies. An unavailable, empty or malformed catalog falls back to the
-      original 40 presets. Pictures load from the current server under its
-      base path at `/profile-avatars/farm-<id>.png`.
+      original 40 presets. Pictures load from the current server through each
+      preset's signed `image_url`. A server without it, and the original 40,
+      use the deprecated `/profile-avatars/farm-<id>.png`. Both resolve under
+      the server's base path.
       Choose a category with OK, then move down to the pictures. OK previews
       a picture and marks it with a check. OK again clears it. Changing
       categories keeps the selection.
