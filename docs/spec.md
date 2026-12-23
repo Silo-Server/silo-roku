@@ -2610,7 +2610,12 @@ Settings and retains its seven-row scrolling window.
   available."`), with "Library default" (no value) and the contract's
   suggested languages. After a Metadata Language change Home reads its rows
   again the next time it shows.
-- **Appearance** (*Home, cards, and title pages*): under Title Pages, Show
+- **Appearance** (*Home, cards, and title pages*): under Home, Show rewatches
+  in Next Up (`ui.next_up_rewatch`, inline switch at `profile` scope, gated on
+  server manifest revision 39+; `"Keep advancing episodes in Continue Watching
+  and Next Up when you rewatch a completed show."`). After a change, Home,
+  library Recommended rows, and For You reload their rows on return. Under
+  Title Pages, Show
   Title Art (`ui.title_art`) and Apply to all devices. Show Title Art writes
   to this Roku unless the effective source is the profile. Turning on Apply to
   all devices saves the current choice to the profile. Turning it off saves
@@ -3680,6 +3685,7 @@ playback keys the existing TV apps honor:
 | `playback.intro_skip_mode` | Skip button versus automatic skip (`playback.auto_skip_intro` is deprecated) |
 | `playback.auto_skip_recap` | Recaps skip automatically instead of offering Skip Recap (section 5.7) |
 | `playback.auto_skip_credits` | Credits skip automatically instead of offering Skip Credits (section 5.7) |
+| `ui.next_up_rewatch` | Whether rewatching a completed series advances episodes in Continue Watching, Next Up, Watch Tonight, and series/season play targets (manifest revision 39); Settings reads and writes it under Appearance › Home for the profile (`profile`, inline switch), and Home, library Recommended rows, and For You reload on return (section 5.8.1) |
 | `ui.title_art` | Off shows the text title instead of the title logo on Home and detail heroes (sections 5.5 and 5.6); the top bar's shell reads it when Home or a library page starts, and the detail page uses that read |
 | `playback.auto_play_next` | Up Next countdown and autoplay; the player's toggle (Up Next's and the Playback menu's) writes it for this device (`profile_device`), as tvOS does |
 | `playback.next_up_enabled` | Whether Up Next appears near or at the end of a regular episode (manifest revision 33; read separately so older servers do not fail the main batch); when false, playback closes cleanly at completion without opening Up Next or auto-advancing, while shuffle keeps its own queue. Combined with `playback.auto_play_next` into Settings › Playback › Next episode (`Auto-play \| Ask \| Off`) |
@@ -3705,7 +3711,7 @@ keys only). App language writes at `profile` scope after clearing any stale
 `profile_device` override; the three subtitle track controls write at `profile`
 scope first and clear any stale `profile_device` override only after the
 profile write succeeds (leaving series and library exceptions intact). Title
-art, video skip intervals, the
+art, Show rewatches in Next Up, video skip intervals, the
 spoiler settings, and metadata language use `profile`, as required by their
 resolution order or allowed scopes. The fixed bottom caption bar shows concise
 help for the focused row. It reads the server contract first and offers
