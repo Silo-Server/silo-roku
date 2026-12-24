@@ -75,11 +75,12 @@ namespace recaps.flow
             ' What each recap's state was last read as since the viewer
             ' opened the section, and whether what is missing now waits for
             ' them (followWriter). stale: nothing was read since the viewer
-            ' last opened something, so nothing may be asked for yet;
-            ' episodesStale the same for the title page's opened episode.
-            ' turns counts what they opened, by read, so an answer to a read
-            ' sent before is known (isOld).
-            seen: {}, unasked: false, stale: true, episodesStale: false,
+            ' last opened something, so nothing may be asked for yet, and
+            ' wanted the one recap that was, or "" for the whole section;
+            ' episodesStale and wantedEpisode the same for the title page's
+            ' episodes. turns counts what they opened, by read, so an answer
+            ' to a read sent before is known (isOld).
+            seen: {}, unasked: false, stale: true, wanted: "", episodesStale: false, wantedEpisode: "",
             turns: { read: 0, episodes: 0 }, episodeFailures: 0
         }
         select(state, section, at, now)
@@ -182,14 +183,19 @@ namespace recaps.flow
         state.lastSeasonOpen = unfold
         if not unfold then return
         forgive(state, now, "|" + recaps.wire.LAST_SEASON)
-        wantRead(state)
+        ' The section's own opening may still wait for its first read.
+        only = recaps.wire.LAST_SEASON
+        if state.stale then only = state.wanted
+        wantRead(state, only)
         state.due.read = now
+        dropOriginals(state, now)
     end sub
 
     ' The viewer opened something: only a read sent from now on may say that
     ' it is missing.
-    sub wantRead(state as Object)
+    sub wantRead(state as Object, only = "" as String)
         state.stale = true
+        state.wanted = only
         state.turns.read = state.turns.read + 1
     end sub
 
@@ -238,6 +244,7 @@ namespace recaps.flow
         if entry.translation = invalid or entry.translation.state = recaps.wire.READY then return
         forgive(state, now, "|" + episodeKey(entry))
         state.episodesStale = true
+        state.wantedEpisode = state.opened
         state.episodeFailures = 0
         state.turns.episodes = state.turns.episodes + 1
         state.due.episodes = now
@@ -396,9 +403,11 @@ namespace recaps.flow
     ' read that is not started, else a translation of one that is ready, or
     ' of the episode opened.
     function nextAsk(state as Object) as Dynamic
+        if util.isTrue(state.about.holds) then return invalid
         read = latest(state)
-        if read = invalid or state.stale or state.trouble <> "" or util.isTrue(state.about.holds) then return invalid
-        for each kind in kinds(state)
+        asked = kinds(state)
+        if state.stale or state.trouble <> "" then asked = []
+        for each kind in asked
             section = sectionIn(read, kind)
             if section <> invalid
                 if section.state = recaps.wire.NOT_STARTED and markOf(state, kind) = invalid then return askJob(state, kind, kind, "")
@@ -487,7 +496,13 @@ namespace recaps.flow
             if ok then fresh = recaps.wire.readOf(result.body)
             state.originals = fresh
             state.originalFailed = fresh = invalid
-            if fresh = invalid then state.original = false
+            if fresh = invalid
+                state.original = false
+            else if state.read <> invalid and upToIn(state.read) <> upToIn(fresh)
+                ' So far moved, maybe back: the text before does not return.
+                state.read.soFar = fresh.soFar
+                state.due.read = now
+            end if
         else if op = "earlier"
             page = invalid
             if ok then page = recaps.wire.earlierOf(result.body)
@@ -505,7 +520,8 @@ namespace recaps.flow
                 state.episodeFailures = 0
                 for each episode in page.episodes
                     if episode.translation <> invalid
-                        if followWriter(state, episodeKey(episode), episode.translation.state, state.episodesStale, now) then state.due.episodes = now + pollMs(state)
+                        first = state.episodesStale and episode.episode.id = state.wantedEpisode
+                        if followWriter(state, episodeKey(episode), episode.translation.state, first, now) then state.due.episodes = now + pollMs(state)
                     end if
                 end for
                 state.episodesStale = false
@@ -530,24 +546,22 @@ namespace recaps.flow
                     ' recap shows as written, and nothing is translated.
                     state.asWritten = true
                     state.due.read = now
+                    for each read in kinds(state)
+                        found = sectionIn(fresh, read)
+                        if found <> invalid then state.seen[markKey(state, read)] = found.state
+                    end for
                     return
                 end if
                 ' A translation comes with its recap, whenever that is ready.
-                if followWriter(state, kind, section.state, state.stale, now) then waiting = true
-                if translation <> invalid
-                    key = "translate|" + kind + "|" + translation.language
-                    if followWriter(state, key, translation.state, state.stale or state.seen[markKey(state, key)] = invalid, now) then waiting = true
-                end if
+                first = state.stale and (state.wanted = "" or state.wanted = kind)
+                if followWriter(state, kind, section.state, first, now) then waiting = true
+                if translation <> invalid and followWriter(state, "translate|" + kind + "|" + translation.language, translation.state, true, now) then waiting = true
             end if
         end for
         state.stale = false
         old = invalid
         if state.read <> invalid then old = state.read.soFar
-        if state.originals <> invalid and old <> invalid and fresh.soFar <> invalid and old.upTo <> fresh.soFar.upTo
-            ' So far moved, maybe back: as written it is read again too.
-            state.originals = invalid
-            if state.original then state.due.originals = now
-        end if
+        if outline(state, state.read) <> outline(state, fresh) then dropOriginals(state, now)
         if state.section = SO_FAR and state.rowFocused and old <> invalid and old.items.Count() > 0 and fresh.soFar <> invalid and fresh.soFar.items.Count() > 0 and fresh.soFar.upTo <> old.upTo
             state.held = fresh
         else
@@ -569,20 +583,49 @@ namespace recaps.flow
         full = markKey(state, key)
         before = state.seen[full]
         state.seen[full] = reads
+        mark = markOf(state, key)
         if reads = recaps.wire.PREPARING
-            setMark(state, key, { accepted: true, refused: false, until: invalid })
+            ' One this app asked for keeps the wait the server gave it.
+            if mark = invalid or not mark.accepted then setMark(state, key, { accepted: true, refused: false, until: invalid })
             return true
         end if
         if reads <> recaps.wire.NOT_STARTED then return false
-        mark = markOf(state, key)
+        ends = now
         if mark <> invalid
             waits = mark.accepted
+            if mark.until <> invalid and mark.until > ends then ends = mark.until
+        else if before = invalid
+            waits = state.unasked or not first
         else
-            waits = state.unasked or not (first or before = recaps.wire.NOT_STARTED)
+            waits = state.unasked or before <> recaps.wire.NOT_STARTED
         end if
-        if waits then setMark(state, key, { accepted: false, refused: true, until: now })
+        if waits then setMark(state, key, { accepted: false, refused: true, until: ends })
         return false
     end function
+
+    ' How far So far goes in a read, -1 without one.
+    function upToIn(read as Dynamic) as Integer
+        if read = invalid or read.soFar = invalid or read.soFar.upTo = invalid then return -1
+        return read.soFar.upTo
+    end function
+
+    ' What a read holds, to tell whether the same recaps as written still
+    ' match it.
+    function outline(state as Object, read as Dynamic) as String
+        out = upToIn(read).ToStr()
+        for each kind in kinds(state)
+            section = sectionIn(read, kind)
+            if section <> invalid then out = out + "|" + kind + "=" + section.state
+        end for
+        return out
+    end function
+
+    ' The recaps as written no longer match: they are read again when shown.
+    sub dropOriginals(state as Object, now as Dynamic)
+        if state.originals = invalid then return
+        state.originals = invalid
+        if state.original then state.due.originals = now
+    end sub
 
     sub askAnswered(state as Object, done as Object, result as Object, now as Dynamic)
         if util.isTrue(result.ok)
@@ -711,6 +754,11 @@ namespace recaps.flow
         state.failures = 0
         state.trouble = "failed"
         state.troubleUntil = now + wait
+        ' Nobody follows a translation any more either.
+        for each kind in kinds(state)
+            section = sectionIn(state.read, kind)
+            if section <> invalid and section.translation <> invalid and section.translation.state = recaps.wire.PREPARING then section.translation.state = recaps.wire.FAILED
+        end for
     end sub
 
     sub clearTrouble(state as Object)
