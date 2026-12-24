@@ -6,6 +6,8 @@
                           outline: the transport's buttons (66), the rate chip and busy capsule (36),
                           a chapter card's time (30), tabs (46), the error buttons (62, its ring
                           the 4 px focus stroke), and the hold indicator's chip (84)
+  capsule_56_{fill,ring}_{fhd,hd}.9.png
+                          Watch Companion's section pills
   capsule_26_ring_{fhd,hd}.9.png
                           Info's outlined badges
   capsule_44_{fill,ring}_{fhd,hd}.9.png
@@ -34,6 +36,17 @@
   chapters.png, info_row.png, stats.png, search.png
                           the menu rows' rectangle.stack, info.circle, chart.bar,
                           and magnifyingglass outlines, 36 px
+  catch_up.png, just_said.png
+                          Watch Companion's menu button, 36 px: sparkles, and a
+                          speech bubble with quotation marks while it offers
+                          Just said alone
+  wait.png                Watch Companion's static hourglass, 36 px
+  chevron_down.png, chevron_up.png, replay_mark.png
+                          its rows' marks, 18 px: a closed and an open line, and
+                          one OK plays from
+  dot_ring.png, dot_fill.png
+                          Catch Me Up's timeline, 18 px: an earlier episode, and
+                          where the viewer stopped
   seek_back.png, seek_forward.png
                           the rate chips' double triangles (backward.fill,
                           forward.fill), 40x28
@@ -335,8 +348,58 @@ def controls_gradient():
     return [[(0, 0, 0, round(255 * .94 * (1 - (1 - y / 255) ** 3)))] * 2 for y in range(256)]
 
 
+def sparkle(cx, cy, reach):
+    """A four-pointed star's inside: |x|^p + |y|^p within its reach."""
+    return lambda x, y: (abs(x - cx) / reach) ** 0.62 + (abs(y - cy) / reach) ** 0.62 <= 1
+
+
+def sparkles():
+    """sparkles: an outlined four-pointed star with a small plus above it."""
+    return glyph(36, sparkle(21, 27, 19),
+                 lambda x, y: near_segment(x, y, (39, 5), (39, 15), 1.6),
+                 lambda x, y: near_segment(x, y, (34, 10), (44, 10), 1.6),
+                 cut=(sparkle(21, 27, 11.5),))
+
+
+def quote_bubble():
+    """quote.bubble: an outlined speech bubble with two quotation marks."""
+    def mark(left):
+        return lambda x, y: (math.hypot(x - left, y - 19.5) <= 3.1
+                             or in_polygon(x, y, [(left + 3.1, 19.5), (left - 0.4, 19.5), (left - 1.6, 27), (left + 0.6, 27)]))
+    return glyph(36, outline(4, 7, 44, 36, 7, 3),
+                 lambda x, y: in_polygon(x, y, [(13, 34), (24, 34), (13, 44)]),
+                 mark(18.5), mark(28.5))
+
+
+def hourglass():
+    """hourglass: two bars, and an outline narrowing to the middle."""
+    left = [(13, 8), (13, 14), (22, 24), (13, 34), (13, 40)]
+    right = [(GRID - px, py) for px, py in left]
+    return glyph(36, lambda x, y: in_rounded_rect(x, y, 8, 5, 40, 8.6, 1.5),
+                 lambda x, y: in_rounded_rect(x, y, 8, 39.4, 40, 43, 1.5),
+                 lambda x, y: near_polyline(x, y, left, 1.7), lambda x, y: near_polyline(x, y, right, 1.7))
+
+
+def chevron_vertical(up):
+    points = [(6, 17), (24, 33), (42, 17)]
+    if up:
+        points = [(px, GRID - py) for px, py in points]
+    return glyph(18, lambda x, y: near_polyline(x, y, points, 3))
+
+
+def replay_mark():
+    return glyph(18, lambda x, y: in_polygon(x, y, [(9, 4), (9, 44), (43, 24)]))
+
+
+def dot(filled):
+    if filled:
+        return glyph(18, lambda x, y: math.hypot(x - 24, y - 24) <= 23)
+    return glyph(18, lambda x, y: 16.5 <= math.hypot(x - 24, y - 24) <= 23)
+
+
 def images():
     yield from capsule(66)
+    yield from capsule(56)
     yield from capsule(36, rings=(0,))
     yield from capsule(30, rings=(0,))
     yield from capsule(46)
@@ -362,6 +425,14 @@ def images():
     yield "audio.png", speaker()
     yield "subtitles.png", captions()
     yield "stats.png", chart()
+    yield "catch_up.png", sparkles()
+    yield "just_said.png", quote_bubble()
+    yield "wait.png", hourglass()
+    yield "chevron_down.png", chevron_vertical(False)
+    yield "chevron_up.png", chevron_vertical(True)
+    yield "replay_mark.png", replay_mark()
+    yield "dot_ring.png", dot(False)
+    yield "dot_fill.png", dot(True)
     yield "search.png", magnifier()
     yield "close.png", cross()
     yield "seek_back.png", seek(True)

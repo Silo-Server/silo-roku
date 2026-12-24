@@ -1,0 +1,227 @@
+import "pkg:/source/catalog/requests.bs"
+import "pkg:/source/util/values.bs"
+
+' Watch Companion on the wire (silo-server docs/playback-api.md, "Watch
+' Companion"): request builders for api.send, and answers read into the
+' shapes the flow and the views use. Pure. Only recapRequest can start AI
+' work on the server; the others are reads, and start nothing.
+namespace recaps.wire
+    ' The recap kinds a request names, and the sections of a read.
+    const PREVIOUSLY = "previously"
+    const LAST_SEASON = "last_season"
+    const SO_FAR = "so_far"
+    const KIND_EPISODE = "episode"
+
+    ' Section and translation states.
+    const NOT_STARTED = "not_started"
+    const PREPARING = "preparing"
+    const READY = "ready"
+    const EMPTY = "empty"
+    const FAILED = "failed"
+    const OFF = "off"
+
+    ' So far starts two minutes in, and its points are 30 s apart.
+    const SO_FAR_FLOOR = 120
+    const POINT_STEP = 30
+
+    ' Languages neither the packaged fonts nor Roku's can draw, or that read
+    ' right to left (spec section 5.9): a recap is never asked for, or shown
+    ' translated, in one.
+    const UNDRAWN = "|ar|fa|he|ur|yi|hi|bn|gu|kn|ml|mr|ne|pa|si|ta|te|th|lo|km|my|ka|hy|am|ja|ko|zh|"
+
+    ' --- Requests -----------------------------------------------------------------
+
+    function capabilityRequest() as Object
+        return { path: "/api/v2/capabilities/watch-companion", auth: "profile" }
+    end function
+
+    ' GET .../companion: what the server holds. query: { fileId, titlePage,
+    ' lastSeason, at, language, original }, at only for a player's So far.
+    function readRequest(contentId as String, query as Object) as Object
+        out = { app_language: util.text(query.language) }
+        if util.text(query.fileId) <> "" then out.file_id = query.fileId
+        if util.isTrue(query.titlePage) then out.title_page = "true"
+        if util.isTrue(query.lastSeason) then out.open = LAST_SEASON
+        if util.isNumber(query.at) then out.at = Int(query.at).ToStr()
+        if util.isTrue(query.original) then out.original = "true"
+        return { path: watchPath(contentId) + "/companion", query: out, auth: "profile" }
+    end function
+
+    ' GET .../dialogue/lines: the last lines before at. language is the
+    ' active subtitle's, "" to let the server choose.
+    function linesRequest(contentId as String, fileId as String, at as Dynamic, language as String) as Object
+        out = { file_id: fileId, at: tenths(at) }
+        if language <> "" then out.language = language
+        return { path: watchPath(contentId) + "/dialogue/lines", query: out, auth: "profile" }
+    end function
+
+    ' GET .../companion/earlier: the episodes before Previously on's six a
+    ' page at a time, or with recapped those six. query: { fileId, cursor,
+    ' recapped, language, original }.
+    function earlierRequest(contentId as String, query as Object) as Object
+        out = { file_id: util.text(query.fileId) }
+        if util.text(query.cursor) <> "" then out.cursor = query.cursor
+        if util.isTrue(query.recapped)
+            out.recapped = "true"
+            out.app_language = util.text(query.language)
+            if util.isTrue(query.original) then out.original = "true"
+        end if
+        return { path: watchPath(contentId) + "/companion/earlier", query: out, auth: "profile" }
+    end function
+
+    ' POST .../companion/recaps: asks the server to write or translate a
+    ' recap, which may cost the server's owner money. ask: { kind, fileId,
+    ' attemptId, at, episodeId, language }; a title page names no attempt
+    ' and no point.
+    function recapRequest(contentId as String, ask as Object) as Object
+        body = { kind: ask.kind, app_language: util.text(ask.language) }
+        if util.text(ask.fileId) <> "" then body.file_id = ask.fileId
+        if util.text(ask.attemptId) <> ""
+            body.playback_attempt_id = ask.attemptId
+            if ask.kind = SO_FAR then body.at_seconds = Int(ask.at)
+        end if
+        if ask.kind = KIND_EPISODE then body.episode_id = util.text(ask.episodeId)
+        return { method: "POST", path: watchPath(contentId) + "/companion/recaps", body: body, auth: "profile", responseHeaders: ["retry-after"] }
+    end function
+
+    function watchPath(contentId as String) as String
+        return "/api/v2/watch/" + catalog.request.segment(contentId)
+    end function
+
+    ' A position to a tenth of a second, "766.4", never past it, so a line
+    ' the viewer has not reached is never asked for.
+    function tenths(seconds as Dynamic) as String
+        value = 0
+        if util.isNumber(seconds) and seconds > 0 then value = Int(seconds * 10)
+        return (value \ 10).ToStr() + "." + (value mod 10).ToStr()
+    end function
+
+    ' --- Answers ------------------------------------------------------------------
+
+    ' { recaps, justSaid } from a capability read's result (api.resultOf);
+    ' none of it for a server that says no or does not know the document.
+    ' invalid when nothing was learned (no answer, or a failing server).
+    function capabilityOf(result as Dynamic) as Dynamic
+        if not util.isObject(result) then return invalid
+        if util.isTrue(result.ok)
+            if not util.isObject(result.body) then return invalid
+            available = result.body.state = "available"
+            return { recaps: available and util.isTrue(result.body.recaps), justSaid: available and util.isTrue(result.body.just_said) }
+        end if
+        if util.isNumber(result.status) and result.status >= 400 and result.status < 500 and result.status <> 401 and result.status <> 429 then return { recaps: false, justSaid: false }
+        return invalid
+    end function
+
+    ' { target, earlierAvailable, previously, lastSeason, soFar } from a
+    ' companion read's body, soFar invalid when the answer has none; invalid
+    ' for a body that is not one.
+    function readOf(body as Dynamic) as Dynamic
+        if not util.isObject(body) or not util.isObject(body.previously) then return invalid
+        out = { target: invalid, earlierAvailable: util.isTrue(body.earlier_available), previously: sectionOf(body.previously), lastSeason: sectionOf(body.last_season), soFar: sectionOf(body.so_far) }
+        if util.isObject(body.target)
+            resume = 0
+            if util.isNumber(body.target.resume_seconds) then resume = body.target.resume_seconds
+            out.target = { contentId: util.text(body.target.content_id), fileId: util.text(body.target.file_id), resumeSeconds: resume }
+        end if
+        return out
+    end function
+
+    ' A section as { state, reason, retryAfter, language, translation: {
+    ' state, language } or invalid, items: [{ text, episode, line }],
+    ' range, upTo, exact }: items are its bullets, or So far's events.
+    function sectionOf(raw as Dynamic) as Dynamic
+        if not util.isObject(raw) then return invalid
+        out = { state: util.text(raw.state), reason: util.text(raw.reason), retryAfter: invalid, language: util.text(raw.language), translation: translationOf(raw.translation), items: [], range: invalid, upTo: invalid, exact: util.isTrue(raw.exact) }
+        if util.isNumber(raw.retry_after_seconds) then out.retryAfter = raw.retry_after_seconds
+        if util.isNumber(raw.up_to_seconds) then out.upTo = Int(raw.up_to_seconds)
+        if util.isObject(raw.range) then out.range = { season: raw.range.season, first: raw.range.first_episode, last: raw.range.last_episode }
+        list = raw.bullets
+        if type(list) <> "roArray" then list = raw.events
+        out.items = itemsOf(list, invalid)
+        return out
+    end function
+
+    function translationOf(raw as Dynamic) as Dynamic
+        if not util.isObject(raw) or util.text(raw.state) = "" then return invalid
+        return { state: raw.state, language: util.text(raw.language) }
+    end function
+
+    ' Bullets or events with their text; episode names the one they are all
+    ' about when they do not say.
+    function itemsOf(list as Dynamic, episode as Dynamic) as Object
+        out = []
+        if type(list) <> "roArray" then return out
+        for each raw in list
+            if util.isObject(raw) and util.text(raw.text).Trim() <> ""
+                own = episodeOf(raw.episode)
+                if own = invalid then own = episode
+                out.Push({ text: raw.text.Trim(), episode: own, line: lineOf(raw.line) })
+            end if
+        end for
+        return out
+    end function
+
+    function episodeOf(raw as Dynamic) as Dynamic
+        if not util.isObject(raw) or not util.isNumber(raw.number) then return invalid
+        season = 0
+        if util.isNumber(raw.season) then season = Int(raw.season)
+        return { id: util.text(raw.id), season: season, number: Int(raw.number), title: util.text(raw.title).Trim() }
+    end function
+
+    ' The subtitle line text rests on, { text, start }, its line breaks as
+    ' spaces.
+    function lineOf(raw as Dynamic) as Dynamic
+        if not util.isObject(raw) or not util.isNumber(raw.start_seconds) or util.text(raw.text).Trim() = "" then return invalid
+        return { text: flat(raw.text), start: raw.start_seconds }
+    end function
+
+    function flat(value as String) as String
+        return value.Replace(Chr(13), "").Replace(Chr(10), " ").Trim()
+    end function
+
+    ' { state, lines: [{ text, start }], language, fallback }, or invalid.
+    function linesOf(body as Dynamic) as Dynamic
+        if not util.isObject(body) or util.text(body.state) = "" then return invalid
+        out = { state: body.state, lines: [], language: util.text(body.language), fallback: util.isTrue(body.fallback) }
+        if type(body.lines) = "roArray"
+            for each raw in body.lines
+                line = lineOf(raw)
+                if line <> invalid then out.lines.Push(line)
+            end for
+        end if
+        return out
+    end function
+
+    ' { episodes: [{ episode, items, synopsis, translation }], cursor },
+    ' cursor "" on the last page, or invalid.
+    function earlierOf(body as Dynamic) as Dynamic
+        if not util.isObject(body) or type(body.items) <> "roArray" then return invalid
+        out = { episodes: [], cursor: "" }
+        for each raw in body.items
+            episode = invalid
+            if util.isObject(raw) then episode = episodeOf(raw.episode)
+            if episode <> invalid then out.episodes.Push({ episode: episode, items: itemsOf(raw.events, episode), synopsis: util.text(raw.synopsis).Trim(), translation: translationOf(raw.translation) })
+        end for
+        if util.isObject(body.page) and util.isTrue(body.page.has_more) then out.cursor = util.text(body.page.next_cursor)
+        return out
+    end function
+
+    ' Whether a section has something to say: neither empty nor off.
+    function hasRecap(section as Dynamic) as Boolean
+        return util.isObject(section) and section.state <> "" and section.state <> EMPTY and section.state <> OFF
+    end function
+
+    ' The point So far recaps at a position: rounded down to POINT_STEP.
+    function pointOf(position as Dynamic) as Integer
+        if not util.isNumber(position) or position < 0 then return 0
+        return Int(position / POINT_STEP) * POINT_STEP
+    end function
+
+    ' Whether the app can draw a language (UNDRAWN); an unnamed one passes.
+    function draws(language as Dynamic) as Boolean
+        code = LCase(util.text(language)).Replace("_", "-").Split("-")[0]
+        if code = "" then return true
+        if code = "iw" then code = "he"
+        return Instr(1, UNDRAWN, "|" + code + "|") = 0
+    end function
+end namespace

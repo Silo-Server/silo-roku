@@ -101,6 +101,11 @@ SHARDS = [
     ("home", ["home"]),
     # Requests' pure logic and screens (source/requests/, components/screens/requests/).
     ("requests", ["requests"]),
+    # Watch Companion's logic (source/recaps/), and its screens apart, which
+    # build players and detail pages.
+    ("recaps", ["recaps"]),
+    ("recaps-player", ["recaps/player.spec.bs"]),
+    ("recaps-detail", ["recaps/detail.spec.bs"]),
     # Watch Party's room logic (source/watchparty/) and its room Task.
     ("watchparty", ["watchparty"]),
 ]

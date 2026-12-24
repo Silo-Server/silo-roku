@@ -1,0 +1,269 @@
+import "pkg:/components/views/cardMenu.bs"
+import "pkg:/components/views/recaps.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/catalog/actions.bs"
+import "pkg:/source/catalog/cardMenu.bs"
+import "pkg:/source/catalog/choice.bs"
+import "pkg:/source/nav/client.bs"
+import "pkg:/source/nav/player.bs"
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/recaps/flow.bs"
+import "pkg:/source/recaps/view.bs"
+import "pkg:/source/recaps/wire.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' The title page's Catch Me Up (spec sections 5.6 and 5.7), from the More
+' menu and from an episode card's own menu, which Options (*) opens on the
+' rail (Roku has no press and hold); that menu also has the watched toggle,
+' which is there whatever the server offers. Part of DetailScreen.
+'
+' More leaves the row out when there is nothing to recap: once the page's
+' target and version are settled and focus is on the action row, the page
+' reads where the target's recaps stand, a free read that starts nothing.
+' Until it answers, and in a card's menu, which never waits, the page
+' decides from what it knows (recaps.flow.offersCatchUp). Recaps are asked
+' for only once the panel is open.
+
+' How long the panel waits for the version Play would start before it lets
+' the server choose it.
+const RECAP_VERSION_SECONDS = 3
+
+sub initRecaps()
+    recapInit()
+    m.recapPanel = invalid
+    ' What the open panel is for (recapTargetNow), and where focus goes back
+    ' to: "more" or "card".
+    m.recapFor = invalid
+    m.recapFrom = ""
+    ' Chosen in a menu, to open once the menu has closed.
+    m.recapChosen = invalid
+    ' Drawn until the version is known.
+    m.recapWaiting = invalid
+    m.recapWait = CreateObject("roSGNode", "Timer")
+    m.recapWait.duration = RECAP_VERSION_SECONDS
+    m.recapWait.observeField("fire", "recapStart")
+    ' The page's own read of its target: { key, handle, read }, and whether
+    ' the last one said the library's recaps are off.
+    m.recapPage = { key: "", handle: invalid, read: invalid }
+    m.recapsOff = false
+end sub
+
+sub recapCapabilityChanged()
+    followRecaps()
+end sub
+
+' The player's progress report has no counterpart here.
+sub recapReport()
+end sub
+
+' --- What the menus offer --------------------------------------------------------------
+
+' What Play would start, for the panel and the rules: { contentId, fileId,
+' settled (whether fileId is the version Play starts), movie, season,
+' episode, title, firstSeason, resumeSeconds, playLabel }, or invalid for
+' nothing to recap (a missing episode, or a series whose episodes are not
+' read).
+function recapTargetNow() as Dynamic
+    if m.detail = invalid or m.target = invalid then return invalid
+    out = { contentId: m.target.contentId, fileId: "", settled: false, movie: not m.series, season: -1, episode: -1, title: "", firstSeason: -1, resumeSeconds: m.target.resumeSeconds, playLabel: catalog.actions.primaryLabel(m.target, m.copy) }
+    if m.series
+        card = activeEpisode()
+        if card = invalid then return invalid
+        out.season = card.seasonNumber
+        out.episode = card.episodeNum
+        out.title = card.title
+        for each node in m.seasonNodes
+            if node.seasonNumber > 0 and (out.firstSeason < 0 or node.seasonNumber < out.firstSeason) then out.firstSeason = node.seasonNumber
+        end for
+    end if
+    selection = currentSelection()
+    if selection <> invalid
+        out.fileId = util.text(catalog.choice.versionOf(selection, m.choice).fileId)
+        out.settled = true
+    end if
+    return out
+end function
+
+function recapsOnServer() as Boolean
+    known = recapCapability()
+    return known <> invalid and known.recaps
+end function
+
+' The target when its menu offers Catch Me Up, else invalid.
+function recapOffer(target as Dynamic) as Dynamic
+    if target = invalid then return invalid
+    known = invalid
+    if m.recapPage.read <> invalid and m.recapPage.key = recapPageKey(target) then known = m.recapPage.read
+    if known = invalid and m.recapsOff then return invalid
+    if not recaps.flow.offersCatchUp(recapsOnServer(), target, known) then return invalid
+    return target
+end function
+
+function recapPageKey(target as Object) as String
+    return target.contentId + "|" + target.fileId
+end function
+
+' The target, its version, or focus changed (updateActions, focusZone):
+' reads where its recaps stand, once, while the action row has focus.
+sub followRecaps()
+    if m.released or not m.top.visible or m.zone <> "actions" or not recapsOnServer() then return
+    target = recapTargetNow()
+    if target = invalid or not target.settled or (not target.movie and target.season < 1) then return
+    key = recapPageKey(target)
+    if key = m.recapPage.key then return
+    dropRecapPage()
+    m.recapPage.key = key
+    m.recapPage.handle = recapSend(recaps.wire.readRequest(target.contentId, { fileId: target.fileId, titlePage: true, language: recapLanguage() }), "onRecapPage")
+end sub
+
+' What the page read no longer holds, as after playback or a watched mark.
+sub dropRecapPage()
+    if m.recapPage.handle <> invalid then api.cancel(m.recapPage.handle)
+    m.recapPage = { key: "", handle: invalid, read: invalid }
+end sub
+
+sub onRecapPage(event as Object)
+    handle = event.getRoSGNode()
+    if m.recapPage.handle = invalid or not handle.isSameNode(m.recapPage.handle) then return
+    m.recapPage.handle = invalid
+    result = api.resultOf(handle)
+    if not util.isObject(result) or not util.isTrue(result.ok) then return
+    m.recapPage.read = recaps.wire.readOf(result.body)
+    if m.recapPage.read <> invalid then m.recapsOff = m.recapPage.read.previously.state = recaps.wire.OFF
+end sub
+
+' --- An episode card's menu ---------------------------------------------------------------
+
+' Options (*) on the rail's focused episode. The menu opens at once.
+function openEpisodeMenu() as Boolean
+    index = m.rail.index
+    if index < 0 or index >= m.railItems.Count() or cardMenuShown() then return false
+    card = m.railItems[index]
+    if card.id = "" or card.itemType = "gap" then return false
+    ' Focus on a card makes it the page's target (onRailFocused).
+    if index <> m.activeIndex or m.folded <> invalid then setActive(index, true, false)
+    offer = recapOffer(recapTargetNow())
+    items = []
+    for each row in catalog.cardMenu.episodeRows(offer <> invalid, card.played)
+        items.Push({ value: row.value, title: i18n.text(row.key), detail: "" })
+    end for
+    picker = m.menuLayer.createChild("TrackPicker")
+    picker.setFields({ title: card.title, centered: true, options: { items: items }, chosen: -1 })
+    picker.observeField("picked", "onEpisodeMenuPicked")
+    picker.observeField("closed", "onEpisodeMenuClosed")
+    m.cardMenu = { picker: picker, card: card, returnTo: m.rail, catchUp: offer, played: card.played }
+    picker.callFunc("open")
+    return true
+end function
+
+sub onEpisodeMenuPicked(event as Object)
+    if m.cardMenu = invalid then return
+    if event.getData() = catalog.cardMenu.CATCH_UP
+        m.recapChosen = m.cardMenu.catchUp
+        m.recapFrom = "card"
+    else if event.getData() = catalog.cardMenu.WATCHED
+        markEpisode(m.cardMenu.card, not m.cardMenu.played)
+    end if
+end sub
+
+sub onEpisodeMenuClosed()
+    cardMenuClose()
+    openChosenRecap()
+end sub
+
+' --- The panel -------------------------------------------------------------------------------
+
+function recapPanelShown() as Boolean
+    return m.recapPanel <> invalid
+end function
+
+' Opens what a menu chose, once the menu has given focus back.
+sub openChosenRecap()
+    target = m.recapChosen
+    m.recapChosen = invalid
+    if target = invalid or m.recapPanel <> invalid or not m.top.visible then return
+    m.recapFor = target
+    m.recapPanel = m.menuLayer.createChild("CatchMeUpPanel")
+    m.recapPanel.observeField("act", "onRecapAct")
+    m.recapPanel.observeField("closed", "onRecapClosed")
+    m.recapWaiting = recaps.flow.create(recapAbout(), recaps.flow.CATCH_UP, 0, recapNow())
+    recapDraw()
+    m.recapPanel.callFunc("open")
+    if target.settled
+        recapStart()
+    else
+        ' Which version Play starts is still being read (onWatch).
+        loadWatch(target.contentId, false)
+        m.recapWait.control = "start"
+    end if
+end sub
+
+function recapAbout() as Object
+    return { contentId: m.recapFor.contentId, fileId: m.recapFor.fileId, attemptId: "", language: recapLanguage(), movie: m.recapFor.movie }
+end function
+
+' The version is known, or took too long.
+sub recapStart()
+    m.recapWait.control = "stop"
+    if m.recapPanel = invalid or m.recapWaiting = invalid then return
+    m.recapWaiting = invalid
+    recapOpen(recapAbout(), recaps.flow.CATCH_UP, 0)
+end sub
+
+' From updateActions: the version an open panel waits for.
+sub recapVersionRead()
+    if m.recapWaiting = invalid or m.recapFor = invalid then return
+    target = recapTargetNow()
+    if target = invalid or target.contentId <> m.recapFor.contentId or not target.settled then return
+    m.recapFor.fileId = target.fileId
+    m.recapFor.resumeSeconds = target.resumeSeconds
+    m.recapFor.playLabel = target.playLabel
+    recapStart()
+end sub
+
+sub recapDraw()
+    if m.recapPanel = invalid then return
+    flow = m.catchUp.flow
+    if flow = invalid then flow = m.recapWaiting
+    if flow = invalid then return
+    m.recapPanel.view = recaps.view.catchUp(flow, m.recapFor, m.copy, recapNow())
+end sub
+
+sub onRecapAct()
+    if m.recapPanel = invalid then return
+    act = m.recapPanel.act
+    if act.type <> "play"
+        recapAct(act)
+        return
+    end if
+    wanted = m.recapFor.contentId
+    closeRecapPanel(false)
+    if m.target <> invalid and m.target.contentId = wanted
+        play(catalog.action.PLAY)
+    else
+        nav.push(nav.route.PLAYER, { intent: nav.player.intent(wanted, nav.player.RESUME) })
+    end if
+end sub
+
+sub onRecapClosed()
+    closeRecapPanel(true)
+end sub
+
+' The panel goes, and with refocus focus returns to what opened it.
+sub closeRecapPanel(refocus as Boolean)
+    m.recapWait.control = "stop"
+    m.recapWaiting = invalid
+    m.recapChosen = invalid
+    recapClose()
+    panel = m.recapPanel
+    if panel = invalid then return
+    m.recapPanel = invalid
+    m.menuLayer.removeChild(panel)
+    if not refocus then return
+    if m.recapFrom = "card"
+        focusZone("episodes")
+    else
+        focusZone("actions")
+    end if
+end sub
