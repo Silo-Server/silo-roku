@@ -13,10 +13,11 @@ import "pkg:/source/util/values.bs"
 '   - A section is always read first. A recap is asked for (recapRequest,
 '     which may cost the server's owner money) only when that read says none
 '     is stored or being written, only for the section open, and once: a
-'     refusal, a failure, or a writer that went away, this app's or
-'     another's, waits for the viewer, never a timer. What was asked and
-'     refused is kept in ledger, which outlives the surface, so closing and
-'     opening again does not get round a wait the server asked for.
+'     refusal, a failure, a wait the server asked for, a writer that went
+'     away, this app's or another's, or a move of playback waits for the
+'     viewer, never a timer (followWriter). What was asked and refused, and
+'     the server's waits, are kept in ledger, which outlives the surface, so
+'     closing and opening again does not get round them.
 '   - One request at a time. A server's Retry-After is kept.
 '   - A player's request waits for a progress report the server accepted
 '     near the point it names (reported).
@@ -41,10 +42,12 @@ namespace recaps.flow
     const REPORT_WAIT_MS = 20000
 
     ' What the app asked for, for as long as its screen lives: marks, { key:
-    ' { accepted, refused, until } } (markKey), and waitUntil, before which
-    ' the server takes no request of any kind (429, 503).
+    ' { accepted, refused, until, place } } (markKey), with until and place
+    ' (placeOf) for a wait before it is read again; waitUntil, before which
+    ' the server takes no request for a recap (429, 503); and reads, the same
+    ' for each kind of read (endpointOf).
     function newLedger() as Object
-        return { marks: {}, waitUntil: invalid }
+        return { marks: {}, waitUntil: invalid, reads: {} }
     end function
 
     ' about: { contentId, fileId, attemptId ("" on a title page), language
@@ -68,7 +71,12 @@ namespace recaps.flow
             trouble: "", troubleUntil: invalid,
             lastSeasonOpen: false, original: false, originalFailed: false, asWritten: false,
             earlier: invalid, opened: "", rowFocused: false,
-            reportedAt: invalid, reportAskedAt: invalid
+            reportedAt: invalid, reportAskedAt: invalid,
+            ' What each recap's state was last read as since the viewer
+            ' opened the section, and whether what is missing now waits for
+            ' them (followWriter). stale: nothing was read since the viewer
+            ' last opened something, so nothing may be asked for yet.
+            seen: {}, unasked: false, stale: true
         }
         select(state, section, at, now)
         return state
@@ -79,6 +87,12 @@ namespace recaps.flow
     ' Shows section, at the position at for a player. What was read for it
     ' before shows until it is read again.
     sub select(state as Object, section as String, at as Dynamic, now as Dynamic)
+        forgive(state, now)
+        enter(state, section, at, now)
+        state.unasked = false
+    end sub
+
+    sub enter(state as Object, section as String, at as Dynamic, now as Dynamic)
         if state.section <> "" and state.read <> invalid then state.kept[state.section] = { read: state.read, at: state.at }
         point = 0
         if util.isNumber(at) then point = at
@@ -97,7 +111,8 @@ namespace recaps.flow
         state.earlier = invalid
         state.rowFocused = false
         state.reportAskedAt = invalid
-        forgive(state, now)
+        state.seen = {}
+        state.stale = true
         clearTrouble(state)
         state.loadingSince = now
         state.polls = 0
@@ -114,6 +129,8 @@ namespace recaps.flow
     ' Try again: reads, and then asks for what is still missing.
     sub retry(state as Object, now as Dynamic)
         forgive(state, now)
+        state.unasked = false
+        state.stale = true
         clearTrouble(state)
         state.polls = 0
         state.loadingSince = now
@@ -126,13 +143,20 @@ namespace recaps.flow
     end sub
 
     ' Opening a section, or Try again, lets it be asked for again, once a
-    ' wait the server asked for is over.
-    sub forgive(state as Object, now as Dynamic)
+    ' wait the server asked for is over: all of it, or what only names.
+    sub forgive(state as Object, now as Dynamic, only = "" as String)
         for each key in state.ledger.marks.Keys()
             mark = state.ledger.marks[key]
-            if mark.accepted or (mark.until <> invalid and now >= mark.until) then state.ledger.marks.Delete(key)
+            if isNamed(key, only) and (mark.until = invalid or now >= mark.until) then state.ledger.marks.Delete(key)
+        end for
+        for each key in state.seen.Keys()
+            if isNamed(key, only) then state.seen.Delete(key)
         end for
     end sub
+
+    function isNamed(key as String, only as String) as Boolean
+        return only = "" or Instr(1, LCase(key), LCase(only)) > 0
+    end function
 
     ' A recap is one file's, and So far one point's.
     function markKey(state as Object, key as String) as String
@@ -152,7 +176,10 @@ namespace recaps.flow
     sub openLastSeason(state as Object, unfold as Boolean, now as Dynamic)
         if state.lastSeasonOpen = unfold then return
         state.lastSeasonOpen = unfold
-        if unfold then state.due.read = now
+        if not unfold then return
+        forgive(state, now, "|" + recaps.wire.LAST_SEASON)
+        state.stale = true
+        state.due.read = now
     end sub
 
     ' The episodes before Previously on's six, a page at a time.
@@ -180,8 +207,13 @@ namespace recaps.flow
     end sub
 
     ' The title page's episode opened into its longer read, "" for none.
-    sub openEpisode(state as Object, id as String)
+    sub openEpisode(state as Object, id as String, now as Dynamic)
         state.opened = id
+        entry = openedEpisode(state)
+        if entry = invalid or entry.translation = invalid then return
+        ' No read follows, so one asked for or being written keeps its mark.
+        mark = markOf(state, episodeKey(entry))
+        if mark <> invalid and mark.refused then forgive(state, now, "|" + episodeKey(entry))
     end sub
 
     ' Whether focus is on a line of the recap, whose text is then not
@@ -198,7 +230,9 @@ namespace recaps.flow
     ' Playback moved to position: text from beyond it, or an answer on its
     ' way that may hold some, goes at once, and the section is read again for
     ' the new position. So far covers whole points, so a move within one
-    ' changes nothing.
+    ' changes nothing. The viewer opened the section for where playback was:
+    ' a recap missing at the new position waits for Try again, unless what
+    ' they opened was not read yet.
     sub moved(state as Object, position as Dynamic, now as Dynamic)
         if not util.isNumber(position) or position >= state.at then return
         kept = state.kept[SO_FAR]
@@ -212,7 +246,9 @@ namespace recaps.flow
             return
         end if
         state.read = invalid
-        select(state, state.section, position, now)
+        spent = state.unasked or state.seen.Count() > 0
+        enter(state, state.section, position, now)
+        state.unasked = spent
     end sub
 
     ' Where the last of Just said's lines ends.
@@ -239,7 +275,7 @@ namespace recaps.flow
         wake = quietEnd(state, now)
         if state.busy <> invalid then return { type: "wait", at: wake }
         for each op in ["lines", "read"]
-            at = state.due[op]
+            at = dueAt(state, op)
             if at <> invalid
                 if now >= at then return send(state, job(state, op))
                 wake = sooner(wake, at)
@@ -247,9 +283,12 @@ namespace recaps.flow
         end for
         ask = nextAsk(state)
         waits = state.ledger.waitUntil
-        if ask <> invalid and waits <> invalid and now < waits
-            wake = sooner(wake, waits)
-        else if ask <> invalid
+        while ask <> invalid and waits <> invalid and now < waits
+            ' Refused with the one the server answered: Try again shows then.
+            setMark(state, ask.key, { accepted: false, refused: true, until: waits })
+            ask = nextAsk(state)
+        end while
+        if ask <> invalid
             if not needsReport(state, ask) then return send(state, ask)
             if state.reportAskedAt = invalid
                 state.reportAskedAt = now
@@ -263,13 +302,41 @@ namespace recaps.flow
             end if
         end if
         for each op in ["originals", "earlier", "episodes", "episodesOriginal"]
-            at = state.due[op]
+            at = dueAt(state, op)
             if at <> invalid
                 if now >= at then return send(state, job(state, op))
                 wake = sooner(wake, at)
             end if
         end for
         return { type: "wait", at: sooner(wake, retryAt(state, now)) }
+    end function
+
+    ' When a read that is due may go: not before a wait the server asked
+    ' for is over, however the read came to be due.
+    function dueAt(state as Object, op as String) as Dynamic
+        at = state.due[op]
+        if at = invalid then return invalid
+        waits = state.ledger.reads[endpointOf(op)]
+        if waits <> invalid and waits > at then at = waits
+        place = placeOf(state, op)
+        for each key in state.ledger.marks.Keys()
+            mark = state.ledger.marks[key]
+            if mark.accepted and mark.until <> invalid and mark.place = place and mark.until > at then at = mark.until
+        end for
+        return at
+    end function
+
+    function endpointOf(op as String) as String
+        if op = "lines" then return op
+        if op = "read" or op = "originals" then return "read"
+        return "earlier"
+    end function
+
+    ' What a read reads, for the wait of a recap being written: the open
+    ' section's own, or the episodes.
+    function placeOf(state as Object, op as String) as String
+        if op = "read" then return markKey(state, "read|" + kinds(state).Join("|"))
+        return markKey(state, op)
     end function
 
     function send(state as Object, chosen as Object) as Object
@@ -302,7 +369,7 @@ namespace recaps.flow
     ' of the episode opened.
     function nextAsk(state as Object) as Dynamic
         read = latest(state)
-        if read = invalid or state.trouble <> "" or util.isTrue(state.about.holds) then return invalid
+        if read = invalid or state.stale or state.trouble <> "" or util.isTrue(state.about.holds) then return invalid
         for each kind in kinds(state)
             section = sectionIn(read, kind)
             if section <> invalid
@@ -313,10 +380,14 @@ namespace recaps.flow
         end for
         episode = openedEpisode(state)
         if episode <> invalid and not state.asWritten and not state.original and episode.translation <> invalid and episode.translation.state = recaps.wire.NOT_STARTED
-            key = recaps.wire.KIND_EPISODE + "|" + episode.episode.id + "|" + episode.translation.language
+            key = episodeKey(episode)
             if markOf(state, key) = invalid then return askJob(state, recaps.wire.KIND_EPISODE, key, episode.episode.id)
         end if
         return invalid
+    end function
+
+    function episodeKey(entry as Object) as String
+        return recaps.wire.KIND_EPISODE + "|" + entry.episode.id + "|" + entry.translation.language
     end function
 
     function askJob(state as Object, kind as String, key as String, episodeId as String) as Object
@@ -368,6 +439,11 @@ namespace recaps.flow
         state.busy = invalid
         ok = util.isTrue(result.ok)
         op = done.op
+        if not ok and op <> "ask"
+            wait = retryAfterMs(result, 0)
+            if wait > 0 then state.ledger.reads[endpointOf(op)] = now + wait
+            if denied(state, result) then return true
+        end if
         if op = "ask"
             askAnswered(state, done, result, now)
         else if op = "lines"
@@ -395,7 +471,9 @@ namespace recaps.flow
             else if page <> invalid
                 state.episodes = page
                 for each episode in page.episodes
-                    if episode.translation <> invalid and episode.translation.state = recaps.wire.PREPARING then state.due.episodes = now + pollMs(state)
+                    if episode.translation <> invalid
+                        if followWriter(state, episodeKey(episode), episode.translation.state, now) then state.due.episodes = now + pollMs(state)
+                    end if
                 end for
             end if
         end if
@@ -424,6 +502,7 @@ namespace recaps.flow
                 if translation <> invalid and followWriter(state, "translate|" + kind + "|" + translation.language, translation.state, now) then waiting = true
             end if
         end for
+        state.stale = false
         old = invalid
         if state.read <> invalid then old = state.read.soFar
         if state.section = SO_FAR and state.rowFocused and old <> invalid and old.items.Count() > 0 and fresh.soFar <> invalid and fresh.soFar.items.Count() > 0 and fresh.soFar.upTo <> old.upTo
@@ -439,22 +518,36 @@ namespace recaps.flow
     end sub
 
     ' Notes that key is being written, by whoever asked for it, and true
-    ' while it is. Once it was, and is no more, its writer is gone: it waits
-    ' for the viewer, as a refusal does.
+    ' while it is. A recap may be asked for only when the first read after
+    ' the viewer opened it says it is missing. One that goes missing later,
+    ' as when its writer is gone, waits for the viewer, as a refusal does.
     function followWriter(state as Object, key as String, reads as String, now as Dynamic) as Boolean
+        full = markKey(state, key)
+        before = state.seen[full]
+        state.seen[full] = reads
         if reads = recaps.wire.PREPARING
             setMark(state, key, { accepted: true, refused: false, until: invalid })
             return true
         end if
+        if reads <> recaps.wire.NOT_STARTED then return false
         mark = markOf(state, key)
-        if reads = recaps.wire.NOT_STARTED and mark <> invalid and mark.accepted then setMark(state, key, { accepted: false, refused: true, until: now })
+        if mark <> invalid
+            waits = mark.accepted
+        else
+            waits = state.unasked or (before <> invalid and before <> recaps.wire.NOT_STARTED)
+        end if
+        if waits then setMark(state, key, { accepted: false, refused: true, until: now })
         return false
     end function
 
     sub askAnswered(state as Object, done as Object, result as Object, now as Dynamic)
         if util.isTrue(result.ok)
-            setMark(state, done.key, { accepted: true, refused: false, until: invalid })
             again = now + retryAfterMs(result, 0)
+            waits = invalid
+            if again > now then waits = again
+            place = "read"
+            if done.kind = recaps.wire.KIND_EPISODE then place = "episodes"
+            setMark(state, done.key, { accepted: true, refused: false, until: waits, place: placeOf(state, place) })
             if result.status = 202 and again = now then again = now + POLL_MS
             if done.kind = recaps.wire.KIND_EPISODE
                 state.due.episodes = again
@@ -467,20 +560,29 @@ namespace recaps.flow
         ends = now + retryAfterMs(result, 0)
         setMark(state, done.key, { accepted: false, refused: true, until: ends })
         if result.status = 429 or result.status = 503 then state.ledger.waitUntil = ends
+        denied(state, result)
+    end sub
+
+    ' Whether an answer says recaps went off, or the title is no longer this
+    ' viewer's, whatever was asked.
+    function denied(state as Object, result as Object) as Boolean
         if result.status = 403 or result.status = 409
             deny(state, "off")
         else if result.status = 404
             deny(state, "gone")
+        else
+            return false
         end if
-    end sub
+        return true
+    end function
 
-    ' Recaps went off, or the title is no longer this viewer's: nothing read
-    ' of it stays.
+    ' Nothing read of the title stays.
     sub deny(state as Object, trouble as String)
         state.trouble = trouble
         state.read = invalid
         state.held = invalid
         state.originals = invalid
+        state.original = false
         state.said = invalid
         state.episodes = invalid
         state.episodesOriginal = invalid
@@ -532,10 +634,7 @@ namespace recaps.flow
     sub readFailed(state as Object, op as String, result as Object, now as Dynamic)
         status = 0
         if util.isNumber(result.status) then status = result.status
-        if status = 403 or status = 409
-            deny(state, "off")
-            return
-        else if status = 404 or status = 422
+        if status = 422
             deny(state, "gone")
             return
         end if

@@ -2175,7 +2175,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     is stored or being written. After a refusal, a failure, or a writer that
     went away (this Roku's or another client's), no retry is sent until the
     viewer chooses Try again or reopens the section, and never before the
-    server's wait is over; nothing is sent again by a timer. Playing,
+    server's wait is over; nothing is sent again by a timer. The same holds
+    for a recap missing after a move back, or in a later read. Playing,
     pausing, moving focus, and the reads below never ask for a recap. One
     request goes at a time, `Retry-After` is honored, and closing the
     surface ends its requests (`source/recaps/flow.bs`).
@@ -2212,7 +2213,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     again.
   - Seeking back drops So far and Just said entries from beyond the new
     position at once. Another file, attempt, item, or profile drops
-    everything.
+    everything, and so does any read the server refuses with 403, 404, or
+    409.
   - So far names a position near the last progress report the server
     accepted: the player posts one and waits for its answer first.
   - Last season's row, on a season's first episode, stays closed, and its
