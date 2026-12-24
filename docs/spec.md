@@ -2176,8 +2176,9 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     went away (this Roku's or another client's), no retry is sent until the
     viewer chooses Try again or reopens the section, and never before the
     server's wait is over; nothing is sent again by a timer. The same holds
-    when no recap is stored after seeking back, or when a later read finds
-    one missing: it does not ask and shows the failure text with Try again.
+    when a section's first read since opening has already come back and no
+    recap is stored after seeking back, or when a later read finds one
+    missing: it does not ask and shows the failure text with Try again.
     Playing, pausing, moving focus, and the reads below never ask for a
     recap. One request goes at a time, `Retry-After` is honored, and closing
     the surface ends its requests (`source/recaps/flow.bs`).
