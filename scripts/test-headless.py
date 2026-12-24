@@ -64,7 +64,7 @@ SHARDS = [
     ("player-caption-switching", ["player/captionSwitching.spec.bs"]),
     ("core", ["api", "deeplink", "dev", "memory", "nav", "platform"]),
     ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
-    ("detail-tracks", ["views/detailTracks.spec.bs", "auth"]),
+    ("detail-tracks", ["views/detailTracks.spec.bs"]),
     # The remote receiver probes and player prompts share their own heap.
     ("control", ["control", "player/remote.spec.bs"]),
     # The pairing screens and dialogs push the views shard over its heap limit.
@@ -108,6 +108,9 @@ SHARDS = [
     ("recaps-detail", ["recaps/detail.spec.bs"]),
     # Watch Party's room logic (source/watchparty/) and its room Task.
     ("watchparty", ["watchparty"]),
+    # detail-tracks sat at its heap limit with these specs, and Watch
+    # Companion's code on the detail page tipped it over on CI.
+    ("auth", ["auth"]),
 ]
 
 
