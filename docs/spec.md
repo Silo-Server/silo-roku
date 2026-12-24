@@ -2232,10 +2232,13 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     page. At the left the title, "Before you resume S01E04 at 12:46", and
     Resume, which plays what the page's Play would; at the right a timeline,
     oldest episode first, a hollow dot each, ending in a filled one where
-    the viewer stopped. A movie shows So far alone. OK on an episode opens
-    its longer read, and OK on a sentence its subtitle line. Left goes to
-    Resume, Right returns; Back closes the line, the episode, then the
-    panel, onto the More button or the episode card. The request names the
+    the viewer stopped. An episode's summary takes up to three lines; the
+    last row shown takes two or one when three do not fit, rather than
+    hiding the row and leaving an empty space. A movie shows So far alone.
+    OK on an episode opens its longer read, and OK on a sentence its
+    subtitle line. Left goes to Resume, Right returns; Back closes the
+    line, the episode, then the panel, onto the More button or the episode
+    card. The request names the
     episode, never the series, and the version Play would start
     (`title_page=true`).
   - More leaves Catch Me Up out when there is nothing to recap: the page
