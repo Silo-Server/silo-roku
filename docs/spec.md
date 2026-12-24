@@ -2171,9 +2171,10 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   - Spending: a recap may cost the server's owner money, so the app sends
     `POST /api/v2/watch/{id}/companion/recaps` only for a section the viewer
     has open, only after a read of it said none is stored or being written,
-    and once. A refusal, a failure, and a writer that went away wait for Try
-    again, which shows once the server's wait is over; nothing is sent again
-    by a timer. Playing, pausing, moving focus, and the reads below ask for
+    and once. A refusal, a failure, and a writer that went away, this
+    Roku's or another client's, wait for Try again or for the section to be
+    opened again, neither before the server's wait is over; nothing is sent
+    again by a timer. Playing, pausing, moving focus, and the reads below ask for
     nothing. One request goes at a time, `Retry-After` is kept, and closing
     the surface ends its requests (`source/recaps/flow.bs`).
   - The button: Catch Up, a menu button before Playback with a sparkle. Once
@@ -2214,8 +2215,10 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     opens the ones before the recap's six, a page at a time.
   - A recap in another language than the app's shows as written until its
     translation is ready, then "Translated from English" with Show original.
-  - A Watch Party guest reads So far and Just said without a jump or a
-    replay: "Only the host can seek in a Watch Party."
+  - A Watch Party guest the room does not let seek reads So far and Just
+    said without a jump or a replay: "Only the host can seek in a Watch
+    Party." One it does (`self_can_seek`) has both, as with the skip pills,
+    and the reader follows the room as that changes.
   - Catch Me Up, on the title page: a 1456 by 680 panel over the dimmed page.
     At the left the title, "Before you resume S01E04 at 12:46", and Resume,
     which plays what the page's Play would; at the right a timeline, oldest
