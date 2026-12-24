@@ -81,7 +81,7 @@ namespace recaps.flow
             ' episodes. turns counts what they opened, by read, so an answer
             ' to a read sent before is known (isOld).
             seen: {}, unasked: false, stale: true, wanted: "", episodesStale: false, wantedEpisode: "",
-            turns: { read: 0, episodes: 0 }, episodeFailures: 0
+            turns: { read: 0, episodes: 0 }, lastSeasonTurn: 0, episodeFailures: 0
         }
         select(state, section, at, now)
         return state
@@ -183,19 +183,22 @@ namespace recaps.flow
         state.lastSeasonOpen = unfold
         if not unfold then return
         forgive(state, now, "|" + recaps.wire.LAST_SEASON)
-        ' The section's own opening may still wait for its first read.
-        only = recaps.wire.LAST_SEASON
-        if state.stale then only = state.wanted
-        wantRead(state, only)
+        ' A read on its way still answers for the rest, and may be the first
+        ' since the section itself was opened (settle).
+        state.lastSeasonTurn = state.lastSeasonTurn + 1
+        if not state.stale
+            state.stale = true
+            state.wanted = recaps.wire.LAST_SEASON
+        end if
         state.due.read = now
         dropOriginals(state, now)
     end sub
 
-    ' The viewer opened something: only a read sent from now on may say that
-    ' it is missing.
-    sub wantRead(state as Object, only = "" as String)
+    ' The viewer opened a section: only a read sent from now on may say that
+    ' something of it is missing.
+    sub wantRead(state as Object)
         state.stale = true
-        state.wanted = only
+        state.wanted = ""
         state.turns.read = state.turns.read + 1
     end sub
 
@@ -376,6 +379,7 @@ namespace recaps.flow
     function send(state as Object, chosen as Object) as Object
         chosen.gen = state.gen
         chosen.turn = state.turns[chosen.op]
+        chosen.lastSeasonTurn = state.lastSeasonTurn
         state.busy = chosen
         if chosen.op <> "ask" then state.due.Delete(chosen.op)
         return { type: "send", job: chosen }
@@ -481,8 +485,12 @@ namespace recaps.flow
             if wait > 0 then state.ledger.reads[endpointOf(op)] = now + wait
             if denied(state, result) then return true
         end if
-        ' The viewer opened something since: the read that is due answers it.
-        if isOld(state, done) then return true
+        if isOld(state, done)
+            ' The viewer opened something since: the read that is due answers
+            ' it. Text past a resume point that moved back goes already.
+            if ok and op = "read" then trim(state, recaps.wire.readOf(result.body), now)
+            return true
+        end if
         if op = "ask"
             askAnswered(state, done, result, now)
         else if op = "lines"
@@ -490,7 +498,10 @@ namespace recaps.flow
         else if op = "read"
             fresh = invalid
             if ok then fresh = recaps.wire.readOf(result.body)
-            if fresh = invalid then readFailed(state, "read", result, now) else settle(state, fresh, now)
+            if fresh = invalid then readFailed(state, "read", result, now) else settle(state, fresh, done.lastSeasonTurn = state.lastSeasonTurn, now)
+        else if op = "originals" and done.lastSeasonTurn <> state.lastSeasonTurn
+            ' Last season was opened since, which this does not hold.
+            if state.original then state.due.originals = now
         else if op = "originals"
             fresh = invalid
             if ok then fresh = recaps.wire.readOf(result.body)
@@ -532,14 +543,16 @@ namespace recaps.flow
 
     ' A read came: it shows, unless the viewer is on a line of an older So
     ' far, and is read again while anything in it is being written.
-    sub settle(state as Object, fresh as Object, now as Dynamic)
+    ' hasLastSeason: whether it was sent after last season's row was opened;
+    ' one that was not says nothing of it, and the read due does.
+    sub settle(state as Object, fresh as Object, hasLastSeason as Boolean, now as Dynamic)
         clearTrouble(state)
         state.failures = 0
         state.readAt = now
         waiting = false
         for each kind in kinds(state)
             section = sectionIn(fresh, kind)
-            if section <> invalid
+            if section <> invalid and (hasLastSeason or kind <> recaps.wire.LAST_SEASON)
                 translation = section.translation
                 if translation <> invalid and not recaps.wire.draws(translation.language) and not state.asWritten
                     ' The profile reads a language this app cannot draw: the
@@ -548,6 +561,7 @@ namespace recaps.flow
                     state.due.read = now
                     for each read in kinds(state)
                         found = sectionIn(fresh, read)
+                        state.seen[markKey(state, read)] = "none"
                         if found <> invalid then state.seen[markKey(state, read)] = found.state
                     end for
                     return
@@ -558,7 +572,8 @@ namespace recaps.flow
                 if translation <> invalid and followWriter(state, "translate|" + kind + "|" + translation.language, translation.state, true, now) then waiting = true
             end if
         end for
-        state.stale = false
+        state.stale = not hasLastSeason
+        if state.stale then state.wanted = recaps.wire.LAST_SEASON
         old = invalid
         if state.read <> invalid then old = state.read.soFar
         if outline(state, state.read) <> outline(state, fresh) then dropOriginals(state, now)
@@ -571,6 +586,7 @@ namespace recaps.flow
             state.due.read = now + pollMs(state)
             state.polls = state.polls + 1
         end if
+        if state.stale then state.due.read = now
         if state.section = CATCH_UP and state.episodes = invalid and fresh.previously <> invalid and fresh.previously.state = recaps.wire.READY then state.due.episodes = now
     end sub
 
@@ -608,6 +624,14 @@ namespace recaps.flow
         if read = invalid or read.soFar = invalid or read.soFar.upTo = invalid then return -1
         return read.soFar.upTo
     end function
+
+    ' Drops So far's text past where fresh, a read not otherwise used, ends.
+    sub trim(state as Object, fresh as Dynamic, now as Dynamic)
+        if fresh = invalid or state.read = invalid or upToIn(fresh) >= upToIn(state.read) then return
+        state.read.soFar = fresh.soFar
+        state.held = invalid
+        dropOriginals(state, now)
+    end sub
 
     ' What a read holds, to tell whether the same recaps as written still
     ' match it.
@@ -755,9 +779,11 @@ namespace recaps.flow
         state.trouble = "failed"
         state.troubleUntil = now + wait
         ' Nobody follows a translation any more either.
-        for each kind in kinds(state)
-            section = sectionIn(state.read, kind)
-            if section <> invalid and section.translation <> invalid and section.translation.state = recaps.wire.PREPARING then section.translation.state = recaps.wire.FAILED
+        for each read in [state.read, state.held]
+            for each kind in kinds(state)
+                section = sectionIn(read, kind)
+                if section <> invalid and section.translation <> invalid and section.translation.state <> recaps.wire.READY then section.translation.state = recaps.wire.FAILED
+            end for
         end for
     end sub
 
