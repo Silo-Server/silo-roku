@@ -178,7 +178,7 @@ Personal lists:
   or the episode Play plays watched or unwatched;
 - Options (*) on a list page's card removes it from that list, or its
   watches from History; Options (*) on a series page's episode card opens
-  its menu, Catch Me Up and the watched mark;
+  its menu with Catch Me Up and the watched mark;
 - Catch Me Up, a recap of the story up to where the viewer stopped, from
   More and an episode card's menu, when the server offers recaps
   (`GET /api/v2/capabilities/watch-companion`, section 5.7).
@@ -200,9 +200,9 @@ Play:
   providers searched for the playing file in a language the viewer picks,
   and the result chosen downloaded and turned on, when the server offers
   it (`GET /api/v2/subtitles/providers/status`, section 5.7);
-- Catch Up in the player: a recap of earlier episodes, of the video so far,
-  and the last lines said, when the server and the library offer them
-  (Watch Companion, section 5.7);
+- Catch Up in the player: recaps of earlier episodes and the video so far,
+  and the last lines said, when the server and the library offer them (Watch
+  Companion, section 5.7);
 - Skip Intro, Skip Recap, and Skip Credits using server markers, with the
   profile's recap and credits auto-skip (`playback.auto_skip_recap`,
   `playback.auto_skip_credits`);
@@ -1670,12 +1670,13 @@ their existing HD/FHD assets.
   - The episode rail is one row across adjacent seasons. The pill follows
     focus across a season boundary; a pill moves the row to its season.
   - Options (*) on a focused episode opens its menu, the card menu's popover
-    (section 5.3) under the episode's title: Catch Me Up, then Mark as
-    Watched or Mark as Unwatched. It opens at once and waits for no read.
-    Catch Me Up is left out when the server offers no recaps, for a special,
-    for the first episode of the first season until it is started, and once
-    a read said the library's recaps are off; the watched mark is always
-    there. On a missing episode Options keeps its own action, below.
+    (section 5.3) with the episode's title as its header: Catch Me Up, then
+    Mark as Watched or Mark as Unwatched. It opens at once and waits for no
+    read. Catch Me Up is left out when the server offers no recaps, for a
+    special, for the first episode of the first season until it is started,
+    and once a read reports the library's recaps are off; the watched mark
+    is always there. On a missing episode Options keeps its own action,
+    below.
   - After `GET /api/v2/capabilities/unavailable-episodes` grants access, read
     `GET /api/v2/catalog/items/{seasonId}/unavailable-episodes` for each
     loaded season. Hide gaps on older servers and when the feature is off.
@@ -2166,68 +2167,73 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     on (section 5.9).
 - **Watch Companion.** Recaps written by the server's AI from subtitles, and
   the last lines said (silo-server `docs/playback-api.md`, "Watch
-  Companion"). Nothing shows, and no space is kept, on a server without it
-  or for a library whose owner has not turned it on.
+  Companion"). Nothing shows, and no space is kept, on a server without it.
+  For a library whose owner has not turned recaps on, only Just said shows.
   - Spending: a recap may cost the server's owner money, so the app sends
-    `POST /api/v2/watch/{id}/companion/recaps` only for a section the viewer
-    has open, only after a read of it said none is stored or being written,
-    and once. A refusal, a failure, and a writer that went away, this
-    Roku's or another client's, wait for Try again or for the section to be
-    opened again, neither before the server's wait is over; nothing is sent
-    again by a timer. Playing, pausing, moving focus, and the reads below ask for
-    nothing. One request goes at a time, `Retry-After` is kept, and closing
-    the surface ends its requests (`source/recaps/flow.bs`).
-  - The button: Catch Up, a menu button before Playback with a sparkle. Once
-    the title plays, the player reads the capability and this file's
-    `GET /api/v2/watch/{id}/companion`, both free. With recaps off, a
+    `POST /api/v2/watch/{id}/companion/recaps` only once, only for a section
+    the viewer has open, and only after a read of that section reports none
+    is stored or being written. After a refusal, a failure, or a writer that
+    went away (this Roku's or another client's), no retry is sent until the
+    viewer chooses Try again or reopens the section, and never before the
+    server's wait is over; nothing is sent again by a timer. Playing,
+    pausing, moving focus, and the reads below never ask for a recap. One
+    request goes at a time, `Retry-After` is honored, and closing the
+    surface ends its requests (`source/recaps/flow.bs`).
+  - The button: Catch Up, a menu button with a sparkle, placed before
+    Playback. Once the title plays, the player reads the capability and this
+    file's `GET /api/v2/watch/{id}/companion`, both free. With recaps off, a
     version with text subtitles still gets the button, named Just said with
-    a speech bubble. When the row runs out of room in a long language, the
-    menu buttons lose their glyphs, then their names.
+    a speech bubble. When the row runs out of room in a language with long
+    labels, the menu buttons lose their glyphs, then their names.
   - The reader: the button's menu, a 1040 px panel from y 88 to 764 at the
-    menus' right edge. Section pills at the top left, Previously on (not for
+    menus' right edge. Section pills at the top left: Previously on (not for
     a movie), So far, and Just said; what the section covers at the right
-    ("Season 1 · Episodes 1–3"); the text in 26 px, 35 px a line, each row as
-    tall as its text, with its episode and time in a column at the left; and
-    at the foot "AI summary of subtitles. Select a line to check it."
+    ("Season 1 · Episodes 1–3"); the text in 26 px, 35 px a line, each row
+    as tall as its text, with its episode and time in a column at the left;
+    and at the foot "AI summary of subtitles. Select a line to check it."
   - It opens on Previously on before 2:00 of an episode with earlier ones
     (a later season's first episode counts, for last season), on So far when
     paused at 2:00 or later, and else on Just said.
-  - Opening pauses a film that plays, and closing plays it on, unless the
-    viewer, a phone, voice, Up Next, an error, or the session's end acted on
-    playback meanwhile. It never pauses a Watch Party or a Remote group.
+  - Opening pauses playback if it is playing, and closing resumes it, unless
+    the viewer, a phone, voice, Up Next, an error, or the session's end
+    acted on playback meanwhile. It never pauses a Watch Party or a Remote
+    group.
   - Keys: Left and Right move along the pills without loading, OK loads one,
     Down enters the rows, and Up from the first returns to the pills. OK on
-    Previously on or So far opens the subtitle line inside the row; on So far
-    focus is then on Jump to 11:52, and OK jumps. OK on Just said plays from
-    a second before the line. Both close the reader and play. Back closes
-    the open line, then a page of older episodes, then the reader, onto its
-    button.
+    a row in Previously on or So far opens the subtitle line inside the row;
+    on So far focus is then on Jump to 11:52, and OK jumps. OK on a row in
+    Just said plays from a second before the line. Both close the reader and
+    play. Back closes the open line, then a page of older episodes, then the
+    reader, onto its button.
   - Focus moves to the text by itself only when it comes without a wait and
     no key was pressed: to the first row, or on Just said to the newest
-    line. An answer never replaces a So far the viewer is reading: the newer
-    one shows once focus leaves the text or the section is chosen again.
-  - A move back drops So far and Just said from beyond the new position at
-    once. Another file, attempt, item, or profile drops everything.
-  - So far names the position the server last accepted a progress report
-    near: the player posts one and waits for its answer first.
+    line. An answer never replaces a So far recap the viewer is reading: the
+    newer one shows once focus leaves the text or the section is chosen
+    again.
+  - Seeking back drops So far and Just said entries from beyond the new
+    position at once. Another file, attempt, item, or profile drops
+    everything.
+  - So far names a position near the last progress report the server
+    accepted: the player posts one and waits for its answer first.
   - Last season's row, on a season's first episode, stays closed, and its
     text is neither read nor asked for until it is opened. Earlier episodes
-    opens the ones before the recap's six, a page at a time.
-  - A recap in another language than the app's shows as written until its
+    opens the episodes before the six in the recap, a page at a time.
+  - A recap in a language other than the app's shows as written until its
     translation is ready, then "Translated from English" with Show original.
   - A Watch Party guest the room does not let seek reads So far and Just
     said without a jump or a replay: "Only the host can seek in a Watch
     Party." One it does (`self_can_seek`) has both, as with the skip pills,
     and the reader follows the room as that changes.
-  - Catch Me Up, on the title page: a 1456 by 680 panel over the dimmed page.
-    At the left the title, "Before you resume S01E04 at 12:46", and Resume,
-    which plays what the page's Play would; at the right a timeline, oldest
-    episode first, a hollow dot each, ending in a filled one where the viewer
-    stopped. A movie shows So far alone. OK on an episode opens its longer
-    read, and OK on a sentence its subtitle line. Left goes to Resume, Right
-    returns; Back closes the line, the episode, then the panel, onto the
-    More button or the episode card. It names the episode, never the series,
-    and the version Play would start (`title_page=true`).
+  - Catch Me Up, on the title page: a 1456 by 680 panel over the dimmed
+    page. At the left the title, "Before you resume S01E04 at 12:46", and
+    Resume, which plays what the page's Play would; at the right a timeline,
+    oldest episode first, a hollow dot each, ending in a filled one where
+    the viewer stopped. A movie shows So far alone. OK on an episode opens
+    its longer read, and OK on a sentence its subtitle line. Left goes to
+    Resume, Right returns; Back closes the line, the episode, then the
+    panel, onto the More button or the episode card. The request names the
+    episode, never the series, and the version Play would start
+    (`title_page=true`).
   - More leaves Catch Me Up out when there is nothing to recap: the page
     reads its target's recaps once the action row has focus and the version
     is known. Until that answers it decides as an episode card's menu does.
@@ -2999,7 +3005,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Watch Companion's panels may use the system's glass and shadow | Opaque panels with a 1 px outline, and no shadow | Roku has no live blur, and text over a moving picture needs a still ground |
 | Watch Companion scrolls its text smoothly, and a row grows as its subtitle line opens | The list moves by whole rows and draws at once; eight or fewer reused rows are measured in the applied font (`components/views/RecapList`) | Each step redraws only the rows on screen, over a playing video on a 512 MB device |
 | Watch Companion shows a recap in the profile's app language | A profile whose app language Roku cannot draw or lay out (Arabic, Hebrew, Hindi, Japanese, Chinese, Korean and others, `recaps.wire.UNDRAWN`) sees the recap as written, and no translation is asked for. A recap written in such a language draws as boxes, as titles do | The packaged fonts lack those scripts, and Roku has no right-to-left layout (above); asking would spend the server owner's money on text nobody can read |
-| Catch Me Up names an episode of a show numbered by date by its air date | By its season and episode number, "S01E04" | The Roku app has no episode labels anywhere yet |
+| Catch Me Up names a date-numbered show's episode by its air date | By its season and episode number, "S01E04" | The Roku app has no episode labels anywhere yet |
 | More also offers Find Trailers and Watch Party where they apply | Shuffle, Show Series Info while the hero describes an episode, Favorites, the watched rows, Translate Description while the page offers it (section 5.6), and Watch Party where it applies ([`watch-party.md`](watch-party.md) section 4.1) | Scope (sections 3.3 and 3.4); Find Trailers (`POST /api/v2/catalog/items/{id}/trailers/refresh`, offered by `GET /api/v2/capabilities/trailers`) fetches remote videos, which Roku leaves out (next row) |
 | A box set card draws two sleeves peeking above its poster and a watched-progress bar along its foot | The poster with the BOX SET and film count pills, and "5 / 8 watched" in its caption | Roku cards draw no art outside their frame, and poster cards have no progress bar (5.5); the caption carries the count |
 | Search asks for five box sets and lays them out in the six-column grid above the titles, which scroll with them | Four, one row of the search grid's four columns; the row makes way while focus is in the titles | Search's results column holds two poster rows (section 5.6); scrolling the column would put a partial row under the filter |
@@ -3740,7 +3746,7 @@ The first release consumes:
 - `GET /api/v2/capabilities/watch-companion` for whether the server offers
   Watch Companion; `GET /api/v2/watch/{id}/companion`,
   `GET /api/v2/watch/{id}/companion/earlier`, and
-  `GET /api/v2/watch/{id}/dialogue/lines`, which start nothing; and
+  `GET /api/v2/watch/{id}/dialogue/lines`, which start no recap; and
   `POST /api/v2/watch/{id}/companion/recaps`, which asks for a recap or its
   translation (section 5.7);
 - `GET /api/v2/capabilities/metadata-ai` for whether and how descriptions
