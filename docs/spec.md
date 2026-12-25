@@ -2193,9 +2193,11 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   - The reader: the button's menu, a 1040 px panel from y 88 to 764 at the
     menus' right edge. Section pills at the top left: Previously on (not for
     a movie), So far, and Just said; what the section covers at the right
-    ("Season 1 · Episodes 1–3"); the text in 26 px, 35 px a line, each row
-    as tall as its text, with its episode and time in a column at the left;
-    and at the foot "AI summary of subtitles. Select a line to check it."
+    ("Season 1 · Episodes 1–3"), or on the line below the pills when long
+    section names leave too little room; the text in 26 px, 35 px a line,
+    each row as tall as its text, with its episode and time in a column at
+    the left; and at the foot "AI summary of subtitles. Select a line to
+    check it."
   - It opens on Previously on before 2:00 of an episode with earlier ones
     (a later season's first episode counts, for last season), on So far when
     paused at 2:00 or later, and else on Just said.
@@ -2232,9 +2234,10 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     and the reader follows the room as that changes.
   - Catch Me Up, on the title page: a 1456 by 680 panel over the dimmed
     page. At the left the title, "Before you resume S01E04 at 12:46", and
-    Resume, which plays what the page's Play would; at the right a timeline,
-    oldest episode first, a hollow dot each, ending in a filled one where
-    the viewer stopped. An episode's summary takes up to three lines; the
+    Resume, which plays what the page's Play would and drops its play icon
+    when a long label needs the room; at the right a timeline, oldest
+    episode first, a hollow dot each, ending in a filled one where the
+    viewer stopped. An episode's summary takes up to three lines; the
     last row shown takes two or one when three do not fit, rather than
     hiding the row and leaving an empty space. A movie shows So far alone.
     OK on an episode opens its longer read, and OK on a sentence its
