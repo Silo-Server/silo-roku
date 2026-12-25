@@ -2178,10 +2178,12 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     server's wait is over; nothing is sent again by a timer. The same holds
     when a section's first read since opening has already come back and no
     recap is stored after seeking back, or when a later read finds one
-    missing: it does not ask and shows the failure text with Try again.
-    Playing, pausing, moving focus, and the reads below never ask for a
-    recap. One request goes at a time, `Retry-After` is honored, and closing
-    the surface ends its requests (`source/recaps/flow.bs`).
+    missing: it does not ask and shows the failure text with Try again. A
+    recap that first appears in a later read is not translated until the
+    viewer reopens the section. Playing, pausing, moving focus, and the
+    reads below never ask for a recap. One request goes at a time,
+    `Retry-After` is honored, and closing the surface ends its requests
+    (`source/recaps/flow.bs`).
   - The button: Catch Up, a menu button with a sparkle, placed before
     Playback. Once the title plays, the player reads the capability and this
     file's `GET /api/v2/watch/{id}/companion`, both free. With recaps off, a
