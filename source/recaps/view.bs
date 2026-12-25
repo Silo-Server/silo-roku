@@ -1,0 +1,654 @@
+import "pkg:/source/catalog/cards.bs"
+import "pkg:/source/catalog/pickers.bs"
+import "pkg:/source/playback/media.bs"
+import "pkg:/source/recaps/flow.bs"
+import "pkg:/source/recaps/wire.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' What Watch Companion shows (spec section 5.7): the player's reader
+' (reader) and the title page's Catch Me Up (catchUp), from a
+' recaps.flow state and the strings table. Pure; RecapReader and
+' CatchMeUpPanel draw it.
+'
+' Both give rows, in order, each { key, kind, ... }:
+'   "line": one sentence. text, meta (the episode and time at its left, or
+'     ""), note (a small line under it, or ""), quote { caption, text } or
+'     invalid, the subtitle line OK shows, jump { label, seconds } or
+'     invalid, the pill under an open quote, replay seconds or invalid,
+'     which OK plays from at once.
+'   "stop": an episode on the title page's timeline. heading, text, current
+'     (its dot is filled), act or invalid.
+'   "wait": as a stop, for text being written; it takes no focus.
+'   "action": label, trailing, act, what OK asks for: { type, on }.
+' and notice, { icon, title, help, retry } or invalid, in place of rows,
+' and status, a line above them, or "". speech is the audio guide's text.
+namespace recaps.view
+    const ICON_WAIT = "wait"
+    const ICON_NONE = ""
+
+    ' What a row or notice asks its owner for.
+    const ACT_RETRY = "retry"
+    const ACT_ORIGINAL = "original"
+    const ACT_EARLIER = "earlier"
+    const ACT_RECAP = "recap"
+    const ACT_LAST_SEASON = "lastSeason"
+    const ACT_EPISODE = "episode"
+    ' The title page's stop for the episode the viewer stopped in.
+    const CURRENT = "current"
+
+    ' --- The player's reader ----------------------------------------------------------
+
+    ' seat: { recaps, movie, split, canSeek }. Gives { section, pills: [{
+    ' id, label }], scope, status, rows, notice, footer }.
+    function reader(state as Object, seat as Object, copy as Object, now as Dynamic) as Object
+        out = page()
+        out.section = state.section
+        out.pills = []
+        for each id in recaps.flow.sections(util.isTrue(seat.recaps), util.isTrue(seat.movie))
+            out.pills.Push({ id: id, label: words(copy, "tabs." + id) })
+        end for
+        if state.section = recaps.flow.JUST_SAID
+            justSaid(out, state, seat, copy, now)
+        else if state.section = recaps.flow.SO_FAR
+            soFar(out, state, seat, copy, now)
+        else if state.earlier <> invalid
+            earlierPage(out, state, copy)
+        else
+            previously(out, state, copy, now)
+        end if
+        return out
+    end function
+
+    function page() as Object
+        return { section: "", scope: "", status: "", rows: [], notice: invalid, footer: "" }
+    end function
+
+    sub justSaid(out as Object, state as Object, seat as Object, copy as Object, now as Dynamic)
+        said = state.said
+        time = playback.media.clock(state.at)
+        out.scope = words(copy, "justSaid.scope", { time: time })
+        if said = invalid
+            if now - state.loadingSince >= recaps.flow.QUIET_MS then out.notice = notice(ICON_WAIT, words(copy, "justSaid.preparing"))
+            return
+        end if
+        if said.state = recaps.wire.PREPARING
+            out.notice = notice(ICON_WAIT, words(copy, "justSaid.preparing"))
+        else if said.state = "no_subtitles"
+            out.notice = notice(ICON_NONE, words(copy, "justSaid.noSubtitles"))
+        else if said.state <> recaps.wire.READY
+            out.notice = notice(ICON_NONE, words(copy, "justSaid.failed"))
+        else if said.lines.Count() = 0
+            out.notice = notice(ICON_NONE, words(copy, "justSaid.empty"))
+        else
+            if said.fallback and said.language <> "" then out.scope = words(copy, "justSaid.scopeFallback", { time: time, language: catalog.pickers.languageName(said.language, copy) })
+            plays = util.isTrue(seat.canSeek)
+            out.footer = words(copy, "justSaid.guestNote")
+            if plays then out.footer = words(copy, "justSaid.hint")
+            for i = 0 to said.lines.Count() - 1
+                line = said.lines[i]
+                at = playback.media.clock(line.start)
+                row = lineRow("said" + i.ToStr(), quoted(line.text), at)
+                if plays
+                    row.replay = replayFrom(line.start)
+                    row.speech = words(copy, "justSaid.replayAria", { time: at, line: line.text })
+                end if
+                out.rows.Push(row)
+            end for
+        end if
+    end sub
+
+    ' A replay starts a second before its line, so its first word is whole.
+    function replayFrom(seconds as Dynamic) as Dynamic
+        if seconds <= 1 then return 0
+        return seconds - 1
+    end function
+
+    sub soFar(out as Object, state as Object, seat as Object, copy as Object, now as Dynamic)
+        if state.trouble = "early"
+            out.notice = notice(ICON_NONE, words(copy, "soFar.tooEarly"))
+            return
+        end if
+        standing = recaps.flow.standing(state, recaps.wire.SO_FAR, now)
+        section = recaps.flow.sectionIn(recaps.flow.shown(state), recaps.wire.SO_FAR)
+        guest = not util.isTrue(seat.canSeek)
+        scopeKey = "soFar.scopeEpisode"
+        if util.isTrue(seat.movie) then scopeKey = "soFar.scopeMovie"
+        if util.isTrue(seat.movie) and util.isTrue(seat.split) then scopeKey = "soFar.scopePart"
+        out.footer = words(copy, "footer.plain")
+        if section = invalid or section.items.Count() = 0
+            out.scope = words(copy, scopeKey, { time: playback.media.clock(recaps.wire.pointOf(state.at)) })
+            out.notice = noticeOf(state, recaps.wire.SO_FAR, standing, copy, now)
+            if standing <> recaps.wire.PREPARING and standing <> "loading"
+                out.footer = ""
+                out.scope = ""
+            end if
+            return
+        end if
+        upTo = section.upTo
+        if upTo = invalid then upTo = recaps.wire.pointOf(state.at)
+        out.scope = words(copy, scopeKey, { time: playback.media.clock(upTo) })
+        if state.held <> invalid
+            ' The newer one is in, and shows once focus leaves this text.
+            out.status = ""
+        else if standing = recaps.wire.PREPARING
+            out.status = words(copy, "soFar.writingUpTo", { time: playback.media.clock(recaps.wire.pointOf(state.at)) })
+        else if standing = recaps.wire.FAILED
+            out.status = words(copy, "state.failed")
+        end if
+        for i = 0 to section.items.Count() - 1
+            item = section.items[i]
+            row = lineRow("sofar" + i.ToStr(), item.text, "")
+            if item.line <> invalid
+                at = playback.media.clock(item.line.start)
+                row.meta = at
+                row.speech = at + ". " + item.text
+                ' Without the right to seek, the events are text alone.
+                if not guest
+                    row.quote = { caption: "", text: quoted(item.line.text) }
+                    row.jump = { label: words(copy, "soFar.jump", { time: at }), seconds: item.line.start }
+                end if
+            end if
+            out.rows.Push(row)
+        end for
+        if standing = recaps.wire.FAILED and mayRetry(state, recaps.wire.SO_FAR, now) then out.rows.Push(actionRow("retry", i18n.lookup(copy, "common.tryAgain"), "", { type: ACT_RETRY }))
+        translationRow(out, state, recaps.wire.SO_FAR, copy)
+        out.footer = words(copy, "footer.checkLine")
+        if guest then out.footer = words(copy, "footer.plain") + " " + words(copy, "justSaid.guestNote")
+    end sub
+
+    sub previously(out as Object, state as Object, copy as Object, now as Dynamic)
+        read = recaps.flow.shown(state)
+        standing = recaps.flow.standing(state, recaps.wire.PREVIOUSLY, now)
+        section = recaps.flow.sectionIn(read, recaps.wire.PREVIOUSLY)
+        out.footer = words(copy, "footer.plain")
+        if standing = recaps.wire.READY and section.items.Count() > 0
+            out.scope = scopeOf(section.items, copy)
+            out.footer = words(copy, "footer.checkLine")
+            for i = 0 to section.items.Count() - 1
+                out.rows.Push(bulletRow("bullet" + i.ToStr(), section.items[i], false, copy))
+            end for
+            translationRow(out, state, recaps.wire.PREVIOUSLY, copy)
+        end if
+        if read <> invalid and read.earlierAvailable then out.rows.Push(actionRow("earlier", words(copy, "previously.earlierButton"), "", { type: ACT_EARLIER }))
+        if read <> invalid and recaps.wire.hasRecap(read.lastSeason) then lastSeason(out, state, read.lastSeason, copy, now)
+        if standing <> recaps.wire.READY and (out.rows.Count() = 0 or standing = recaps.wire.PREPARING or standing = "loading" or standing = recaps.wire.FAILED)
+            ' Rows below a recap still being written wait with it.
+            out.rows = []
+            out.notice = noticeOf(state, recaps.wire.PREVIOUSLY, standing, copy, now)
+            if standing <> recaps.wire.PREPARING and standing <> "loading" then out.footer = ""
+        else if out.rows.Count() > 0 and standing <> recaps.wire.READY and not (state.lastSeasonOpen and read.lastSeason.state = recaps.wire.READY)
+            out.footer = ""
+        end if
+    end sub
+
+    ' Last season's closed row, which opens into its bullets.
+    sub lastSeason(out as Object, state as Object, section as Object, copy as Object, now as Dynamic)
+        out.rows.Push(lastSeasonRow(state, section, copy))
+        if not state.lastSeasonOpen then return
+        standing = recaps.flow.standing(state, recaps.wire.LAST_SEASON, now)
+        if standing = recaps.wire.READY and section.items.Count() > 0
+            for i = 0 to section.items.Count() - 1
+                out.rows.Push(bulletRow("last" + i.ToStr(), section.items[i], true, copy))
+            end for
+            translationRow(out, state, recaps.wire.LAST_SEASON, copy)
+            out.footer = words(copy, "footer.checkLine")
+        else if standing = recaps.wire.FAILED
+            out.rows.Push(waitRow("lastFailed", "", words(copy, "state.failed"), ""))
+            if mayRetry(state, recaps.wire.LAST_SEASON, now) then out.rows.Push(actionRow("retry", i18n.lookup(copy, "common.tryAgain"), "", { type: ACT_RETRY }))
+        else if standing = recaps.wire.OFF
+            out.rows.Push(waitRow("lastOff", "", words(copy, "state.off"), ""))
+        else
+            out.rows.Push(waitRow("lastWait", "", words(copy, "state.preparingLastSeason"), words(copy, "state.preparingHelp")))
+        end if
+    end sub
+
+    function lastSeasonRow(state as Object, section as Object, copy as Object) as Object
+        label = words(copy, "lastSeason.title")
+        trailing = ""
+        if section.range <> invalid
+            label = i18n.format(i18n.lookup(copy, "detail.season"), { number: Int(section.range.season) })
+            count = Int(section.range.last) - Int(section.range.first) + 1
+            key = "watchCompanion.lastSeason.collapsedMeta"
+            if state.lastSeasonOpen then key = "watchCompanion.lastSeason.expandedMeta"
+            trailing = i18n.pluralIn(copy, key, count)
+        end if
+        return actionRow("lastSeason", label, trailing, { type: ACT_LAST_SEASON, on: not state.lastSeasonOpen })
+    end function
+
+    ' A page of older episodes, with Back to recap above and the next page
+    ' below.
+    sub earlierPage(out as Object, state as Object, copy as Object)
+        back = actionRow("recap", words(copy, "previously.backToRecap"), "", { type: ACT_RECAP })
+        found = state.earlier.page
+        if found = invalid
+            out.rows.Push(back)
+            if state.earlier.failed
+                out.rows.Push(waitRow("earlierFailed", "", words(copy, "previously.earlierFailed"), ""))
+                out.rows.Push(actionRow("retryEarlier", i18n.lookup(copy, "common.tryAgain"), "", { type: ACT_EARLIER, cursor: state.earlier.cursor }))
+            else
+                out.rows.Push(waitRow("earlierWait", "", words(copy, "previously.earlierLoading"), ""))
+            end if
+            return
+        end if
+        first = 0
+        last = 0
+        for each entry in found.episodes
+            number = entry.episode.number
+            if first = 0 or number < first then first = number
+            if number > last then last = number
+            items = entry.items
+            if items.Count() = 0 and entry.synopsis <> "" then items = [{ text: entry.synopsis, episode: entry.episode, line: invalid }]
+            for i = 0 to items.Count() - 1
+                out.rows.Push(bulletRow(entry.episode.id + "|" + i.ToStr(), items[i], false, copy))
+            end for
+        end for
+        if out.rows.Count() = 0
+            out.rows.Push(waitRow("earlierEmpty", "", words(copy, "previously.earlierEmpty"), ""))
+        else
+            out.scope = words(copy, "previously.earlierScopeRange", { first: first, last: last })
+            if first = last then out.scope = words(copy, "previously.earlierScopeEpisode", { episode: first })
+            out.footer = words(copy, "footer.checkLine")
+        end if
+        if found.cursor <> "" then out.rows.Push(actionRow("earlier", words(copy, "previously.earlierButton"), "", { type: ACT_EARLIER, cursor: found.cursor }))
+        out.rows.Push(back)
+    end sub
+
+    ' "Season 1 · Episodes 1–3", from the episodes the bullets name.
+    function scopeOf(items as Object, copy as Object) as String
+        season = 0
+        first = 0
+        last = 0
+        for each item in items
+            if item.episode <> invalid
+                season = item.episode.season
+                number = item.episode.number
+                if first = 0 or number < first then first = number
+                if number > last then last = number
+            end if
+        end for
+        if first = 0 then return ""
+        if first = last then return words(copy, "previously.scopeEpisode", { season: season, episode: first })
+        return words(copy, "previously.scopeRange", { season: season, first: first, last: last })
+    end function
+
+    ' A bullet of an earlier episode: its subtitle line opens under it, and
+    ' one that rests on the episode's description says so.
+    function bulletRow(key as String, item as Object, namesSeason as Boolean, copy as Object) as Object
+        row = lineRow(key, item.text, "")
+        episode = item.episode
+        if item.line = invalid
+            if episode <> invalid
+                row.meta = i18n.format(i18n.lookup(copy, "detail.episodePartCode"), { episode: episode.number })
+                if namesSeason then row.meta = i18n.format(i18n.lookup(copy, "catalog.episodeCaption"), { season: episode.season, episode: episode.number })
+            end if
+            row.note = words(copy, "bullet.episodeDescription")
+        else
+            time = playback.media.clock(item.line.start)
+            caption = time
+            row.meta = time
+            if episode <> invalid
+                values = { season: episode.season, episode: episode.number, time: time }
+                suffix = ["episodeTime", "citedLine"]
+                if namesSeason then suffix = ["seasonEpisodeTime", "citedLineSeason"]
+                row.meta = words(copy, "bullet." + suffix[0], values)
+                caption = words(copy, "bullet." + suffix[1], values)
+            end if
+            row.quote = { caption: caption, text: quoted(item.line.text) }
+        end if
+        row.speech = row.text
+        if row.meta <> "" then row.speech = row.meta + ". " + row.text
+        if row.note <> "" then row.speech = row.speech + " " + row.note
+        return row
+    end function
+
+    ' --- The title page's Catch Me Up ---------------------------------------------------
+
+    ' seat: what Play would start, { movie, split, season, episode, title,
+    ' resumeSeconds, playLabel }. Gives { title, subtitle, playLabel,
+    ' footer, heading (over the rows, "" on the timeline), timeline (the
+    ' rows are stops), status, rows, notice }.
+    function catchUp(state as Object, seat as Object, copy as Object, now as Dynamic) as Object
+        out = page()
+        out.title = words(copy, "catchMeUp.action")
+        out.subtitle = subtitleOf(state, seat, copy)
+        out.playLabel = seat.playLabel
+        out.heading = ""
+        out.timeline = false
+        read = recaps.flow.shown(state)
+        if state.opened <> "" and read <> invalid
+            episodePage(out, state, seat, copy)
+            return out
+        end if
+        if util.isTrue(seat.movie)
+            moviePage(out, state, seat, copy, now)
+        else
+            timelinePage(out, state, seat, copy, now)
+        end if
+        return out
+    end function
+
+    ' "Before you resume S01E04 at 12:46", or "Before S01E04 · Night Watch"
+    ' for an episode not started; a movie not started has none.
+    function subtitleOf(state as Object, seat as Object, copy as Object) as String
+        resume = seat.resumeSeconds
+        if state.read <> invalid and state.read.target <> invalid then resume = state.read.target.resumeSeconds
+        time = playback.media.clock(resume)
+        if util.isTrue(seat.movie)
+            if resume <= 0 then return ""
+            return words(copy, "catchMeUp.subtitleResumeMovie", { time: time })
+        end if
+        code = episodeCode(seat, copy)
+        if resume > 0 then return words(copy, "catchMeUp.subtitleResumeEpisode", { code: code, time: time })
+        if util.text(seat.title) = "" then return words(copy, "catchMeUp.subtitleEpisode", { code: code })
+        return words(copy, "catchMeUp.subtitleEpisodeWithTitle", { code: code, title: seat.title })
+    end function
+
+    ' "S01E04", for { season, episode or number }.
+    function episodeCode(episode as Object, copy as Object) as String
+        number = episode.episode
+        if not util.isNumber(number) then number = episode.number
+        return i18n.format(i18n.lookup(copy, "catalog.episodeTag"), { season: catalog.cards.padded(episode.season), episode: catalog.cards.padded(number) })
+    end function
+
+    ' A movie is what happened up to where the viewer stopped.
+    sub moviePage(out as Object, state as Object, seat as Object, copy as Object, now as Dynamic)
+        section = recaps.flow.sectionIn(recaps.flow.shown(state), recaps.wire.SO_FAR)
+        standing = recaps.flow.standing(state, recaps.wire.SO_FAR, now)
+        if section = invalid or section.items.Count() = 0
+            if standing = "" then standing = recaps.wire.EMPTY
+            out.notice = noticeOf(state, recaps.wire.SO_FAR, standing, copy, now)
+            return
+        end if
+        out.footer = words(copy, "footer.plain")
+        out.heading = currentHeading(section, seat, copy)
+        out.status = soFarStatus(state, standing, copy)
+        sentences(out, section.items, invalid, copy)
+        if standing = recaps.wire.FAILED and mayRetry(state, recaps.wire.SO_FAR, now) then out.rows.Push(retryRow(copy))
+        translationRow(out, state, recaps.wire.SO_FAR, copy)
+    end sub
+
+    ' The season up to where the viewer stopped, oldest first.
+    sub timelinePage(out as Object, state as Object, seat as Object, copy as Object, now as Dynamic)
+        out.timeline = true
+        read = recaps.flow.shown(state)
+        standing = recaps.flow.standing(state, recaps.wire.PREVIOUSLY, now)
+        if state.read = invalid
+            out.notice = noticeOf(state, recaps.wire.PREVIOUSLY, standing, copy, now)
+            return
+        end if
+        retries = false
+        if recaps.wire.hasRecap(read.lastSeason)
+            row = lastSeasonRow(state, read.lastSeason, copy)
+            out.rows.Push(stopRow("lastSeason", row.label, row.trailing, row.act))
+            if state.lastSeasonOpen
+                last = recaps.flow.standing(state, recaps.wire.LAST_SEASON, now)
+                if last = recaps.wire.READY
+                    for i = 0 to read.lastSeason.items.Count() - 1
+                        item = read.lastSeason.items[i]
+                        line = lineRow("last" + i.ToStr(), item.text, "")
+                        cite(line, item, item.episode, copy)
+                        out.rows.Push(line)
+                    end for
+                    out.footer = words(copy, "footer.plain")
+                    translationRow(out, state, recaps.wire.LAST_SEASON, copy)
+                else if last = recaps.wire.FAILED
+                    out.rows.Push(waitRow("lastFailed", "", words(copy, "state.failed"), ""))
+                    retries = mayRetry(state, recaps.wire.LAST_SEASON, now)
+                else
+                    out.rows.Push(waitRow("lastWait", "", words(copy, "state.preparingLastSeason"), words(copy, "state.preparingHelp")))
+                end if
+            end if
+        end if
+        if standing = recaps.wire.READY
+            out.footer = words(copy, "footer.plain")
+            for each entry in stopsOf(state, read)
+                act = invalid
+                if entry.opens then act = { type: ACT_EPISODE, on: entry.episode.id }
+                out.rows.Push(stopRow("stop|" + entry.episode.id, episodeHeading(entry.episode, copy), entry.summary.Join(" "), act))
+            end for
+        else if standing = recaps.wire.PREPARING
+            out.rows.Push(waitRow("previouslyWait", words(copy, "tabs.previously"), words(copy, "state.preparingPreviously"), words(copy, "state.preparingHelp")))
+        else if standing = recaps.wire.FAILED
+            out.rows.Push(waitRow("previouslyFailed", words(copy, "tabs.previously"), words(copy, "state.failed"), ""))
+            retries = retries or mayRetry(state, recaps.wire.PREVIOUSLY, now)
+        end if
+        section = read.soFar
+        stopped = recaps.flow.standing(state, recaps.wire.SO_FAR, now)
+        if section <> invalid and section.items.Count() > 0
+            out.footer = words(copy, "footer.plain")
+            texts = []
+            for each item in section.items
+                texts.Push(item.text)
+            end for
+            row = stopRow("current", currentHeading(section, seat, copy), texts.Join(" "), { type: ACT_EPISODE, on: CURRENT })
+            row.current = true
+            out.rows.Push(row)
+            out.status = soFarStatus(state, stopped, copy)
+        else if stopped = recaps.wire.PREPARING
+            row = waitRow("currentWait", words(copy, "tabs.soFar"), words(copy, "state.preparingSoFar"), "")
+            if standing <> recaps.wire.PREPARING then row.help = words(copy, "state.preparingHelp")
+            row.current = true
+            out.rows.Push(row)
+        else if stopped = recaps.wire.FAILED
+            row = waitRow("currentFailed", words(copy, "tabs.soFar"), words(copy, "state.failed"), "")
+            row.current = true
+            out.rows.Push(row)
+            retries = retries or mayRetry(state, recaps.wire.SO_FAR, now)
+        end if
+        if out.rows.Count() = 0
+            if standing = "" then standing = recaps.wire.EMPTY
+            out.notice = noticeOf(state, recaps.wire.PREVIOUSLY, standing, copy, now)
+            return
+        end if
+        if retries then out.rows.Push(retryRow(copy))
+        kind = recaps.wire.PREVIOUSLY
+        if state.read.previously = invalid or state.read.previously.translation = invalid then kind = recaps.wire.SO_FAR
+        if not state.lastSeasonOpen then translationRow(out, state, kind, copy)
+    end sub
+
+    ' One episode's longer read, or what happened up to where the viewer
+    ' stopped.
+    sub episodePage(out as Object, state as Object, seat as Object, copy as Object)
+        read = recaps.flow.shown(state)
+        out.footer = words(copy, "footer.plain")
+        if state.opened = CURRENT
+            section = read.soFar
+            if section = invalid then return
+            out.heading = currentHeading(section, seat, copy)
+            sentences(out, section.items, { season: seat.season, number: seat.episode }, copy)
+            return
+        end if
+        entry = recaps.flow.openedEpisode(state)
+        if entry = invalid then return
+        translation = entry.translation
+        if state.original and state.episodesOriginal <> invalid
+            written = recaps.flow.episodeIn(state.episodesOriginal, state.opened)
+            if written <> invalid then entry = written
+        end if
+        out.heading = episodeHeading(entry.episode, copy)
+        if entry.items.Count() > 0
+            sentences(out, entry.items, entry.episode, copy)
+        else if entry.synopsis <> ""
+            row = lineRow("synopsis", entry.synopsis, "")
+            row.note = words(copy, "bullet.episodeDescription")
+            row.speech = row.text + " " + row.note
+            out.rows.Push(row)
+        end if
+        if translation = invalid or state.asWritten or state.original then return
+        mark = recaps.flow.markOf(state, recaps.flow.episodeKey(entry))
+        if translation.state = recaps.wire.FAILED or (translation.state = recaps.wire.NOT_STARTED and mark <> invalid and mark.refused)
+            out.status = words(copy, "translation.failed")
+        else if translation.state <> recaps.wire.READY
+            out.status = words(copy, "translation.translating")
+        end if
+    end sub
+
+    ' The timeline's episodes, oldest first: those the recap cites, with
+    ' what it says of each, and those it read and left out. opens: whether
+    ' the episode has a longer read.
+    function stopsOf(state as Object, read as Object) as Object
+        byId = {}
+        out = []
+        details = []
+        if state.episodes <> invalid then details = state.episodes.episodes
+        for each detail in details
+            entry = { episode: detail.episode, summary: [], opens: detail.items.Count() > 0 or detail.synopsis <> "" }
+            byId[detail.episode.id] = entry
+            out.Push(entry)
+        end for
+        for each item in read.previously.items
+            if item.episode <> invalid
+                entry = byId[item.episode.id]
+                if entry = invalid
+                    entry = { episode: item.episode, summary: [], opens: false }
+                    byId[item.episode.id] = entry
+                    out.Push(entry)
+                end if
+                entry.summary.Push(item.text)
+            end if
+        end for
+        for i = 1 to out.Count() - 1
+            moving = out[i]
+            j = i - 1
+            while j >= 0 and before(moving.episode, out[j].episode)
+                out[j + 1] = out[j]
+                j = j - 1
+            end while
+            out[j + 1] = moving
+        end for
+        return out
+    end function
+
+    function before(a as Object, b as Object) as Boolean
+        if a.season <> b.season then return a.season < b.season
+        return a.number < b.number
+    end function
+
+    ' "Episode 2: Low Water", or "Episode 2" for one without a title of its
+    ' own (an unmatched episode is titled "Episode 2" itself).
+    function episodeHeading(episode as Object, copy as Object) as String
+        if episode.title = "" or episode.title = "Episode " + episode.number.ToStr() then return words(copy, "catchMeUp.episode", { episode: episode.number })
+        return words(copy, "catchMeUp.episodeTitled", { episode: episode.number, title: episode.title })
+    end function
+
+    function currentHeading(section as Object, seat as Object, copy as Object) as String
+        upTo = section.upTo
+        if upTo = invalid then upTo = seat.resumeSeconds
+        time = playback.media.clock(upTo)
+        if util.isTrue(seat.movie)
+            if util.isTrue(seat.split) then return words(copy, "catchMeUp.soFarPart", { time: time })
+            return words(copy, "catchMeUp.soFarMovie", { time: time })
+        end if
+        return words(copy, "catchMeUp.currentEpisode", { episode: seat.episode, time: time })
+    end function
+
+    sub sentences(out as Object, items as Object, episode as Dynamic, copy as Object)
+        for i = 0 to items.Count() - 1
+            row = lineRow("line" + i.ToStr(), items[i].text, "")
+            cite(row, items[i], episode, copy)
+            out.rows.Push(row)
+        end for
+    end sub
+
+    ' The subtitle line under a sentence, named by episode and time; a
+    ' movie's by its time.
+    sub cite(row as Object, item as Object, episode as Dynamic, copy as Object)
+        if item.line = invalid then return
+        caption = playback.media.clock(item.line.start)
+        if episode <> invalid then caption = words(copy, "catchMeUp.citedLine", { code: episodeCode(episode, copy), time: caption })
+        row.quote = { caption: caption, text: quoted(item.line.text) }
+    end sub
+
+    function soFarStatus(state as Object, standing as String, copy as Object) as String
+        if standing = recaps.wire.PREPARING then return words(copy, "state.preparingSoFar")
+        if standing = recaps.wire.FAILED then return words(copy, "state.failed")
+        section = state.read.soFar
+        if section <> invalid and section.translation <> invalid and section.translation.state = recaps.wire.FAILED then return words(copy, "translation.failed")
+        return ""
+    end function
+
+    ' --- Shared -----------------------------------------------------------------------
+
+    ' What a section without text says.
+    function noticeOf(state as Object, kind as String, standing as String, copy as Object, now as Dynamic) as Dynamic
+        if standing = "quiet" then return invalid
+        writing = "state.preparingPreviously"
+        nothing = "state.nothingEarlier"
+        if kind = recaps.wire.SO_FAR
+            writing = "state.preparingSoFar"
+            nothing = "state.nothingSoFar"
+        end if
+        if standing = "loading" or standing = recaps.wire.PREPARING then return notice(ICON_WAIT, words(copy, writing), words(copy, "state.preparingHelp"))
+        if standing = recaps.wire.OFF then return notice(ICON_NONE, words(copy, "state.off"))
+        if standing = recaps.wire.FAILED
+            failure = notice(ICON_NONE, words(copy, "state.failed"))
+            if mayRetry(state, kind, now) then failure.retry = i18n.lookup(copy, "common.tryAgain")
+            return failure
+        end if
+        return notice(ICON_NONE, words(copy, nothing))
+    end function
+
+    function notice(icon as String, title as String, help = "" as String) as Object
+        return { icon: icon, title: title, help: help, retry: "" }
+    end function
+
+    function mayRetry(state as Object, kind as String, now as Dynamic) as Boolean
+        at = recaps.flow.retryTime(state, kind)
+        return at <> invalid and now >= at
+    end function
+
+    ' The row that turns a translated recap back to how it was written, and
+    ' again; while there is no translation to show, a line says why.
+    sub translationRow(out as Object, state as Object, kind as String, copy as Object)
+        section = recaps.flow.sectionIn(state.read, kind)
+        if section = invalid or section.translation = invalid or state.asWritten then return
+        mark = recaps.flow.markOf(state, "translate|" + kind + "|" + section.translation.language)
+        standing = section.translation.state
+        if standing = recaps.wire.NOT_STARTED and mark <> invalid and mark.refused then standing = recaps.wire.FAILED
+        if standing = recaps.wire.READY
+            if state.original and state.originals <> invalid
+                out.rows.Push(actionRow("original", words(copy, "translation.showTranslation"), "", { type: ACT_ORIGINAL, on: false }))
+            else
+                label = words(copy, "translation.from", { language: catalog.pickers.languageName(section.language, copy) })
+                out.rows.Push(actionRow("original", label, words(copy, "translation.showOriginal"), { type: ACT_ORIGINAL, on: true }))
+                if state.originalFailed and out.status = "" then out.status = words(copy, "translation.originalFailed")
+            end if
+        else if out.status = ""
+            out.status = words(copy, "translation.translating")
+            if standing = recaps.wire.FAILED then out.status = words(copy, "translation.failed")
+        end if
+    end sub
+
+    function lineRow(key as String, text as String, meta as String) as Object
+        speech = text
+        if meta <> "" then speech = meta + ". " + text
+        return { key: key, kind: "line", text: text, meta: meta, note: "", quote: invalid, jump: invalid, replay: invalid, speech: speech }
+    end function
+
+    function stopRow(key as String, heading as String, text as String, act as Dynamic) as Object
+        return { key: key, kind: "stop", heading: heading, text: text, help: "", current: false, act: act, speech: heading + ". " + text }
+    end function
+
+    function waitRow(key as String, heading as String, text as String, help as String) as Object
+        return { key: key, kind: "wait", heading: heading, text: text, help: help, current: false, act: invalid, speech: text + " " + help }
+    end function
+
+    function actionRow(key as String, label as String, trailing as String, act as Object) as Object
+        speech = label
+        if trailing <> "" then speech = label + ", " + trailing
+        return { key: key, kind: "action", label: label, trailing: trailing, act: act, speech: speech }
+    end function
+
+    function retryRow(copy as Object) as Object
+        return actionRow("retry", i18n.lookup(copy, "common.tryAgain"), "", { type: ACT_RETRY })
+    end function
+
+    function quoted(text as String) as String
+        return Chr(&h201C) + text + Chr(&h201D)
+    end function
+
+    function words(copy as Object, key as String, values = invalid as Dynamic) as String
+        return i18n.format(i18n.lookup(copy, "watchCompanion." + key), values)
+    end function
+end namespace

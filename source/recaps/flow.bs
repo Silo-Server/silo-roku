@@ -1,0 +1,1099 @@
+import "pkg:/source/recaps/wire.bs"
+import "pkg:/source/util/values.bs"
+
+' What an open Watch Companion surface asks the server, and when (spec
+' section 5.7): the player's reader or the title page's Catch Me Up. Pure:
+' nextStep(state, now) says what to send, answer(...) takes what came back, and
+' the owner (components/views/recaps.bs) sends, cancels, and wakes it. now
+' is monotonic milliseconds.
+'
+' The rules it keeps:
+'   - A state exists only while its surface is open, so nothing is asked
+'     before the viewer opens it, and nothing after they close it.
+'   - A section is always read first. A recap is asked for (recapRequest,
+'     which may cost the server's owner money) only when that read says none
+'     is stored or being written, only for the section open, and once: a
+'     refusal, a failure, a wait the server asked for, a writer that went
+'     away, this app's or another's, or a move of playback waits for the
+'     viewer, never a timer. Every request needs a grant (state.grants),
+'     which only the first read of what the viewer opened gives (follow).
+'     What was asked and refused, and the server's waits, are kept in
+'     ledger, which outlives the surface, so closing and opening again does
+'     not get round them.
+'   - One request at a time. A server's Retry-After is kept.
+'   - A player's request waits for a progress report the server accepted
+'     near the point it names (reported).
+'   - An answer to a question no longer asked (gen) changes nothing.
+namespace recaps.flow
+    ' The sections: the player's three, and the title page's one.
+    const PREVIOUSLY = "previously"
+    const SO_FAR = "soFar"
+    const JUST_SAID = "justSaid"
+    const CATCH_UP = "catchUp"
+    ' state.wanted, when what the viewer opened was answered or failed.
+    const NOTHING = "nothing"
+
+    ' How long a first read stays quiet before the page says it waits.
+    const QUIET_MS = 500
+    const POLL_MS = 3000
+    const SLOW_POLL_MS = 6000
+    const SLOWEST_POLL_MS = 10000
+    ' Reads that fail in a row before the page says so.
+    const READ_TRIES = 3
+    ' A report older or newer than this, in seconds, is not used for So far
+    ' (the server takes 30).
+    const REPORT_NEAR = 20
+    const REPORT_WAIT_MS = 20000
+
+    ' What the app asked for, for as long as its screen lives: marks, { key:
+    ' { accepted, refused, until, place } } (markKey), with until and place
+    ' (placeOf) for a wait before it is read again; waitUntil, before which
+    ' the server takes no request for a recap (429, 503); and reads, the same
+    ' for each kind of read (endpointOf).
+    function newLedger() as Object
+        return { marks: {}, waitUntil: invalid, reads: {} }
+    end function
+
+    ' about: { contentId, fileId, attemptId ("" on a title page), language
+    ' (the interface's tag), movie, subtitleLanguage (Just said's), holds
+    ' (true while the file is not settled: it reads, and asks for nothing) }.
+    function create(about as Object, section as String, at as Dynamic, now as Dynamic, ledger = invalid as Dynamic) as Object
+        if ledger = invalid then ledger = newLedger()
+        state = {
+            ledger: ledger,
+            about: about, section: "", at: 0, gen: 0,
+            ' What was read: read is a companion read (recaps.wire.readOf),
+            ' held a newer one kept back while the viewer reads the old So
+            ' far, originals the same recaps as written, said Just said's
+            ' lines, episodes the title page's opened reads.
+            read: invalid, held: invalid, originals: invalid, said: invalid, episodes: invalid, episodesOriginal: invalid, kept: {},
+            readAt: now, loadingSince: now,
+            ' What to send next, each a time it is due, or invalid.
+            due: {}, busy: invalid, polls: 0, failures: 0,
+            ' A read that will not work: "off", "gone", "early" or "failed",
+            ' and when Try again may be offered.
+            trouble: "", troubleUntil: invalid,
+            lastSeasonOpen: false, original: false, originalFailed: false, asWritten: false,
+            earlier: invalid, opened: "", rowFocused: false,
+            reportedAt: invalid, reportAskedAt: invalid,
+            ' grants: { markKey: state }, the recaps and translations the
+            ' viewer opened, each as last read, or "" once it may not be
+            ' asked for without them. stale: nothing was read since the
+            ' viewer last opened something, so nothing may be asked for yet;
+            ' wanted the one recap that was, "" for the whole section, or
+            ' NOTHING; wantedEpisode the title page's episode that waits for
+            ' its read. unasked: what is missing now waits for them. turns
+            ' counts what they opened, by read, so an answer to a read sent
+            ' before is known (isOld). fileId and resumePoint: the file, and
+            ' So far's point, a title page's last read was of.
+            grants: {}, unasked: false, stale: true, wanted: "", wantedEpisode: "", fileId: util.text(about.fileId), resumePoint: 0,
+            turns: { read: 0, episodes: 0 }, lastSeasonTurn: 0, episodeFailures: 0,
+            ' Originals in a row that did not match the read before.
+            mismatches: 0
+        }
+        select(state, section, at, now)
+        return state
+    end function
+
+    ' --- What the viewer does -----------------------------------------------------
+
+    ' Shows section, at the position at for a player. What was read for it
+    ' before shows until it is read again.
+    sub select(state as Object, section as String, at as Dynamic, now as Dynamic)
+        forgive(state, now)
+        enter(state, section, at, now)
+        state.unasked = false
+    end sub
+
+    sub enter(state as Object, section as String, at as Dynamic, now as Dynamic)
+        if state.section <> "" and state.read <> invalid then state.kept[state.section] = { read: state.read, at: state.at }
+        point = 0
+        if util.isNumber(at) then point = at
+        state.gen = state.gen + 1
+        state.busy = invalid
+        state.section = section
+        state.at = point
+        state.read = invalid
+        kept = state.kept[section]
+        if kept <> invalid and (section <> SO_FAR or kept.at = point) then state.read = kept.read
+        state.held = invalid
+        state.originals = invalid
+        state.said = invalid
+        state.original = false
+        state.originalFailed = false
+        state.earlier = invalid
+        state.rowFocused = false
+        state.reportAskedAt = invalid
+        wantRead(state)
+        clearTrouble(state)
+        state.loadingSince = now
+        state.polls = 0
+        state.due = {}
+        if section = JUST_SAID
+            state.due.lines = now
+        else if section = SO_FAR and point < recaps.wire.SO_FAR_FLOOR
+            state.trouble = "early"
+        else
+            state.due.read = now
+        end if
+    end sub
+
+    ' Try again: reads, and then asks for what is still missing.
+    sub retry(state as Object, now as Dynamic)
+        forgive(state, now)
+        state.unasked = false
+        wantRead(state)
+        clearTrouble(state)
+        state.polls = 0
+        state.loadingSince = now
+        if state.section = JUST_SAID
+            state.said = invalid
+            state.due.lines = now
+        else
+            state.due.read = now
+        end if
+    end sub
+
+    ' Opening a section, or Try again, lets it be asked for again, once a
+    ' wait the server asked for is over: all of it, or what only names.
+    sub forgive(state as Object, now as Dynamic, only = "" as String)
+        for each key in state.ledger.marks.Keys()
+            mark = state.ledger.marks[key]
+            if isNamed(key, only) and (mark.until = invalid or now >= mark.until) then state.ledger.marks.Delete(key)
+        end for
+        for each key in state.grants.Keys()
+            if isNamed(key, only) then state.grants.Delete(key)
+        end for
+    end sub
+
+    function isNamed(key as String, only as String) as Boolean
+        return only = "" or Instr(1, LCase(key), LCase(only)) > 0
+    end function
+
+    ' A recap is one file's, and So far one point's.
+    function markKey(state as Object, key as String) as String
+        full = state.about.contentId + "|" + state.fileId + "|" + key
+        if Instr(1, key, recaps.wire.SO_FAR) = 0 then return full
+        point = recaps.wire.pointOf(state.at)
+        if state.about.attemptId = "" then point = state.resumePoint
+        return full + "|" + point.ToStr()
+    end function
+
+    function markOf(state as Object, key as String) as Dynamic
+        return state.ledger.marks[markKey(state, key)]
+    end function
+
+    sub setMark(state as Object, key as String, mark as Object)
+        state.ledger.marks[markKey(state, key)] = mark
+        if mark.refused then revoke(state, key)
+    end sub
+
+    ' Whether key, a recap or a translation, may be asked for.
+    function isGranted(state as Object, key as String) as Boolean
+        return util.text(state.grants[markKey(state, key)]) <> ""
+    end function
+
+    sub revoke(state as Object, key as String)
+        state.grants[markKey(state, key)] = ""
+    end sub
+
+    ' Every grant whose key contains only, for whatever file or point.
+    sub revokeAll(state as Object, only = "" as String)
+        for each key in state.grants.Keys()
+            if isNamed(key, only) then state.grants[key] = ""
+        end for
+    end sub
+
+    sub openLastSeason(state as Object, unfold as Boolean, now as Dynamic)
+        if state.lastSeasonOpen = unfold then return
+        state.lastSeasonOpen = unfold
+        if not unfold then return
+        forgive(state, now, "|" + recaps.wire.LAST_SEASON)
+        ' A read on its way still answers for the rest, and may be the first
+        ' since the section itself was opened (settle).
+        state.lastSeasonTurn = state.lastSeasonTurn + 1
+        state.failures = 0
+        if not state.stale or state.wanted = NOTHING
+            state.stale = true
+            state.wanted = recaps.wire.LAST_SEASON
+        end if
+        state.due.read = now
+        dropOriginals(state, now)
+    end sub
+
+    ' The viewer opened a section: only a read sent from now on may say that
+    ' something of it is missing.
+    sub wantRead(state as Object)
+        state.stale = true
+        state.wanted = ""
+        state.grants = {}
+        state.failures = 0
+        state.turns.read = state.turns.read + 1
+    end sub
+
+    function isOld(state as Object, done as Object) as Boolean
+        return done.turn <> invalid and done.turn <> state.turns[done.op]
+    end function
+
+    ' The episodes before Previously on's six, a page at a time.
+    sub openEarlier(state as Object, cursor as String, now as Dynamic)
+        state.earlier = { cursor: cursor, page: invalid, failed: false }
+        state.due.earlier = now
+    end sub
+
+    sub closeEarlier(state as Object)
+        state.earlier = invalid
+        state.due.Delete("earlier")
+        if state.busy <> invalid and state.busy.op = "earlier"
+            state.gen = state.gen + 1
+            state.busy = invalid
+        end if
+    end sub
+
+    ' Shows the recap as written, or its translation again.
+    sub showOriginal(state as Object, on as Boolean, now as Dynamic)
+        state.original = on
+        state.originalFailed = false
+        state.mismatches = 0
+        if not on
+            wantEpisode(state, now)
+            return
+        end if
+        state.wantedEpisode = ""
+        refuseEpisode(state, now)
+        if state.originals = invalid then state.due.originals = now
+        if state.episodes <> invalid and state.episodesOriginal = invalid then state.due.episodesOriginal = now
+    end sub
+
+    ' The title page's episode opened into its longer read, "" for none.
+    sub openEpisode(state as Object, id as String, now as Dynamic)
+        state.opened = id
+        wantEpisode(state, now)
+    end sub
+
+    ' The opened episode is read again unless its translation is here, and
+    ' may then be asked for.
+    sub wantEpisode(state as Object, now as Dynamic)
+        entry = openedEpisode(state)
+        if entry = invalid or state.original or state.asWritten then return
+        if entry.translation = invalid or entry.translation.state = recaps.wire.READY then return
+        forgive(state, now, "|" + episodeKey(entry))
+        state.wantedEpisode = state.opened
+        state.episodeFailures = 0
+        state.turns.episodes = state.turns.episodes + 1
+        state.due.episodes = now
+    end sub
+
+    ' The opened episode's missing translation waits for the viewer.
+    sub refuseEpisode(state as Object, now as Dynamic)
+        entry = openedEpisode(state)
+        if entry = invalid or entry.translation = invalid or entry.translation.state <> recaps.wire.NOT_STARTED then return
+        if markOf(state, episodeKey(entry)) = invalid then setMark(state, episodeKey(entry), { accepted: false, refused: true, until: now })
+    end sub
+
+    ' Whether focus is on a line of the recap, whose text is then not
+    ' replaced by a newer So far.
+    sub setRowFocused(state as Object, focused as Boolean)
+        state.rowFocused = focused
+        if focused or state.held = invalid then return
+        state.read = state.held
+        state.held = invalid
+        state.originals = invalid
+        state.original = false
+    end sub
+
+    ' Playback moved to position: text from beyond it, or an answer on its
+    ' way that may hold some, goes at once, and the section is read again for
+    ' the new position. So far covers whole points, so a move within one
+    ' changes nothing. The viewer opened the section for where playback was:
+    ' a recap missing at the new position waits for Try again, unless what
+    ' they opened was not read yet.
+    sub moved(state as Object, position as Dynamic, now as Dynamic)
+        if not util.isNumber(position) or position >= state.at then return
+        kept = state.kept[SO_FAR]
+        if kept <> invalid and recaps.wire.pointOf(kept.at) > position then state.kept.Delete(SO_FAR)
+        if state.section = SO_FAR
+            if recaps.wire.pointOf(state.at) <= position then return
+        else if state.section = JUST_SAID
+            if state.said <> invalid and state.said.state = recaps.wire.READY and saidUntil(state.said) <= position then return
+        else
+            state.at = position
+            return
+        end if
+        state.read = invalid
+        spent = state.unasked or not state.stale or state.wanted <> ""
+        enter(state, state.section, position, now)
+        state.unasked = spent
+    end sub
+
+    ' Where the last of Just said's lines ends.
+    function saidUntil(said as Object) as Dynamic
+        last = 0
+        for each line in said.lines
+            if line.ending > last then last = line.ending
+        end for
+        return last
+    end function
+
+    ' The server accepted a progress report at position.
+    sub reported(state as Object, position as Dynamic)
+        state.reportedAt = position
+        state.reportAskedAt = invalid
+    end sub
+
+    ' --- Requests -----------------------------------------------------------------
+
+    ' What to do now: { type: "send", job }, with job.request to send and
+    ' job to hand back to answer(); { type: "report" }, a progress report to
+    ' send; or { type: "wait", at }, at the time to call again, or invalid.
+    function nextStep(state as Object, now as Dynamic) as Object
+        wake = quietEnd(state, now)
+        if state.busy <> invalid then return { type: "wait", at: wake }
+        for each op in ["lines", "read"]
+            at = dueAt(state, op)
+            if at <> invalid
+                if now >= at then return send(state, job(state, op))
+                wake = sooner(wake, at)
+            end if
+        end for
+        ask = nextAsk(state)
+        waits = state.ledger.waitUntil
+        while ask <> invalid and waits <> invalid and now < waits
+            ' Refused with the one the server answered: Try again shows then.
+            setMark(state, ask.key, { accepted: false, refused: true, until: waits })
+            ask = nextAsk(state)
+        end while
+        if ask <> invalid
+            if not needsReport(state, ask) then return send(state, ask)
+            if state.reportAskedAt = invalid
+                state.reportAskedAt = now
+                return { type: "report" }
+            end if
+            if now - state.reportAskedAt < REPORT_WAIT_MS
+                wake = sooner(wake, state.reportAskedAt + REPORT_WAIT_MS)
+            else
+                state.reportAskedAt = invalid
+                setMark(state, ask.key, { accepted: false, refused: true, until: now })
+            end if
+        end if
+        for each op in ["originals", "earlier", "episodes", "episodesOriginal"]
+            at = dueAt(state, op)
+            if at <> invalid
+                if now >= at then return send(state, job(state, op))
+                wake = sooner(wake, at)
+            end if
+        end for
+        return { type: "wait", at: sooner(wake, retryAt(state, now)) }
+    end function
+
+    ' When a read that is due may go: not before a wait the server asked
+    ' for is over, however the read came to be due.
+    function dueAt(state as Object, op as String) as Dynamic
+        at = state.due[op]
+        if at = invalid then return invalid
+        waits = state.ledger.reads[endpointOf(op)]
+        if waits <> invalid and waits > at then at = waits
+        place = placeOf(state, op)
+        for each key in state.ledger.marks.Keys()
+            mark = state.ledger.marks[key]
+            if mark.accepted and mark.until <> invalid and mark.place = place and mark.until > at then at = mark.until
+        end for
+        return at
+    end function
+
+    function endpointOf(op as String) as String
+        if op = "lines" then return op
+        if op = "read" or op = "originals" then return "read"
+        return "earlier"
+    end function
+
+    ' What a read reads, for the wait of a recap being written: the open
+    ' section's own, or the episodes. A title page learns So far's point only
+    ' from the read, so its wait holds for any.
+    function placeOf(state as Object, op as String) as String
+        key = op
+        if op = "read" then key = "read|" + kinds(state).Join("|")
+        if state.about.attemptId = "" then return state.about.contentId + "|" + util.text(state.about.fileId) + "|" + key
+        return markKey(state, key)
+    end function
+
+    function send(state as Object, chosen as Object) as Object
+        chosen.gen = state.gen
+        chosen.turn = state.turns[chosen.op]
+        chosen.lastSeasonTurn = state.lastSeasonTurn
+        state.busy = chosen
+        if chosen.op <> "ask" then state.due.Delete(chosen.op)
+        return { type: "send", job: chosen }
+    end function
+
+    ' A read's job. Only nextAsk makes a job that asks for a recap.
+    function job(state as Object, op as String) as Object
+        about = state.about
+        out = { op: op }
+        if op = "lines"
+            out.request = recaps.wire.linesRequest(about.contentId, about.fileId, state.at, util.text(about.subtitleLanguage))
+        else if op = "read" or op = "originals"
+            query = { fileId: about.fileId, titlePage: about.attemptId = "", lastSeason: state.lastSeasonOpen, language: about.language, original: op = "originals" or state.asWritten }
+            if state.section = SO_FAR then query.at = state.at
+            out.request = recaps.wire.readRequest(about.contentId, query)
+        else if op = "earlier"
+            out.request = recaps.wire.earlierRequest(about.contentId, { fileId: about.fileId, cursor: state.earlier.cursor })
+        else
+            out.request = recaps.wire.earlierRequest(about.contentId, { fileId: state.fileId, recapped: true, language: about.language, original: op = "episodesOriginal" or state.asWritten })
+        end if
+        return out
+    end function
+
+    ' The recap to ask for now, as a job, or invalid: a section open and
+    ' read that is not started, else a translation of one that is ready, or
+    ' of the episode opened; each only with its grant.
+    function nextAsk(state as Object) as Dynamic
+        if util.isTrue(state.about.holds) then return invalid
+        read = latest(state)
+        asked = kinds(state)
+        if state.stale or state.trouble <> "" then asked = []
+        for each kind in asked
+            section = sectionIn(read, kind)
+            if section <> invalid and isGranted(state, kind)
+                if section.state = recaps.wire.NOT_STARTED and markOf(state, kind) = invalid then return askJob(state, kind, kind, "")
+                key = translationKey(kind, section)
+                if key <> "" and isGranted(state, key) and markOf(state, key) = invalid then return askJob(state, kind, key, "")
+            end if
+        end for
+        episode = openedEpisode(state)
+        if episode <> invalid and not state.asWritten and not state.original and episode.translation <> invalid and episode.translation.state = recaps.wire.NOT_STARTED
+            key = episodeKey(episode)
+            if isGranted(state, key) and markOf(state, key) = invalid then return askJob(state, recaps.wire.KIND_EPISODE, key, episode.episode.id)
+        end if
+        return invalid
+    end function
+
+    function episodeKey(entry as Object) as String
+        return recaps.wire.KIND_EPISODE + "|" + entry.episode.id + "|" + entry.translation.language
+    end function
+
+    function askJob(state as Object, kind as String, key as String, episodeId as String) as Object
+        about = state.about
+        request = recaps.wire.recapRequest(about.contentId, { kind: kind, fileId: state.fileId, attemptId: about.attemptId, at: state.at, episodeId: episodeId, language: about.language })
+        return { op: "ask", kind: kind, key: key, request: request }
+    end function
+
+    ' The mark a ready section's missing translation is asked for under, ""
+    ' when it needs none.
+    function translationKey(kind as String, section as Object) as String
+        if section.state <> recaps.wire.READY or section.translation = invalid or section.translation.state <> recaps.wire.NOT_STARTED then return ""
+        return "translate|" + kind + "|" + section.translation.language
+    end function
+
+    ' The recaps the open section may ask for. Last season is asked for only
+    ' once its row is opened.
+    function kinds(state as Object) as Object
+        if state.section = SO_FAR then return [recaps.wire.SO_FAR]
+        if state.section = JUST_SAID then return []
+        out = []
+        if state.section = CATCH_UP then out.Push(recaps.wire.SO_FAR)
+        if not util.isTrue(state.about.movie)
+            out.Push(recaps.wire.PREVIOUSLY)
+            if state.lastSeasonOpen then out.Push(recaps.wire.LAST_SEASON)
+        end if
+        return out
+    end function
+
+    function needsReport(state as Object, ask as Object) as Boolean
+        if state.about.attemptId = "" then return false
+        if state.reportedAt = invalid then return true
+        return ask.kind = recaps.wire.SO_FAR and Abs(state.reportedAt - state.at) > REPORT_NEAR
+    end function
+
+    ' --- Answers ------------------------------------------------------------------
+
+    ' The answer (api.resultOf) to job. False when nothing waits for it.
+    function answer(state as Object, done as Object, result as Object, now as Dynamic) as Boolean
+        if done.gen <> state.gen or state.busy = invalid then return false
+        state.busy = invalid
+        ok = util.isTrue(result.ok)
+        op = done.op
+        if not ok and op <> "ask"
+            wait = retryAfterMs(result, 0)
+            if wait > 0 then state.ledger.reads[endpointOf(op)] = now + wait
+            if denied(state, result) then return true
+        end if
+        if isOld(state, done)
+            ' The viewer opened something since: the read that is due answers
+            ' it. Text past a resume point that moved back goes already.
+            if ok and op = "read" then trim(state, recaps.wire.readOf(result.body), now)
+            return true
+        end if
+        if op = "ask"
+            askAnswered(state, done, result, now)
+        else if op = "lines"
+            linesAnswered(state, result, now)
+        else if op = "read"
+            fresh = invalid
+            if ok then fresh = recaps.wire.readOf(result.body)
+            newest = done.lastSeasonTurn = state.lastSeasonTurn
+            if fresh <> invalid
+                settle(state, fresh, newest, now)
+            else if newest or result.status = 422
+                readFailed(state, "read", result, now)
+            else
+                ' Last season was opened since: its own read is due.
+                state.failures = 0
+            end if
+        else if op = "originals" and done.lastSeasonTurn <> state.lastSeasonTurn
+            ' Last season was opened since, which this does not hold.
+            if ok then trim(state, recaps.wire.readOf(result.body), now)
+            if state.original then state.due.originals = now
+        else if op = "originals"
+            fresh = invalid
+            if ok then fresh = recaps.wire.readOf(result.body)
+            point = state.resumePoint
+            if fresh <> invalid then takeTarget(state, fresh, now)
+            state.originalFailed = false
+            if fresh = invalid
+                originalGone(state, now)
+            else if state.read <> invalid and point = state.resumePoint and upToIn(state.read) = upToIn(fresh)
+                state.originals = fresh
+                state.mismatches = 0
+            else
+                ' Another file's, or So far moved, maybe back: the text
+                ' before does not return, and is read as usual again. Only
+                ' settle grants what comes instead.
+                if state.read <> invalid
+                    state.originals = fresh
+                    if upToIn(state.read) <> upToIn(fresh)
+                        state.read.soFar = fresh.soFar
+                        revoke(state, recaps.wire.SO_FAR)
+                    end if
+                end if
+                state.due.read = now
+                state.mismatches = state.mismatches + 1
+                if state.mismatches = READ_TRIES then originalGone(state, now)
+            end if
+        else if op = "earlier"
+            page = invalid
+            if ok then page = recaps.wire.earlierOf(result.body)
+            state.earlier.page = page
+            state.earlier.failed = page = invalid
+        else
+            page = invalid
+            if ok then page = recaps.wire.earlierOf(result.body)
+            if op = "episodesOriginal"
+                state.episodesOriginal = page
+            else if page = invalid
+                episodesFailed(state, now)
+            else
+                episodesRead(state, page, now)
+            end if
+        end if
+        return true
+    end function
+
+    ' The recap as written did not come, or never matched the usual read: the
+    ' translation shows again.
+    sub originalGone(state as Object, now as Dynamic)
+        state.originals = invalid
+        state.original = false
+        state.originalFailed = true
+        refuseEpisode(state, now)
+    end sub
+
+    sub episodesRead(state as Object, page as Object, now as Dynamic)
+        wanted = state.wantedEpisode
+        state.wantedEpisode = ""
+        state.episodeFailures = 0
+        for each episode in page.episodes
+            if not state.asWritten and isUndrawn(episode)
+                ' As in settle.
+                state.asWritten = true
+                state.due.episodes = now
+                return
+            end if
+        end for
+        state.episodes = page
+        if state.original and state.episodesOriginal = invalid then state.due.episodesOriginal = now
+        for each episode in page.episodes
+            if episode.translation <> invalid and not isUndrawn(episode)
+                if follow(state, episodeKey(episode), episode.translation.state, episode.episode.id = wanted, now) then state.due.episodes = now + pollMs(state)
+            end if
+        end for
+    end sub
+
+    ' Whether a section, or an episode's read, is translated to a language
+    ' this app cannot draw.
+    function isUndrawn(section as Object) as Boolean
+        return section.translation <> invalid and not recaps.wire.draws(section.translation.language)
+    end function
+
+    ' A read came: it shows, unless the viewer is on a line of an older So
+    ' far, and is read again while anything in it is being written.
+    ' hasLastSeason: whether it was sent after last season's row was opened;
+    ' one that was not says nothing of it, and the read due does.
+    sub settle(state as Object, fresh as Object, hasLastSeason as Boolean, now as Dynamic)
+        clearTrouble(state)
+        state.failures = 0
+        state.readAt = now
+        takeTarget(state, fresh, now)
+        waiting = false
+        undrawn = false
+        for each kind in kinds(state)
+            section = sectionIn(fresh, kind)
+            answers = hasLastSeason or kind <> recaps.wire.LAST_SEASON
+            if answers and section = invalid
+                revoke(state, kind)
+            else if answers
+                opens = state.stale and (state.wanted = "" or state.wanted = kind) and not state.unasked
+                if follow(state, kind, section.state, opens, now) then waiting = true
+                if isUndrawn(section)
+                    undrawn = true
+                else if section.translation <> invalid
+                    ' A translation comes with its recap, whenever that is
+                    ' ready, if the recap has a grant.
+                    key = "translate|" + kind + "|" + section.translation.language
+                    opens = isGranted(state, kind) and state.grants[markKey(state, key)] = invalid
+                    if follow(state, key, section.translation.state, opens, now) then waiting = true
+                end if
+            end if
+        end for
+        state.stale = not hasLastSeason
+        if state.stale then state.wanted = recaps.wire.LAST_SEASON
+        if undrawn and not state.asWritten
+            ' The profile reads a language this app cannot draw: the recap
+            ' shows as written, once it is read so, and nothing is translated.
+            state.asWritten = true
+            if not state.stale then state.wanted = NOTHING
+            state.stale = true
+            state.due.read = now
+            if upToIn(fresh) < upToIn(state.read) then fresh.soFar = invalid
+            trim(state, fresh, now)
+            return
+        end if
+        old = invalid
+        if state.read <> invalid then old = state.read.soFar
+        if outline(state, state.read) <> outline(state, fresh) then dropOriginals(state, now)
+        if state.section = SO_FAR and state.rowFocused and old <> invalid and old.items.Count() > 0 and fresh.soFar <> invalid and fresh.soFar.items.Count() > 0 and fresh.soFar.upTo <> old.upTo
+            state.held = fresh
+        else
+            state.read = fresh
+        end if
+        if state.original and state.originals = invalid then state.due.originals = now
+        if waiting
+            state.due.read = now + pollMs(state)
+            state.polls = state.polls + 1
+        end if
+        if state.stale then state.due.read = now
+        if state.section = CATCH_UP and state.episodes = invalid and fresh.previously <> invalid and fresh.previously.state = recaps.wire.READY then state.due.episodes = now
+    end sub
+
+    ' Notes how key, a recap or a translation, reads now, and gives true
+    ' while it is being written, by whoever asked for it. opens: this is the
+    ' first read since the viewer opened it, which grants it; it keeps the
+    ' grant while it is missing, being written, and then ready, in that
+    ' order. One that is missing without a grant, as when its writer is
+    ' gone, waits for the viewer, as a refusal does.
+    function follow(state as Object, key as String, reads as String, opens as Boolean, now as Dynamic) as Boolean
+        full = markKey(state, key)
+        wasMissing = state.grants[full] = recaps.wire.NOT_STARTED
+        if opens or isGranted(state, key) then state.grants[full] = reads
+        lost = not opens and not wasMissing and reads = recaps.wire.NOT_STARTED
+        if lost or not stands(reads) then revoke(state, key)
+        mark = markOf(state, key)
+        if reads = recaps.wire.PREPARING
+            ' One this app asked for keeps the wait the server gave it.
+            if mark = invalid or not mark.accepted then setMark(state, key, { accepted: true, refused: false, until: invalid })
+            return true
+        end if
+        if reads <> recaps.wire.NOT_STARTED then return false
+        if mark = invalid
+            if not isGranted(state, key) then setMark(state, key, { accepted: false, refused: true, until: now })
+        else if mark.accepted
+            ends = now
+            if mark.until <> invalid and mark.until > ends then ends = mark.until
+            setMark(state, key, { accepted: false, refused: true, until: ends })
+        else
+            revoke(state, key)
+        end if
+        return false
+    end function
+
+    ' Whether a recap that reads so is there, or may still come.
+    function stands(reads as String) as Boolean
+        return reads = recaps.wire.NOT_STARTED or reads = recaps.wire.PREPARING or reads = recaps.wire.READY
+    end function
+
+    ' How far So far goes in a read, -1 without one.
+    function upToIn(read as Dynamic) as Integer
+        if read = invalid or read.soFar = invalid or read.soFar.upTo = invalid then return -1
+        return read.soFar.upTo
+    end function
+
+    ' Drops So far's text past where fresh, a read not otherwise used, ends.
+    sub trim(state as Object, fresh as Dynamic, now as Dynamic)
+        if fresh = invalid then return
+        takeTarget(state, fresh, now)
+        if state.read = invalid then return
+        if upToIn(fresh) >= upToIn(state.read) then return
+        state.read.soFar = fresh.soFar
+        state.held = invalid
+        dropOriginals(state, now)
+    end sub
+
+    ' What any read says of the file and of where the viewer resumes, which
+    ' moves within a point too. A grant does not wait for its file, its
+    ' point, or So far itself to come back.
+    sub takeTarget(state as Object, fresh as Object, now as Dynamic)
+        if fresh.soFar = invalid then revokeAll(state, recaps.wire.SO_FAR)
+        if fresh.target = invalid then return
+        point = recaps.wire.pointOf(fresh.target.resumeSeconds)
+        if point <> state.resumePoint then revokeAll(state, recaps.wire.SO_FAR)
+        state.resumePoint = point
+        if state.read <> invalid and state.read.target <> invalid then state.read.target.resumeSeconds = fresh.target.resumeSeconds
+        if fresh.target.fileId = "" or fresh.target.fileId = state.fileId then return
+        state.fileId = fresh.target.fileId
+        revokeAll(state)
+        if state.read <> invalid then dropFile(state, now)
+    end sub
+
+    ' A title page may leave the file to the server. Once a read names
+    ' another, nothing read of the one before stays.
+    sub dropFile(state as Object, now as Dynamic)
+        dropOriginals(state, now)
+        state.read = invalid
+        state.held = invalid
+        state.episodes = invalid
+        state.episodesOriginal = invalid
+        state.opened = ""
+        state.wantedEpisode = ""
+        state.loadingSince = now
+        state.due.Delete("episodes")
+        state.due.Delete("episodesOriginal")
+    end sub
+
+    ' What a read holds, to tell whether the same recaps as written still
+    ' match it.
+    function outline(state as Object, read as Dynamic) as String
+        out = upToIn(read).ToStr()
+        for each kind in kinds(state)
+            section = sectionIn(read, kind)
+            if section <> invalid then out = out + "|" + kind + "=" + section.state
+        end for
+        return out
+    end function
+
+    ' The recaps as written no longer match: they are read again when shown.
+    sub dropOriginals(state as Object, now as Dynamic)
+        if state.originals = invalid then return
+        state.originals = invalid
+        if state.original then state.due.originals = now
+    end sub
+
+    sub askAnswered(state as Object, done as Object, result as Object, now as Dynamic)
+        if util.isTrue(result.ok)
+            again = now + retryAfterMs(result, 0)
+            waits = invalid
+            if again > now then waits = again
+            place = "read"
+            if done.kind = recaps.wire.KIND_EPISODE then place = "episodes"
+            setMark(state, done.key, { accepted: true, refused: false, until: waits, place: placeOf(state, place) })
+            if result.status = 202 and again = now then again = now + POLL_MS
+            if done.kind = recaps.wire.KIND_EPISODE
+                state.due.episodes = again
+                return
+            end if
+            section = recaps.wire.sectionOf(result.body)
+            if section <> invalid and not stands(section.state) then revoke(state, done.kind)
+            took(latest(state), done.kind, section)
+            state.due.read = again
+            return
+        end if
+        ends = now + retryAfterMs(result, 0)
+        setMark(state, done.key, { accepted: false, refused: true, until: ends })
+        if result.status = 429 or result.status = 503 then state.ledger.waitUntil = ends
+        denied(state, result)
+    end sub
+
+    ' Whether an answer says recaps went off, or the title is no longer this
+    ' viewer's, whatever was asked.
+    function denied(state as Object, result as Object) as Boolean
+        if result.status = 403 or result.status = 409
+            deny(state, "off")
+        else if result.status = 404
+            deny(state, "gone")
+        else
+            return false
+        end if
+        return true
+    end function
+
+    ' Nothing read of the title stays.
+    sub deny(state as Object, trouble as String)
+        revokeAll(state)
+        state.wantedEpisode = ""
+        state.trouble = trouble
+        state.read = invalid
+        state.held = invalid
+        state.originals = invalid
+        state.original = false
+        state.said = invalid
+        state.episodes = invalid
+        state.episodesOriginal = invalid
+        state.earlier = invalid
+        state.opened = ""
+        state.kept = {}
+        state.due = {}
+        if state.section = JUST_SAID then state.said = noLines()
+    end sub
+
+    ' Just said's lines when they cannot be read.
+    function noLines() as Object
+        return { state: recaps.wire.FAILED, lines: [], language: "", fallback: false }
+    end function
+
+    ' The title page's longer reads did not come: tried READ_TRIES times,
+    ' after which the opened one's translation counts as failed, unless it is
+    ' here: the reads may have been for one opened before.
+    sub episodesFailed(state as Object, now as Dynamic)
+        state.episodeFailures = state.episodeFailures + 1
+        if state.episodeFailures < READ_TRIES
+            state.due.episodes = now + POLL_MS
+            return
+        end if
+        state.episodeFailures = 0
+        state.wantedEpisode = ""
+        entry = openedEpisode(state)
+        if entry <> invalid and entry.translation <> invalid and entry.translation.state <> recaps.wire.READY then entry.translation.state = recaps.wire.FAILED
+    end sub
+
+    ' The request's own answer shows until the next read, which has the
+    ' text; the older So far on hand stays.
+    sub took(read as Object, kind as String, section as Dynamic)
+        old = sectionIn(read, kind)
+        if section = invalid or old = invalid then return
+        if section.items.Count() = 0 and old.items.Count() > 0
+            old.state = section.state
+        else
+            if section.range = invalid then section.range = old.range
+            if kind = recaps.wire.SO_FAR
+                read.soFar = section
+            else if kind = recaps.wire.PREVIOUSLY
+                read.previously = section
+            else
+                read.lastSeason = section
+            end if
+        end if
+    end sub
+
+    sub linesAnswered(state as Object, result as Object, now as Dynamic)
+        said = invalid
+        if util.isTrue(result.ok) then said = recaps.wire.linesOf(result.body)
+        if said = invalid
+            readFailed(state, "lines", result, now)
+            if state.trouble <> "" then state.said = noLines()
+            return
+        end if
+        clearTrouble(state)
+        state.failures = 0
+        state.said = said
+        if said.state = recaps.wire.PREPARING
+            state.due.lines = now + pollMs(state)
+            state.polls = state.polls + 1
+        end if
+    end sub
+
+    ' A read that failed is tried again READ_TRIES times when the failure
+    ' may pass; else the section says so, with Try again once the server
+    ' allows it.
+    sub readFailed(state as Object, op as String, result as Object, now as Dynamic)
+        status = 0
+        if util.isNumber(result.status) then status = result.status
+        if status = 422
+            deny(state, "gone")
+            return
+        end if
+        state.failures = state.failures + 1
+        wait = retryAfterMs(result, 0)
+        if state.failures < READ_TRIES
+            if wait < POLL_MS then wait = POLL_MS
+            state.due[op] = now + wait
+            return
+        end if
+        state.failures = 0
+        revokeAll(state)
+        if state.stale then state.wanted = NOTHING
+        state.trouble = "failed"
+        state.troubleUntil = now + wait
+        ' Nobody follows a translation any more either.
+        for each read in [state.read, state.held]
+            for each kind in kinds(state)
+                section = sectionIn(read, kind)
+                if section <> invalid and section.translation <> invalid and section.translation.state <> recaps.wire.READY then section.translation.state = recaps.wire.FAILED
+            end for
+        end for
+    end sub
+
+    sub clearTrouble(state as Object)
+        state.trouble = ""
+        state.troubleUntil = invalid
+    end sub
+
+    function retryAfterMs(result as Object, fallback as Integer) as Integer
+        seconds = invalid
+        if util.isObject(result.error) then seconds = result.error.retryAfterSeconds
+        if not util.isNumber(seconds) and util.isObject(result.headers) then seconds = Val(util.text(result.headers["retry-after"]))
+        if not util.isNumber(seconds) or seconds <= 0 then return fallback
+        return Int(seconds * 1000)
+    end function
+
+    ' --- What the views ask ---------------------------------------------------------
+
+    ' The newest read, which may be held back from the page.
+    function latest(state as Object) as Dynamic
+        if state.held <> invalid then return state.held
+        return state.read
+    end function
+
+    ' The read the page shows: as written once the viewer asked for that
+    ' and it came.
+    function shown(state as Object) as Dynamic
+        if state.original and state.originals <> invalid then return state.originals
+        return state.read
+    end function
+
+    function sectionIn(read as Dynamic, kind as String) as Dynamic
+        if read = invalid then return invalid
+        if kind = recaps.wire.SO_FAR then return read.soFar
+        if kind = recaps.wire.LAST_SEASON then return read.lastSeason
+        return read.previously
+    end function
+
+    ' The episode the title page opened, from its reads, or invalid.
+    function openedEpisode(state as Object) as Dynamic
+        if state.opened = "" then return invalid
+        return episodeIn(state.episodes, state.opened)
+    end function
+
+    function episodeIn(page as Dynamic, id as String) as Dynamic
+        if page = invalid then return invalid
+        for each entry in page.episodes
+            if entry.episode.id = id then return entry
+        end for
+        return invalid
+    end function
+
+    ' How a recap stands for the page: "loading" before a first read,
+    ' "quiet" for its first moment, else its section's state, where one that
+    ' was refused, or whose writer is gone, is "failed".
+    function standing(state as Object, kind as String, now as Dynamic) as String
+        if state.trouble <> "" and state.trouble <> "early" and (state.read = invalid or state.trouble = "off" or state.trouble = "gone")
+            if state.trouble = "off" then return recaps.wire.OFF
+            return recaps.wire.FAILED
+        end if
+        section = sectionIn(state.read, kind)
+        if state.read = invalid
+            if now - state.loadingSince < QUIET_MS then return "quiet"
+            return "loading"
+        end if
+        if section = invalid then return ""
+        ' Reading it again failed while it was being written.
+        if state.trouble = "failed" and (section.state = recaps.wire.NOT_STARTED or section.state = recaps.wire.PREPARING) then return recaps.wire.FAILED
+        if section.state = recaps.wire.NOT_STARTED
+            mark = markOf(state, kind)
+            if mark <> invalid and mark.refused then return recaps.wire.FAILED
+            return recaps.wire.PREPARING
+        end if
+        return section.state
+    end function
+
+    ' When a failed kind may be asked for again: the time, or invalid for
+    ' never.
+    function retryTime(state as Object, kind as String) as Dynamic
+        if state.trouble = "gone" or state.trouble = "off" then return invalid
+        if state.trouble = "failed" then return state.troubleUntil
+        mark = markOf(state, kind)
+        if mark <> invalid and mark.refused then return mark.until
+        section = sectionIn(state.read, kind)
+        if section = invalid or section.state <> recaps.wire.FAILED then return invalid
+        wait = 0
+        if util.isNumber(section.retryAfter) then wait = section.retryAfter
+        return state.readAt + wait * 1000
+    end function
+
+    ' The next time a Try again appears, or invalid.
+    function retryAt(state as Object, now as Dynamic) as Dynamic
+        wake = invalid
+        for each kind in kinds(state)
+            at = retryTime(state, kind)
+            if at <> invalid and at > now then wake = sooner(wake, at)
+        end for
+        return wake
+    end function
+
+    ' When the first read's quiet moment ends, while it matters.
+    function quietEnd(state as Object, now as Dynamic) as Dynamic
+        if state.read <> invalid or state.said <> invalid or state.trouble <> "" then return invalid
+        ends = state.loadingSince + QUIET_MS
+        if now >= ends then return invalid
+        return ends
+    end function
+
+    function pollMs(state as Object) as Integer
+        if state.polls < 6 then return POLL_MS
+        if state.polls < 14 then return SLOW_POLL_MS
+        return SLOWEST_POLL_MS
+    end function
+
+    function sooner(current as Dynamic, candidate as Dynamic) as Dynamic
+        if candidate = invalid then return current
+        if current = invalid or candidate < current then return candidate
+        return current
+    end function
+
+    ' --- Rules for opening ----------------------------------------------------------
+
+    ' The section the player's button opens on. facts, read before anything
+    ' pauses: { recaps, movie, season, episode, paused, position }.
+    function firstSection(facts as Object) as String
+        if not util.isTrue(facts.recaps) then return JUST_SAID
+        if facts.position < recaps.wire.SO_FAR_FLOOR
+            if hasEarlier(facts) then return PREVIOUSLY
+            return JUST_SAID
+        end if
+        if util.isTrue(facts.paused) then return SO_FAR
+        return JUST_SAID
+    end function
+
+    ' Whether an episode has earlier ones to recap: any but the first of the
+    ' first season, and never a special. A later season's first has the
+    ' season before.
+    function hasEarlier(facts as Object) as Boolean
+        if util.isTrue(facts.movie) or not util.isNumber(facts.season) or not util.isNumber(facts.episode) or facts.season < 1 then return false
+        return facts.episode > 1 or facts.season > 1
+    end function
+
+    ' The player's sections in order.
+    function sections(offersRecaps as Boolean, movie as Boolean) as Object
+        if not offersRecaps then return [JUST_SAID]
+        if movie then return [SO_FAR, JUST_SAID]
+        return [PREVIOUSLY, SO_FAR, JUST_SAID]
+    end function
+
+    ' Whether a title page's menu offers Catch Me Up for what Play would
+    ' start: { movie, season, episode, firstSeason, resumeSeconds }. offers
+    ' is the capability's; known the page's own read when it has one, which
+    ' decides, else what the page itself can tell.
+    function offersCatchUp(offers as Boolean, target as Dynamic, known = invalid as Dynamic) as Boolean
+        if not offers or not util.isObject(target) then return false
+        if not util.isTrue(target.movie) and (not util.isNumber(target.season) or target.season < 1) then return false
+        if known <> invalid
+            for each section in [known.previously, known.lastSeason, known.soFar]
+                if recaps.wire.hasRecap(section) then return true
+            end for
+            return false
+        end if
+        if util.isNumber(target.resumeSeconds) and target.resumeSeconds > 0
+            if not util.isTrue(target.movie) or target.resumeSeconds >= recaps.wire.SO_FAR_FLOOR then return true
+        end if
+        if util.isTrue(target.movie) then return false
+        return target.episode > 1 or target.season <> target.firstSeason
+    end function
+end namespace

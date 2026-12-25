@@ -1,0 +1,197 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/api/session.bs"
+import "pkg:/source/recaps/flow.bs"
+import "pkg:/source/recaps/wire.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/log.bs"
+import "pkg:/source/util/values.bs"
+
+' Watch Companion for the screens that show it (render thread, spec section
+' 5.7): the title page (components/screens/detail/DetailRecaps.bs) and the
+' player (components/player/PlayerRecaps.bs). It keeps what the server
+' offers the open profile in m.global.watchCompanion, and carries out an
+' open surface's recaps.flow: one request at a time through ApiTask, a
+' Timer for what is due later, and nothing once the surface closes.
+'
+' A screen that imports this calls recapInit from init, recapOpen and
+' recapClose as its surface opens and closes, and recapStep after changing
+' the flow (m.catchUp.flow), and defines
+'
+'     recapDraw()                what the flow holds changed
+'     recapReport()              send a progress report now (the player)
+'     recapCapabilityChanged()   the capability for this profile arrived
+
+' How old a capability read may be before a page reads it again, so a
+' server's change shows without a restart.
+const CAPABILITY_SECONDS = 60
+
+sub recapInit()
+    m.catchUp = { flow: invalid, handle: invalid, job: invalid, capabilityHandle: invalid, identity: invalid, capability: invalid, ledger: recaps.flow.newLedger() }
+    m.recapClock = CreateObject("roTimespan")
+    m.recapTimer = CreateObject("roSGNode", "Timer")
+    m.recapTimer.observeField("fire", "recapWake")
+end sub
+
+function recapNow() as Integer
+    return m.recapClock.TotalMilliseconds()
+end function
+
+' --- What the server offers ---------------------------------------------------------
+
+' { recaps, justSaid } for the open server and profile, or for the phone's
+' profile a player borrowed (m.catchUp.identity); invalid before it is known.
+function recapCapability() as Dynamic
+    if m.catchUp.identity <> invalid then return m.catchUp.capability
+    if not m.global.hasField("watchCompanion") then return invalid
+    known = m.global.watchCompanion
+    if not util.isObject(known) or util.text(known.key) <> recapKey() then return invalid
+    return known.value
+end function
+
+' Reads it, unless it was read a moment ago or is on its way.
+sub recapReadCapability()
+    if m.catchUp.capabilityHandle <> invalid then return
+    if m.catchUp.identity = invalid and recapCapability() <> invalid and recapSeconds() - m.global.watchCompanion.readAt < CAPABILITY_SECONDS then return
+    m.catchUp.capabilityHandle = recapSend(recaps.wire.capabilityRequest(), "onRecapCapability")
+end sub
+
+sub onRecapCapability(event as Object)
+    handle = event.getRoSGNode()
+    if m.catchUp.capabilityHandle = invalid or not handle.isSameNode(m.catchUp.capabilityHandle) then return
+    m.catchUp.capabilityHandle = invalid
+    value = recaps.wire.capabilityOf(api.resultOf(handle))
+    if value = invalid then return
+    if m.catchUp.identity <> invalid
+        m.catchUp.capability = value
+    else
+        entry = { key: recapKey(), value: value, readAt: recapSeconds() }
+        if m.global.hasField("watchCompanion")
+            m.global.watchCompanion = entry
+        else
+            m.global.addFields({ watchCompanion: entry })
+        end if
+    end if
+    recapCapabilityChanged()
+end sub
+
+function recapKey() as String
+    session = api.session.current()
+    if session = invalid then return ""
+    profileId = ""
+    if util.isObject(session.profile) then profileId = util.text(session.profile.id)
+    return util.text(session.origin) + "|" + profileId
+end function
+
+function recapSeconds() as Integer
+    return CreateObject("roDateTime").AsSeconds()
+end function
+
+' The interface's language as the tag the server translates recaps into.
+function recapLanguage() as String
+    return i18n.tagOf(i18n.locale())
+end function
+
+' --- An open surface ------------------------------------------------------------------
+
+' Sends request under the screen's owner, its answer to callback. The
+' screen's release drops it.
+function recapSend(request as Object, callback as String) as Object
+    handle = api.newHandle(m.top.owner)
+    handle.observeField("status", callback)
+    api.send(request, handle)
+    return handle
+end function
+
+sub recapOpen(about as Object, section as String, at as Dynamic)
+    recapClose()
+    m.catchUp.flow = recaps.flow.create(about, section, at, recapNow(), m.catchUp.ledger)
+    recapStep()
+end sub
+
+' Nothing is asked, read, or kept once the surface is closed. The server
+' goes on with a recap it accepted.
+sub recapClose()
+    recapCancel()
+    m.recapTimer.control = "stop"
+    m.catchUp.flow = invalid
+end sub
+
+sub recapCancel()
+    if m.catchUp.handle <> invalid then api.cancel(m.catchUp.handle)
+    m.catchUp.handle = invalid
+    m.catchUp.job = invalid
+end sub
+
+sub recapWake()
+    recapStep()
+end sub
+
+' Draws the flow and carries out what it wants next.
+sub recapStep()
+    flow = m.catchUp.flow
+    if flow = invalid then return
+    ' A question no longer asked: its request goes.
+    if m.catchUp.job <> invalid and flow.busy = invalid then recapCancel()
+    todo = recaps.flow.nextStep(flow, recapNow())
+    if todo.type = "report"
+        recapReport()
+        ' The report may have been answered, or the surface closed, meanwhile.
+        if m.catchUp.flow = invalid then return
+        todo = recaps.flow.nextStep(flow, recapNow())
+    end if
+    if todo.type = "send"
+        recapCancel()
+        m.catchUp.job = todo.job
+        if todo.job.op = "ask" then log.info("recaps", "asking for a recap", { kind: todo.job.kind })
+        m.catchUp.handle = recapSend(todo.job.request, "onRecapAnswer")
+        todo = recaps.flow.nextStep(flow, recapNow())
+    end if
+    m.recapTimer.control = "stop"
+    if todo.at <> invalid
+        delay = (todo.at - recapNow()) / 1000
+        if delay < 0.05 then delay = 0.05
+        m.recapTimer.duration = delay
+        m.recapTimer.control = "start"
+    end if
+    recapDraw()
+end sub
+
+sub onRecapAnswer(event as Object)
+    handle = event.getRoSGNode()
+    if m.catchUp.flow = invalid or m.catchUp.handle = invalid or not handle.isSameNode(m.catchUp.handle) then return
+    result = api.resultOf(handle)
+    if result = invalid then return
+    done = m.catchUp.job
+    m.catchUp.handle = invalid
+    m.catchUp.job = invalid
+    recaps.flow.answer(m.catchUp.flow, done, result, recapNow())
+    recapStep()
+end sub
+
+' What the viewer chose in the reader or the panel that the flow answers;
+' false for an act of the screen's own (a jump, a replay, a section).
+function recapAct(act as Object) as Boolean
+    flow = m.catchUp.flow
+    if flow = invalid then return true
+    now = recapNow()
+    t = util.text(act.type)
+    if t = "rows"
+        recaps.flow.setRowFocused(flow, util.isTrue(act.focused))
+    else if t = "retry"
+        recaps.flow.retry(flow, now)
+    else if t = "original"
+        recaps.flow.showOriginal(flow, util.isTrue(act.on), now)
+    else if t = "earlier"
+        recaps.flow.openEarlier(flow, util.text(act.cursor), now)
+    else if t = "recap"
+        recaps.flow.closeEarlier(flow)
+    else if t = "lastSeason"
+        recaps.flow.openLastSeason(flow, util.isTrue(act.on), now)
+    else if t = "episode"
+        recaps.flow.openEpisode(flow, util.text(act.on), now)
+    else
+        return false
+    end if
+    recapStep()
+    return true
+end function

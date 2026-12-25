@@ -1,0 +1,1127 @@
+import "pkg:/source/recaps/flow.bs"
+import "pkg:/source/recaps/wire.bs"
+
+namespace tests
+
+    ' The requests an open Watch Companion surface sends, and when. The
+    ' fixtures are answers in the shape of silo-server's getWatchCompanion.
+    @suite("recaps flow")
+    class RecapsFlowTests extends rooibos.BaseTestSuite
+
+        function player(section = "previously" as String, at = 60 as Dynamic) as Object
+            return recaps.flow.create({ contentId: "episode:lights-s01e04", fileId: "7", attemptId: "a-1", language: "en", movie: false, subtitleLanguage: "en" }, section, at, 0)
+        end function
+
+        function title(movie = false as Boolean) as Object
+            return recaps.flow.create({ contentId: "episode:lights-s01e04", fileId: "7", attemptId: "", language: "en", movie: movie }, recaps.flow.CATCH_UP, 0, 0)
+        end function
+
+        function section(state as String, fields = {} as Object) as Object
+            out = { state: state }
+            out.Append(fields)
+            return out
+        end function
+
+        function bullet(number as Integer, text as String) as Object
+            return { text: text, episode: { id: "e" + number.ToStr(), season: 1, number: number, title: "" }, line: { text: "Quote", start_seconds: 90 } }
+        end function
+
+        function ready(fields = {} as Object) as Object
+            return m.section("ready", fields)
+        end function
+
+        function events(upTo as Integer, exact as Boolean, state = "ready" as String) as Object
+            return m.section(state, { up_to_seconds: upTo, exact: exact, events: [{ text: "Up to " + upTo.ToStr(), line: { text: "Quote", start_seconds: 30 } }] })
+        end function
+
+        function body(previously as Object, soFar = invalid as Dynamic, lastSeason = invalid as Dynamic) as Object
+            if lastSeason = invalid then lastSeason = m.section("empty", { reason: "not_a_premiere" })
+            out = { chip_hidden: false, earlier_available: false, previously: previously, last_season: lastSeason }
+            if soFar <> invalid then out.so_far = soFar
+            return out
+        end function
+
+        ' A title page's read of an episode the viewer resumes at seconds.
+        function resumed(seconds as Integer, soFar as Object, previously = "empty" as String) as Object
+            out = m.body(m.section(previously), soFar, m.section("not_started"))
+            out.target = { content_id: "e4", file_id: "7", resume_seconds: seconds }
+            return out
+        end function
+
+        function ok(content as Object, status = 200 as Integer, retryAfter = "" as String) as Object
+            headers = {}
+            if retryAfter <> "" then headers["retry-after"] = retryAfter
+            return { ok: true, status: status, headers: headers, body: content, error: invalid }
+        end function
+
+        function refused(status as Integer, retryAfter = invalid as Dynamic) as Object
+            return { ok: false, status: status, headers: {}, body: invalid, error: { kind: "http", status: status, retryAfterSeconds: retryAfter } }
+        end function
+
+        ' The next request sent at now, as "GET /companion" and so on; "" when
+        ' there is none, "report" when a progress report is wanted.
+        function sent(state as Object, now as Integer) as String
+            todo = recaps.flow.nextStep(state, now)
+            m.job = invalid
+            if todo.type = "report" then return "report"
+            if todo.type <> "send" then return ""
+            m.job = todo.job
+            request = todo.job.request
+            name = request.path.Replace("/api/v2/watch/episode:lights-s01e04", "")
+            if request.method = "POST" then return "POST " + request.body.kind
+            return "GET " + name
+        end function
+
+        ' The title page's episode reads, the translation of each at reads.
+        function episodes(reads as String, second = "" as String) as Object
+            items = [{ episode: { id: "e1", season: 1, number: 1 }, events: [{ text: "Event" }], translation: { state: reads, language: "de" } }]
+            if second <> "" then items.Push({ episode: { id: "e2", season: 1, number: 2 }, events: [{ text: "Event" }], translation: { state: second, language: "de" } })
+            return m.ok({ items: items })
+        end function
+
+        sub answer(state as Object, result as Object, now as Integer)
+            recaps.flow.answer(state, m.job, result, now)
+        end sub
+
+        @describe("spending")
+
+        @it("reads before it asks, asks once, and never asks when a recap is stored")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 100)
+            m.assertEqual(m.sent(state, 100), "")
+            m.assertEqual(m.sent(state, 1000000), "", "nor later")
+
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 100)
+            m.assertEqual(m.sent(state, 100), "POST previously")
+            m.assertEqual(m.job.request.body, { kind: "previously", app_language: "en", file_id: "7", playback_attempt_id: "a-1" })
+            m.answer(state, m.ok(m.section("preparing"), 202, "4"), 200)
+            m.assertEqual(m.sent(state, 4100), "", "the server's Retry-After")
+            m.assertEqual(m.sent(state, 4200), "GET /companion")
+            m.answer(state, m.ok(m.body(m.section("preparing"))), 4300)
+            m.assertEqual(m.sent(state, 7200), "")
+            m.assertEqual(m.sent(state, 7300), "GET /companion", "and reads on, never asking again")
+        end sub
+
+        @it("sends nothing at all for a refused recap until the viewer tries again, then reads first")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.refused(429, 30), 0)
+            m.assertEqual(recaps.flow.standing(state, "previously", 0), "failed")
+            m.assertEqual(recaps.flow.retryTime(state, "previously"), 30000)
+            m.assertEqual(recaps.flow.nextStep(state, 0), { type: "wait", at: 30000 }, "wakes to offer Try again")
+            m.assertEqual(m.sent(state, 900000), "")
+            recaps.flow.retry(state, 900000)
+            m.assertEqual(m.sent(state, 900000), "GET /companion")
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 900000)
+            m.assertEqual(m.sent(state, 900000), "POST previously")
+        end sub
+
+        @it("keeps a failed recap's cooldown, and reads a lost writer as failed")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("failed", { retry_after_seconds: 600 }))), 1000)
+            m.assertEqual(m.sent(state, 1000), "")
+            m.assertEqual(recaps.flow.retryTime(state, "previously"), 601000)
+
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.section("preparing"), 202), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 3000)
+            m.assertEqual(m.sent(state, 3000), "")
+            m.assertEqual(recaps.flow.standing(state, "previously", 3000), "failed")
+        end sub
+
+        @it("asks for last season only once its row is opened")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            closed = m.section("not_started", { range: { season: 1, first_episode: 8, last_episode: 10 } })
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("empty", { reason: "nothing_earlier" }), invalid, closed)), 0)
+            m.assertEqual(m.sent(state, 0), "")
+            recaps.flow.openLastSeason(state, true, 10)
+            m.assertEqual(m.sent(state, 10), "GET /companion")
+            m.assertEqual(m.job.request.query.open, "last_season")
+            m.answer(state, m.ok(m.body(m.section("empty", { reason: "nothing_earlier" }), invalid, closed)), 20)
+            m.assertEqual(m.sent(state, 20), "POST last_season")
+        end sub
+
+        @it("asks for nothing but last season when its row is opened, and keeps the wait of what is being written")
+        sub _()
+            closed = m.section("not_started")
+            nothing = m.section("empty", { reason: "nothing_earlier" })
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(nothing, invalid, closed)), 0)
+            recaps.flow.openLastSeason(state, true, 10)
+            m.sent(state, 10)
+            m.answer(state, m.ok(m.body(nothing, m.section("not_started"), closed)), 10)
+            m.assertEqual([m.sent(state, 10), recaps.flow.standing(state, "so_far", 10)], ["POST last_season", "failed"])
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(nothing, m.section("not_started"), closed)), 0)
+            m.assertEqual(m.sent(state, 0), "POST so_far")
+            m.answer(state, m.ok(m.section("preparing"), 202, "20"), 0)
+            recaps.flow.openLastSeason(state, true, 1000)
+            m.sent(state, 1000)
+            m.answer(state, m.ok(m.body(nothing, m.section("not_started"), closed)), 1000)
+            m.assertEqual(recaps.flow.retryTime(state, "so_far"), 20000)
+        end sub
+
+        @it("asks for no translation of a recap that only turned up in a later read")
+        sub _()
+            untranslated = { up_to_seconds: 600, exact: true, events: [{ text: "Event" }], translation: { state: "not_started", language: "de" } }
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"))), 0)
+            m.assertEqual(m.sent(state, 3000), "GET /companion")
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.ready(untranslated))), 3000)
+            m.assertEqual(m.sent(state, 3000), "", "nor on a timer")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(600, true, "preparing"))), 3000)
+            m.sent(state, 6000)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.ready(untranslated))), 6000)
+            m.assertEqual(m.sent(state, 6000), "", "nor once another device wrote it")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(300, m.section("preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.resumed(600, m.ready(untranslated))), 3000)
+            m.assertEqual(m.sent(state, 3000), "", "nor for another resume point")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(600, true, "preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.ready(untranslated))), 3000)
+            m.assertEqual(m.sent(state, 3000), "POST so_far", "but of one the viewer waits for")
+        end sub
+
+        @it("asks for no translation of a recap that failed, was refused, or lost its writer, until the viewer tries again")
+        @params("lost")
+        @params("failed")
+        @params("refused")
+        sub _(how as String)
+            state = m.title()
+            m.sent(state, 0)
+            if how = "refused"
+                m.answer(state, m.ok(m.resumed(600, m.section("not_started"), "preparing")), 0)
+                m.assertEqual(m.sent(state, 0), "POST so_far")
+                m.answer(state, m.refused(500), 0)
+            else if how = "failed"
+                m.answer(state, m.ok(m.resumed(600, m.section("failed"), "preparing")), 0)
+            else
+                m.answer(state, m.ok(m.resumed(600, m.section("preparing"), "preparing")), 0)
+                m.sent(state, 3000)
+                m.answer(state, m.ok(m.resumed(600, m.section("not_started"), "preparing")), 3000)
+            end if
+            untranslated = m.ready({ up_to_seconds: 600, exact: true, events: [{ text: "Event" }], translation: { state: "not_started", language: "de" } })
+            m.assertEqual(m.sent(state, 60000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, untranslated, "preparing")), 60000)
+            m.assertEqual(m.sent(state, 60000), "")
+            recaps.flow.retry(state, 61000)
+            m.sent(state, 61000)
+            m.answer(state, m.ok(m.resumed(600, untranslated, "preparing")), 61000)
+            m.assertEqual(m.sent(state, 61000), "POST so_far")
+        end sub
+
+        ' A recap ready up to seconds, its translation to language at reads.
+        function translated(seconds as Integer, reads as String, language = "de" as String) as Object
+            return m.ready({ up_to_seconds: seconds, exact: true, language: "en", events: [{ text: "Event" }], translation: { state: reads, language: language } })
+        end function
+
+        @it("asks for no translation after the request itself failed, or after reading failed, though last season is opened")
+        @params(false)
+        @params(true)
+        sub _(reading as Boolean)
+            state = m.title()
+            m.sent(state, 0)
+            if reading
+                m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 0)
+                for i = 1 to 3
+                    m.sent(state, i * 3000)
+                    m.answer(state, m.refused(0), i * 3000)
+                end for
+                recaps.flow.openLastSeason(state, true, 20000)
+            else
+                m.answer(state, m.ok(m.resumed(600, m.section("not_started"))), 0)
+                m.assertEqual(m.sent(state, 0), "POST so_far")
+                m.answer(state, m.ok(m.section("failed")), 0)
+            end if
+            m.assertEqual(m.sent(state, 20000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "not_started"))), 20000)
+            m.assertNotEqual(m.sent(state, 20000), "POST so_far")
+        end sub
+
+        @it("asks for nothing that only the original's read, another file, or a failed fallback turned up")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "ready"))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(300, m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.answer(state, m.refused(0), 0)
+            m.assertEqual(m.sent(state, 0), "", "the original's")
+
+            about = { contentId: "episode:lights-s01e04", fileId: "", attemptId: "", language: "en", movie: false }
+            state = recaps.flow.create(about, recaps.flow.CATCH_UP, 0, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 0)
+            other = m.resumed(600, m.translated(600, "not_started"))
+            other.target.file_id = "8"
+            m.sent(state, 3000)
+            m.answer(state, m.ok(other), 3000)
+            m.assertEqual(m.sent(state, 3000), "", "another file's")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"), "failed")), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "not_started", "ar"), "not_started")), 3000)
+            m.assertEqual(m.sent(state, 3000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.events(600, true), "not_started")), 3000)
+            m.assertEqual(m.sent(state, 3000), "", "one that had failed")
+        end sub
+
+        @it("asks for nothing once the resume point or the file comes back to one it had left")
+        @params(0, "7")
+        @params(300, "7")
+        @params(600, "8")
+        sub _(seconds as Integer, file as String)
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"), "preparing")), 0)
+            away = m.resumed(seconds, m.section("preparing"), "preparing")
+            if seconds = 0 then away.Delete("so_far")
+            away.target.file_id = file
+            m.sent(state, 3000)
+            m.answer(state, m.ok(away), 3000)
+            m.assertEqual(m.sent(state, 6000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "not_started"), "preparing")), 6000)
+            m.assertEqual(m.sent(state, 6000), "")
+        end sub
+
+        @it("asks for nothing once the resume point comes back to one the original's read had left")
+        @params(false)
+        @params(true)
+        sub _(overtaken as Boolean)
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.assertEqual([m.sent(state, 0), m.job.request.query.original], ["GET /companion", "true"])
+            if overtaken then recaps.flow.openLastSeason(state, true, 0)
+            m.answer(state, m.ok(m.resumed(0, m.section("preparing"))), 0)
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "not_started"))), 0)
+            m.assertNotEqual(m.sent(state, 0), "POST so_far")
+        end sub
+
+        @it("tries the first read of what the viewer opened three times, whatever failed before")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 0)
+            for i = 1 to 2
+                m.sent(state, i * 3000)
+                m.answer(state, m.refused(0), i * 3000)
+            end for
+            recaps.flow.openLastSeason(state, true, 7000)
+            m.sent(state, 7000)
+            m.answer(state, m.refused(0), 7000)
+            m.assertEqual(m.sent(state, 10000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 10000)
+            m.assertEqual(m.sent(state, 10000), "POST last_season")
+        end sub
+
+        @it("gives up on an original that never matches the usual read")
+        @params(600, "8")
+        @params(300, "7")
+        sub _(seconds as Integer, file as String)
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "ready"))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            reads = 0
+            while reads < 20 and m.sent(state, 0) <> ""
+                reads = reads + 1
+                answer = m.resumed(600, m.translated(600, "ready"))
+                if m.job.request.query.original <> invalid
+                    answer = m.resumed(seconds, m.events(seconds, true))
+                    answer.target.file_id = file
+                end if
+                m.answer(state, m.ok(answer), 0)
+            end while
+            m.assertEqual([reads, state.original, state.originalFailed, recaps.flow.shown(state).soFar.upTo], [6, false, true, 600])
+        end sub
+
+        @it("asks for the file the page's read named when the server chose it")
+        sub _()
+            state = recaps.flow.create({ contentId: "episode:lights-s01e04", fileId: "", attemptId: "", language: "en", movie: false }, recaps.flow.CATCH_UP, 0, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("not_started"))), 0)
+            m.assertEqual([m.sent(state, 0), m.job.request.body.file_id], ["POST so_far", "7"])
+        end sub
+
+        @it("still asks for last season when its row is opened as the last of three reads fails")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 0)
+            for i = 1 to 3
+                m.sent(state, i * 3000)
+                if i = 3 then recaps.flow.openLastSeason(state, true, 9000)
+                m.answer(state, m.refused(0), i * 3000)
+            end for
+            m.assertEqual(m.sent(state, 9000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.section("preparing"))), 9000)
+            m.assertEqual(m.sent(state, 9000), "POST last_season")
+        end sub
+
+        @it("drops the text of another file, and text past a point that moved back as it turns to the original")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(900, m.events(600, false, "preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.resumed(300, m.translated(300, "ready", "ar"))), 3000)
+            m.assertEqual([recaps.flow.shown(state).soFar, m.sent(state, 3000), m.job.request.query.original], [invalid, "GET /companion", "true"])
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.events(600, true, "preparing"))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.events(600, true, "preparing"))), 0)
+            other = m.resumed(600, m.events(600, true, "preparing"))
+            other.target.file_id = "8"
+            m.sent(state, 3000)
+            m.answer(state, m.ok(other), 3000)
+            m.assertEqual([state.originals, m.sent(state, 3000), m.job.request.query.original], [invalid, "GET /companion", "true"])
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(900, m.events(600, false, "preparing"))), 0)
+            other = m.resumed(900, m.translated(900, "ready", "ar"))
+            other.target.file_id = "8"
+            m.sent(state, 3000)
+            m.answer(state, m.ok(other), 3000)
+            m.assertInvalid(recaps.flow.shown(state), "as it turns to the original")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.translated(600, "ready"))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            other = m.resumed(600, m.events(600, true))
+            other.target.file_id = "8"
+            m.answer(state, m.ok(other), 0)
+            m.assertEqual([recaps.flow.shown(state), m.sent(state, 0), m.job.request.query.original], [invalid, "GET /companion", invalid], "as the original names another")
+            m.answer(state, m.ok(other), 0)
+            m.assertEqual([m.sent(state, 0), m.job.request.query.original], ["GET /companion", "true"], "then its original")
+        end sub
+
+        @it("asks for no episode the viewer did not open translated, nor for a language Roku cannot draw")
+        sub _()
+            previously = m.ready({ bullets: [m.bullet(1, "One")] })
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(previously, m.section("failed"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.episodes("not_started"), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            recaps.flow.openEpisode(state, "e1", 0)
+            recaps.flow.retry(state, 10)
+            state.due = { originals: 10 }
+            m.assertEqual([m.sent(state, 10), m.job.request.query.original], ["GET /companion", "true"])
+            m.answer(state, m.refused(0), 10)
+            m.assertEqual([state.original, m.sent(state, 10)], [false, ""], "the original's read failed")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(previously)), 0)
+            m.sent(state, 0)
+            arabic = m.episodes("not_started")
+            arabic.body.items[0].translation.language = "ar"
+            m.answer(state, arabic, 0)
+            m.assertEqual([m.sent(state, 0), m.job.request.query.original], ["GET /companion/earlier", "true"])
+            m.answer(state, m.episodes("ready"), 0)
+            recaps.flow.openEpisode(state, "e1", 10)
+            m.assertEqual(m.sent(state, 10), "")
+        end sub
+
+        @it("asks for nothing when reading again as written finds another resume point, but still for last season opened then")
+        sub _()
+            undrawn = m.ready({ up_to_seconds: 600, exact: true, language: "en", events: [{ text: "Event" }], translation: { state: "not_started", language: "ar" } })
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(629, undrawn)), 0)
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.answer(state, m.ok(m.resumed(300, m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(629, undrawn)), 0)
+            recaps.flow.openLastSeason(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(629, m.events(600, true))), 0)
+            m.assertEqual(m.sent(state, 0), "POST last_season")
+        end sub
+
+        @it("uses a read that was out as last season is opened for the rest alone, and reads again")
+        sub _()
+            nothing = m.section("empty", { reason: "nothing_earlier" })
+            state = m.title()
+            m.sent(state, 0)
+            recaps.flow.openLastSeason(state, true, 10)
+            m.answer(state, m.ok(m.body(nothing, m.events(600, true), m.section("not_started"))), 20)
+            m.assertEqual([state.read.soFar.upTo, m.sent(state, 20)], [600, "GET /companion"], "not asked on a read from before the click")
+            m.answer(state, m.ok(m.body(nothing, m.section("not_started"), m.section("not_started"))), 30)
+            m.assertEqual(m.sent(state, 30), "POST last_season", "So far was found stored, so it waits for Try again")
+            m.answer(state, m.ok(m.section("preparing"), 202), 30)
+            m.assertEqual(m.sent(state, 60000), "GET /companion")
+        end sub
+
+        @it("drops text past a resume point that moved back, even from a read it does not otherwise use")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(600, true))), 0)
+            m.sent(state, 3000)
+            recaps.flow.retry(state, 3100)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(300, true))), 3200)
+            m.assertEqual(state.read.soFar.upTo, 300)
+        end sub
+
+        @it("drops that text from an original that last season's row overtook, and moves the resume point with it")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(600, m.events(600, true))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.assertEqual([m.sent(state, 0), m.job.request.query.original], ["GET /companion", "true"])
+            recaps.flow.openLastSeason(state, true, 10)
+            m.answer(state, m.ok(m.resumed(300, m.events(300, true))), 20)
+            shown = recaps.flow.shown(state)
+            m.assertEqual([shown.soFar.upTo, shown.target.resumeSeconds], [300, 300])
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(629, m.events(600, true))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(601, m.events(600, true))), 0)
+            m.assertEqual(state.read.target.resumeSeconds, 601, "within the same recap too")
+        end sub
+
+        @it("asks for the recap of a new resume point while the wait for the one before stands")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.resumed(300, m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "POST so_far")
+            m.answer(state, m.ok(m.section("preparing"), 202, "20"), 0)
+            state = recaps.flow.create(state.about, recaps.flow.CATCH_UP, 0, 5000, state.ledger)
+            m.assertEqual(m.sent(state, 19999), "", "the server's wait")
+            m.assertEqual(m.sent(state, 20000), "GET /companion")
+            m.answer(state, m.ok(m.resumed(600, m.section("not_started"))), 20000)
+            m.assertEqual(m.sent(state, 20000), "POST so_far")
+        end sub
+
+        @it("keeps an episode's translation when the read of one opened before it fails")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.episodes("not_started", "ready"), 0)
+            recaps.flow.openEpisode(state, "e1", 10)
+            m.sent(state, 10)
+            recaps.flow.openEpisode(state, "e2", 20)
+            for i = 0 to 2
+                m.answer(state, m.refused(0), 20 + i * 3000)
+                m.sent(state, 20 + (i + 1) * 3000)
+            end for
+            m.assertEqual(recaps.flow.openedEpisode(state).translation.state, "ready")
+        end sub
+
+        @it("does not ask for an episode opened while another's read was out")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.episodes("not_started", "ready"), 0)
+            recaps.flow.openEpisode(state, "e1", 10)
+            m.assertEqual(m.sent(state, 10), "GET /companion/earlier")
+            recaps.flow.openEpisode(state, "e2", 20)
+            m.answer(state, m.episodes("not_started", "not_started"), 30)
+            m.assertEqual(m.sent(state, 30), "")
+        end sub
+
+        @it("does not ask for a recap that was stored a moment ago, when it is read again as written")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ language: "en", bullets: [m.bullet(1, "One")], translation: { state: "not_started", language: "ar" } }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"), m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "")
+        end sub
+
+        @it("never sends a recap request for Just said")
+        sub _()
+            state = m.player("justSaid", 766.48)
+            m.assertEqual(m.sent(state, 0), "GET /dialogue/lines")
+            m.assertEqual(m.job.request.query, { file_id: "7", at: "766.4", language: "en" })
+            m.answer(state, m.ok({ state: "preparing", lines: [] }), 0)
+            m.assertEqual(m.sent(state, 3000), "GET /dialogue/lines")
+            m.answer(state, m.ok({ state: "ready", lines: [{ text: "Hi", start_seconds: 760, end_seconds: 762 }] }), 3000)
+            m.assertEqual(m.sent(state, 100000), "")
+        end sub
+
+        @it("keeps the server's wait through choosing the section again, closing, and opening, for every recap")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.refused(429, 30), 0)
+            recaps.flow.select(state, "previously", 60, 1000)
+            m.assertEqual(m.sent(state, 1000), "GET /companion")
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 1000)
+            m.assertEqual(m.sent(state, 1000), "", "the same pill again")
+            again = recaps.flow.create(state.about, "soFar", 766, 2000, state.ledger)
+            recaps.flow.reported(again, 766)
+            m.sent(again, 2000)
+            m.answer(again, m.ok(m.body(m.ready(), m.section("not_started"))), 2000)
+            m.assertEqual(recaps.flow.nextStep(again, 2000), { type: "wait", at: 30000 }, "another recap, in a reader opened anew")
+            m.assertEqual([m.sent(again, 30000), recaps.flow.standing(again, "so_far", 30000)], ["", "failed"], "nor by itself once the wait is over")
+            recaps.flow.retry(again, 30000)
+            m.assertEqual(m.sent(again, 30000), "GET /companion", "Try again reads first")
+            m.answer(again, m.ok(m.body(m.ready(), m.section("not_started"))), 30000)
+            m.assertEqual(m.sent(again, 30000), "POST so_far")
+        end sub
+
+        @it("keeps the wait of a recap being written and of a refused read through choosing the section again")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.section("preparing"), 202, "20"), 0)
+            recaps.flow.select(state, "previously", 60, 1000)
+            m.assertEqual([m.sent(state, 19999), m.sent(state, 20000)], ["", "GET /companion"])
+
+            state = m.player("justSaid", 766)
+            m.sent(state, 0)
+            m.answer(state, m.refused(503, 20), 0)
+            recaps.flow.select(state, "justSaid", 766, 1000)
+            m.assertEqual([m.sent(state, 19999), m.sent(state, 20000)], ["", "GET /dialogue/lines"])
+        end sub
+
+        @it("never asks on what an earlier read said, though the new read has to wait")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.refused(500), 0)
+            recaps.flow.retry(state, 10)
+            m.assertEqual(m.sent(state, 10), "GET /companion")
+            m.answer(state, m.refused(503, 20), 10)
+            m.assertEqual(m.sent(state, 5000), "", "the read failed")
+            recaps.flow.select(state, "previously", 60, 6000)
+            m.assertEqual([m.sent(state, 6000), m.sent(state, 20010)], ["", "GET /companion"])
+        end sub
+
+        @it("asks for nothing that a later read finds missing, until the viewer tries again")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("failed"), m.section("preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("not_started"), m.section("preparing"))), 3000)
+            m.assertEqual([m.sent(state, 3000), recaps.flow.standing(state, "previously", 3000)], ["", "failed"])
+        end sub
+
+        @it("reads but asks for nothing after a move back, unless what the viewer opened was not read yet")
+        @params(true, "")
+        @params(false, "POST so_far")
+        sub _(wasRead as Boolean, expected as String)
+            state = m.player("soFar", 751)
+            recaps.flow.reported(state, 751)
+            m.sent(state, 0)
+            if wasRead then m.answer(state, m.ok(m.body(m.ready(), m.events(750, true))), 0)
+            recaps.flow.moved(state, 749, 10)
+            m.assertEqual(m.sent(state, 10), "GET /companion")
+            m.answer(state, m.ok(m.body(m.ready(), m.section("not_started"))), 10)
+            m.assertEqual(m.sent(state, 10), expected)
+        end sub
+
+        @it("does not ask by itself for an episode's translation another client's writer left, but does when it is opened again")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.episodes("preparing"), 0)
+            recaps.flow.openEpisode(state, "e1", 10)
+            m.assertEqual(m.sent(state, 10), "GET /companion/earlier")
+            m.answer(state, m.episodes("preparing"), 10)
+            m.assertEqual(m.sent(state, 3010), "GET /companion/earlier")
+            m.answer(state, m.episodes("not_started"), 3010)
+            m.assertEqual(m.sent(state, 3010), "")
+            recaps.flow.openEpisode(state, "", 3100)
+            recaps.flow.openEpisode(state, "e1", 3200)
+            m.assertEqual(m.sent(state, 3200), "GET /companion/earlier", "a new read first")
+            m.answer(state, m.episodes("not_started"), 3200)
+            m.assertEqual(m.sent(state, 3200), "POST episode")
+            m.answer(state, m.ok(m.section("preparing"), 202), 3200)
+            recaps.flow.openEpisode(state, "e1", 3300)
+            m.assertEqual(m.sent(state, 3300), "GET /companion/earlier")
+            m.answer(state, m.episodes("preparing"), 3300)
+            m.assertEqual(m.sent(state, 3300), "", "once")
+        end sub
+
+        @it("tries a failed read of the episodes again, then says the opened one's translation failed")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.episodes("preparing"), 0)
+            recaps.flow.openEpisode(state, "e1", 0)
+            for i = 0 to 2
+                m.assertEqual(m.sent(state, i * 3000), "GET /companion/earlier")
+                m.answer(state, m.refused(0), i * 3000)
+            end for
+            m.assertEqual([m.sent(state, 60000), recaps.flow.openedEpisode(state).translation.state], ["", "failed"])
+            recaps.flow.openEpisode(state, "e1", 60000)
+            m.assertEqual(m.sent(state, 60000), "GET /companion/earlier", "opening it again reads it")
+        end sub
+
+        @it("asks on nothing read before Try again was chosen, nor for a recap a later read brings up")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("failed"), m.section("preparing"))), 0)
+            m.assertEqual(m.sent(state, 3000), "GET /companion")
+            recaps.flow.retry(state, 3100)
+            m.answer(state, m.ok(m.body(m.section("not_started"), m.section("preparing"))), 3200)
+            m.assertEqual(m.sent(state, 3200), "GET /companion", "the poll was sent before")
+            m.answer(state, m.ok(m.body(m.section("not_started"), m.section("preparing"))), 3300)
+            m.assertEqual(m.sent(state, 3300), "POST previously")
+
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.section("not_started"))), 3000)
+            m.assertEqual(m.sent(state, 3000), "")
+        end sub
+
+        @it("does not ask by itself for a recap another client's writer left")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 3000)
+            m.assertEqual([m.sent(state, 3000), recaps.flow.standing(state, "previously", 3000)], ["", "failed"])
+        end sub
+
+        @it("reads but asks for nothing while the title page's version is not settled")
+        sub _()
+            state = m.title()
+            state.about.holds = true
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.answer(state, m.ok(m.body(m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 60000), "")
+        end sub
+
+        @it("asks for nothing on a library that is off")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("off"), invalid, m.section("off"))), 0)
+            m.assertEqual(m.sent(state, 0), "")
+            m.assertEqual(recaps.flow.standing(state, "previously", 0), "off")
+            state = m.player()
+            m.sent(state, 0)
+            m.answer(state, m.refused(409), 0)
+            m.assertEqual(m.sent(state, 60000), "")
+            m.assertEqual(recaps.flow.standing(state, "previously", 60000), "off")
+        end sub
+
+        @describe("So far")
+
+        @it("waits for an accepted progress report near the point, then asks for that point")
+        sub _()
+            state = m.player("soFar", 766)
+            recaps.flow.reported(state, 700)
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.assertEqual(m.job.request.query.at, "766")
+            m.answer(state, m.ok(m.body(m.ready(), m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "report")
+            m.assertEqual(m.sent(state, 10), "", "one report")
+            recaps.flow.reported(state, 766)
+            m.assertEqual(m.sent(state, 500), "POST so_far")
+            m.assertEqual(m.job.request.body.at_seconds, 766)
+        end sub
+
+        @it("gives up on a report nobody accepts, without asking")
+        sub _()
+            state = m.player("soFar", 766)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready(), m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "report")
+            m.assertEqual(m.sent(state, 20000), "")
+            m.assertEqual(recaps.flow.standing(state, "so_far", 20000), "failed")
+        end sub
+
+        @it("sends nothing before two minutes")
+        sub _()
+            state = m.player("soFar", 119)
+            m.assertEqual(state.trouble, "early")
+            m.assertEqual(m.sent(state, 60000), "")
+        end sub
+
+        @it("keeps the older recap on screen while a newer one is written, and never swaps it under the viewer")
+        sub _()
+            state = m.player("soFar", 766)
+            recaps.flow.reported(state, 766)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready(), m.events(600, false, "not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.section("preparing"), 202), 0)
+            m.assertEqual([state.read.soFar.state, state.read.soFar.items[0].text], ["preparing", "Up to 600"], "the answer has no events of its own")
+            recaps.flow.setRowFocused(state, true)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.ready(), m.events(750, true))), 3000)
+            m.assertEqual(state.read.soFar.items[0].text, "Up to 600")
+            m.assertEqual(m.sent(state, 100000), "", "the newer one is in")
+            recaps.flow.setRowFocused(state, false)
+            m.assertEqual(state.read.soFar.items[0].text, "Up to 750")
+        end sub
+
+        @describe("what may be shown")
+
+        @it("drops text from past a move back, and an answer already on its way")
+        sub _()
+            state = m.player("soFar", 766)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready(), m.events(750, true))), 0)
+            recaps.flow.moved(state, 765, 10)
+            m.assertNotInvalid(state.read, "a seek's rounding is no move")
+            recaps.flow.moved(state, 400, 10)
+            m.assertInvalid(state.read)
+            m.assertEqual(m.sent(state, 10), "GET /companion")
+            m.assertEqual(m.job.request.query.at, "400")
+            late = m.job
+            recaps.flow.moved(state, 200, 20)
+            m.assertFalse(recaps.flow.answer(state, late, m.ok(m.body(m.ready(), m.events(390, true))), 30))
+            m.assertInvalid(state.read)
+            recaps.flow.moved(state, 60, 40)
+            m.assertEqual([state.trouble, m.sent(state, 40)], ["early", ""])
+        end sub
+
+        @it("drops text from past even a short move back")
+        sub _()
+            state = m.player("soFar", 751)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready(), m.events(750, true))), 0)
+            recaps.flow.moved(state, 749, 10)
+            m.assertInvalid(state.read)
+
+            state = m.player("justSaid", 766)
+            m.sent(state, 0)
+            recaps.flow.moved(state, 765, 5)
+            m.assertEqual(m.sent(state, 5), "GET /dialogue/lines", "an answer on its way may hold a later line")
+            m.assertEqual(m.job.request.query.at, "765.0")
+            m.answer(state, m.ok({ state: "ready", lines: [{ text: "Hi", start_seconds: 760, end_seconds: 762 }] }), 5)
+            recaps.flow.moved(state, 763, 10)
+            m.assertNotInvalid(state.said)
+            recaps.flow.moved(state, 761, 15)
+            m.assertInvalid(state.said)
+        end sub
+
+        @it("keeps nothing of a title the server refuses")
+        @params(403)
+        @params(404)
+        @params(409)
+        sub _(status as Integer)
+            state = m.player("soFar", 766)
+            recaps.flow.reported(state, 766)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready(), m.events(600, false, "not_started"))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.refused(status), 0)
+            m.assertEqual([state.read, state.kept, m.sent(state, 60000)], [invalid, {}, ""])
+        end sub
+
+        @it("never brings back So far's text from before a move the original found, or one with no So far")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(600, false))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(300, false))), 0)
+            recaps.flow.showOriginal(state, false, 10)
+            m.assertEqual([recaps.flow.shown(state).soFar.upTo, m.sent(state, 10)], [300, "GET /companion"])
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(300, false))), 10)
+            recaps.flow.showOriginal(state, true, 10)
+            m.sent(state, 3010)
+            m.answer(state, m.ok(m.body(m.section("preparing"))), 3010)
+            m.assertInvalid(recaps.flow.shown(state).soFar)
+        end sub
+
+        @it("says Just said failed when the server refuses it")
+        sub _()
+            state = m.player("justSaid", 766)
+            m.sent(state, 0)
+            m.answer(state, m.refused(403), 0)
+            m.assertEqual([state.said.state, m.sent(state, 60000)], ["failed", ""])
+        end sub
+
+        @it("drops the original with So far's when the resume point moved")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(600, false))), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(600, false))), 0)
+            m.sent(state, 3000)
+            m.answer(state, m.ok(m.body(m.section("preparing"), m.events(300, false))), 3000)
+            m.assertEqual([recaps.flow.shown(state).soFar.upTo, m.sent(state, 3000), m.job.request.query.original], [300, "GET /companion", "true"])
+        end sub
+
+        @it("keeps nothing when the refusal comes to the original, or to older episodes")
+        @params("original")
+        @params("earlier")
+        sub _(what as String)
+            state = m.player()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")], translation: { state: "ready", language: "de" } }))), 0)
+            if what = "original" then recaps.flow.showOriginal(state, true, 0) else recaps.flow.openEarlier(state, "", 0)
+            m.sent(state, 0)
+            m.answer(state, m.refused(404), 0)
+            m.assertEqual([recaps.flow.shown(state), state.earlier, recaps.flow.standing(state, "previously", 0)], [invalid, invalid, "failed"])
+        end sub
+
+        @it("reads odd answers as missing text, not as text")
+        sub _()
+            read = recaps.wire.readOf({ previously: { state: "ready", bullets: [{ text: 12 }, "x", invalid, { text: "Kept", line: { text: 7, start_seconds: 1 } }] }, last_season: { state: "ready", range: { season: 1 } }, target: "x" })
+            m.assertEqual([read.previously.items.Count(), read.previously.items[0].line, read.lastSeason.range, read.target], [1, invalid, invalid, invalid])
+            m.assertInvalid(recaps.wire.readOf([]))
+            state = m.player()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ translation: { state: 7, language: "de" } }))), 0)
+            m.assertEqual([m.sent(state, 0), recaps.wire.linesOf({ state: true }).state], ["", "true"])
+        end sub
+
+        @it("drops a So far read before when playback moved back while another section was open")
+        sub _()
+            state = m.player("soFar", 766)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready(), m.events(750, true))), 0)
+            recaps.flow.select(state, "previously", 766, 10)
+            recaps.flow.moved(state, 300, 20)
+            recaps.flow.select(state, "soFar", 300, 30)
+            m.assertInvalid(state.read)
+        end sub
+
+        @it("shows a recap as written, asking for no translation, in a language Roku cannot draw")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ language: "en", bullets: [m.bullet(1, "One")], translation: { state: "not_started", language: "ar" } }))), 0)
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.assertEqual(m.job.request.query.original, "true")
+            m.answer(state, m.ok(m.body(m.ready({ language: "en", bullets: [m.bullet(1, "One")] }))), 0)
+            m.assertEqual(m.sent(state, 0), "")
+        end sub
+
+        @describe("translation")
+
+        @it("asks once for a ready recap's translation, and keeps the original when that is refused")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            written = m.ready({ language: "en", bullets: [m.bullet(1, "One")], translation: { state: "not_started", language: "de" } })
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(written)), 0)
+            m.assertEqual(m.sent(state, 0), "POST previously")
+            m.answer(state, m.refused(503, 5), 0)
+            m.assertEqual(m.sent(state, 60000), "")
+            m.assertEqual([recaps.flow.standing(state, "previously", 60000), state.read.previously.items[0].text], ["ready", "One"])
+        end sub
+
+        @describe("failures")
+
+        @it("tries a failing read three times, honours Retry-After, then offers Try again")
+        sub _()
+            state = m.player()
+            m.sent(state, 0)
+            m.answer(state, m.refused(503, 7), 0)
+            m.assertEqual(m.sent(state, 6999), "")
+            m.assertEqual(m.sent(state, 7000), "GET /companion")
+            m.answer(state, m.refused(0), 7000)
+            m.assertEqual(m.sent(state, 10000), "GET /companion")
+            m.answer(state, m.refused(0), 10000)
+            m.assertEqual(m.sent(state, 100000), "")
+            m.assertEqual([recaps.flow.standing(state, "previously", 100000), recaps.flow.retryTime(state, "previously")], ["failed", 10000])
+        end sub
+
+        @it("stops saying it translates once reading fails, and still translates an episode opened then")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")], translation: { state: "preparing", language: "de" } }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.episodes("not_started"), 0)
+            for i = 1 to 3
+                m.assertEqual(m.sent(state, i * 3000), "GET /companion")
+                m.answer(state, m.refused(0), i * 3000)
+            end for
+            m.assertEqual(state.read.previously.translation.state, "failed")
+            recaps.flow.openEpisode(state, "e1", 20000)
+            m.assertEqual(m.sent(state, 20000), "GET /companion/earlier")
+            m.answer(state, m.episodes("not_started"), 20000)
+            m.assertEqual(m.sent(state, 20000), "POST episode")
+        end sub
+
+        @it("calls an untranslated recap's translation failed once reading it again fails")
+        sub _()
+            state = m.player()
+            recaps.flow.reported(state, 60)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")], translation: { state: "not_started", language: "de" } }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.refused(500), 0)
+            recaps.flow.select(state, "previously", 60, 100)
+            for i = 0 to 2
+                m.assertEqual(m.sent(state, 100 + i * 3000), "GET /companion")
+                m.answer(state, m.refused(0), 100 + i * 3000)
+            end for
+            m.assertEqual([state.read.previously.translation.state, m.sent(state, 60000)], ["failed", ""])
+        end sub
+
+        @it("reads the originals again once last season is opened")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("empty"), m.events(600, true), m.ready())), 0)
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.section("empty"), m.events(600, true), m.ready())), 0)
+            recaps.flow.openLastSeason(state, true, 10)
+            m.sent(state, 10)
+            m.answer(state, m.ok(m.body(m.section("empty"), m.events(600, true), m.ready({ bullets: [m.bullet(1, "One")] }))), 10)
+            m.assertEqual([m.sent(state, 10), m.job.request.query.original, m.job.request.query.open], ["GET /companion", "true", "last_season"])
+        end sub
+
+        @describe("the title page")
+
+        @it("asks for both recaps without a playback attempt or a point, then reads the episodes")
+        sub _()
+            state = m.title()
+            m.assertEqual(m.sent(state, 0), "GET /companion")
+            m.assertEqual(m.job.request.query, { app_language: "en", file_id: "7", title_page: "true" })
+            m.answer(state, m.ok(m.body(m.section("not_started"), m.section("not_started"))), 0)
+            m.assertEqual(m.sent(state, 0), "POST so_far")
+            m.assertEqual(m.job.request.body, { kind: "so_far", app_language: "en", file_id: "7" })
+            m.assertEqual(m.sent(state, 0), "", "one request at a time")
+        end sub
+
+        @it("reads the episodes once Previously on is ready, and translates one only when it is opened")
+        sub _()
+            state = m.title()
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 0)
+            m.assertEqual(m.sent(state, 0), "GET /companion/earlier")
+            m.assertEqual(m.job.request.query.recapped, "true")
+            m.answer(state, m.episodes("not_started"), 0)
+            m.assertEqual(m.sent(state, 0), "")
+            recaps.flow.showOriginal(state, true, 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok(m.body(m.ready({ bullets: [m.bullet(1, "One")] }))), 0)
+            m.sent(state, 0)
+            m.answer(state, m.ok({ items: [] }), 0)
+            recaps.flow.openEpisode(state, "e1", 5)
+            m.assertEqual(m.sent(state, 5), "", "the viewer reads the original")
+            recaps.flow.showOriginal(state, false, 5)
+            m.assertEqual(m.sent(state, 5), "GET /companion/earlier")
+            m.answer(state, m.episodes("not_started"), 10)
+            m.assertEqual(m.sent(state, 10), "POST episode")
+            m.assertEqual(m.job.request.body.episode_id, "e1")
+            m.answer(state, m.ok(m.section("preparing"), 202), 10)
+            m.assertEqual(m.sent(state, 3010), "GET /companion/earlier")
+        end sub
+
+        @describe("opening")
+
+        @it("opens on the section the moment asks for")
+        @params(60, false, 1, 4, "previously")
+        @params(60, true, 1, 4, "previously")
+        @params(60, false, 2, 1, "previously")
+        @params(60, false, 1, 1, "justSaid")
+        @params(60, false, 0, 3, "justSaid")
+        @params(120, true, 1, 4, "soFar")
+        @params(120, false, 1, 4, "justSaid")
+        sub _(position as Integer, paused as Boolean, season as Integer, episode as Integer, expected as String)
+            m.assertEqual(recaps.flow.firstSection({ recaps: true, movie: false, season: season, episode: episode, paused: paused, position: position }), expected)
+            m.assertEqual(recaps.flow.firstSection({ recaps: false, movie: false, season: season, episode: episode, paused: paused, position: position }), "justSaid")
+        end sub
+
+        @it("offers Catch Me Up by the page's own read when it has one, else by what the page knows")
+        sub _()
+            first = { movie: false, season: 1, episode: 1, firstSeason: 1, resumeSeconds: -1 }
+            later = { movie: false, season: 1, episode: 2, firstSeason: 1, resumeSeconds: -1 }
+            m.assertFalse(recaps.flow.offersCatchUp(false, later), "the server has no recaps")
+            m.assertFalse(recaps.flow.offersCatchUp(true, first))
+            m.assertTrue(recaps.flow.offersCatchUp(true, later))
+            m.assertTrue(recaps.flow.offersCatchUp(true, { movie: false, season: 1, episode: 1, firstSeason: 1, resumeSeconds: 200 }))
+            m.assertTrue(recaps.flow.offersCatchUp(true, { movie: false, season: 2, episode: 1, firstSeason: 1, resumeSeconds: -1 }))
+            m.assertFalse(recaps.flow.offersCatchUp(true, { movie: false, season: 0, episode: 4, firstSeason: 1, resumeSeconds: 500 }), "a special")
+            m.assertFalse(recaps.flow.offersCatchUp(true, { movie: true, resumeSeconds: 100 }))
+            m.assertTrue(recaps.flow.offersCatchUp(true, { movie: true, resumeSeconds: 120 }))
+            off = recaps.wire.readOf(m.body(m.section("off"), invalid, m.section("off")))
+            m.assertFalse(recaps.flow.offersCatchUp(true, later, off))
+        end sub
+    end class
+end namespace
