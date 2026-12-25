@@ -195,11 +195,11 @@ namespace recaps.flow
         state.grants[markKey(state, key)] = ""
     end sub
 
-    sub revokeAll(state as Object)
+    ' Every grant whose key contains only, for whatever file or point.
+    sub revokeAll(state as Object, only = "" as String)
         for each key in state.grants.Keys()
-            state.grants[key] = ""
+            if isNamed(key, only) then state.grants[key] = ""
         end for
-        if state.stale then state.wanted = NOTHING
     end sub
 
     sub openLastSeason(state as Object, unfold as Boolean, now as Dynamic)
@@ -434,7 +434,7 @@ namespace recaps.flow
         else if op = "earlier"
             out.request = recaps.wire.earlierRequest(about.contentId, { fileId: about.fileId, cursor: state.earlier.cursor })
         else
-            out.request = recaps.wire.earlierRequest(about.contentId, { fileId: targetFile(state), recapped: true, language: about.language, original: op = "episodesOriginal" or state.asWritten })
+            out.request = recaps.wire.earlierRequest(about.contentId, { fileId: state.fileId, recapped: true, language: about.language, original: op = "episodesOriginal" or state.asWritten })
         end if
         return out
     end function
@@ -469,9 +469,7 @@ namespace recaps.flow
 
     function askJob(state as Object, kind as String, key as String, episodeId as String) as Object
         about = state.about
-        fileId = about.fileId
-        if kind = recaps.wire.KIND_EPISODE then fileId = targetFile(state)
-        request = recaps.wire.recapRequest(about.contentId, { kind: kind, fileId: fileId, attemptId: about.attemptId, at: state.at, episodeId: episodeId, language: about.language })
+        request = recaps.wire.recapRequest(about.contentId, { kind: kind, fileId: state.fileId, attemptId: about.attemptId, at: state.at, episodeId: episodeId, language: about.language })
         return { op: "ask", kind: kind, key: key, request: request }
     end function
 
@@ -502,12 +500,6 @@ namespace recaps.flow
         return ask.kind = recaps.wire.SO_FAR and Abs(state.reportedAt - state.at) > REPORT_NEAR
     end function
 
-    ' The file a title page's read named, which its episode reads need.
-    function targetFile(state as Object) as String
-        if state.read <> invalid and state.read.target <> invalid and state.read.target.fileId <> "" then return state.read.target.fileId
-        return util.text(state.about.fileId)
-    end function
-
     ' --- Answers ------------------------------------------------------------------
 
     ' The answer (api.resultOf) to job. False when nothing waits for it.
@@ -534,7 +526,15 @@ namespace recaps.flow
         else if op = "read"
             fresh = invalid
             if ok then fresh = recaps.wire.readOf(result.body)
-            if fresh = invalid then readFailed(state, "read", result, now) else settle(state, fresh, done.lastSeasonTurn = state.lastSeasonTurn, now)
+            newest = done.lastSeasonTurn = state.lastSeasonTurn
+            if fresh <> invalid
+                settle(state, fresh, newest, now)
+            else if newest or result.status = 422
+                readFailed(state, "read", result, now)
+            else
+                ' Last season was opened since: its own read is due.
+                state.failures = 0
+            end if
         else if op = "originals" and done.lastSeasonTurn <> state.lastSeasonTurn
             ' Last season was opened since, which this does not hold.
             if ok then trim(state, recaps.wire.readOf(result.body), now)
@@ -542,6 +542,8 @@ namespace recaps.flow
         else if op = "originals"
             fresh = invalid
             if ok then fresh = recaps.wire.readOf(result.body)
+            if fresh <> invalid then takeFile(state, fresh, now)
+            if state.read = invalid then state.due.read = now
             state.originals = fresh
             state.originalFailed = fresh = invalid
             if fresh = invalid
@@ -556,7 +558,6 @@ namespace recaps.flow
                     revoke(state, recaps.wire.SO_FAR)
                     state.due.read = now
                 end if
-                if isOtherFile(state, fresh) then state.due.read = now
             end if
         else if op = "earlier"
             page = invalid
@@ -613,7 +614,11 @@ namespace recaps.flow
         state.failures = 0
         state.readAt = now
         takeFile(state, fresh, now)
-        if fresh.target <> invalid then state.resumePoint = recaps.wire.pointOf(fresh.target.resumeSeconds)
+        point = state.resumePoint
+        if fresh.target <> invalid then point = recaps.wire.pointOf(fresh.target.resumeSeconds)
+        ' A grant does not wait for its point, or for So far, to come back.
+        if fresh.soFar = invalid or point <> state.resumePoint then revokeAll(state, recaps.wire.SO_FAR)
+        state.resumePoint = point
         waiting = false
         undrawn = false
         for each kind in kinds(state)
@@ -708,7 +713,9 @@ namespace recaps.flow
 
     ' Drops So far's text past where fresh, a read not otherwise used, ends.
     sub trim(state as Object, fresh as Dynamic, now as Dynamic)
-        if fresh = invalid or state.read = invalid then return
+        if fresh = invalid then return
+        takeFile(state, fresh, now)
+        if state.read = invalid then return
         takeResume(state, fresh)
         if upToIn(fresh) >= upToIn(state.read) then return
         state.read.soFar = fresh.soFar
@@ -721,20 +728,21 @@ namespace recaps.flow
         if fresh.target <> invalid and state.read.target <> invalid then state.read.target.resumeSeconds = fresh.target.resumeSeconds
     end sub
 
-    function isOtherFile(state as Object, fresh as Object) as Boolean
-        return fresh.target <> invalid and fresh.target.fileId <> "" and fresh.target.fileId <> state.fileId
-    end function
-
-    ' A title page may leave the file to the server. Nothing kept of another
-    ' one stays.
+    ' A title page may leave the file to the server. Once a read names
+    ' another, nothing read or granted for the one before stays.
     sub takeFile(state as Object, fresh as Object, now as Dynamic)
-        if not isOtherFile(state, fresh) then return
+        if fresh.target = invalid or fresh.target.fileId = "" or fresh.target.fileId = state.fileId then return
         state.fileId = fresh.target.fileId
+        revokeAll(state)
         if state.read = invalid then return
         dropOriginals(state, now)
+        state.read = invalid
+        state.held = invalid
         state.episodes = invalid
         state.episodesOriginal = invalid
+        state.opened = ""
         state.wantedEpisode = ""
+        state.loadingSince = now
         state.due.Delete("episodes")
         state.due.Delete("episodesOriginal")
     end sub
@@ -889,6 +897,7 @@ namespace recaps.flow
         end if
         state.failures = 0
         revokeAll(state)
+        if state.stale then state.wanted = NOTHING
         state.trouble = "failed"
         state.troubleUntil = now + wait
         ' Nobody follows a translation any more either.
