@@ -17,7 +17,7 @@
 # The commit defaults to the pin below; fetch it in the checkout first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pinned=dc70f2a05148f08f3e4f8d71dc31173e4ffa612f
+pinned=8050e77854ea9c338970dccb3293591790a44186
 server=${1:?usage: scripts/sync-fixtures.sh <silo-server checkout> [commit]}
 commit=${2:-$pinned}
 
@@ -96,6 +96,7 @@ SETTINGS = [
     "playback.subtitle_language", "playback.subtitle_mode", "playback.show_forced_subtitles",
     "catalog.metadata_language",
     "ui.theme_music_enabled", "ui.theme_music_loop",
+    "tv.live_buffer_seconds",
 ]
 MANIFEST = "contracts/settings/v1/manifest.json"
 MANIFEST_OUT = "settings/manifest.json"

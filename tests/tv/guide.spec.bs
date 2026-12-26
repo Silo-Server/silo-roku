@@ -1,0 +1,372 @@
+import "pkg:/source/tv/guide.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+
+namespace tests
+
+    @suite("tv guide")
+    class TvGuideTests extends rooibos.BaseTestSuite
+
+        ' Reads a block until its first wantRows rows are whole: each query
+        ' is answered from answers, keyed "<restarts>|<start offset in
+        ' hours>|<cursor>", with a page (tests.tvData.page) or a failure
+        ' kind. Gives the queries' keys in order.
+        function drain(reader as Object, wantRows as Integer, answers as Object) as Object
+            asked = []
+            for i = 1 to 40
+                found = tv.guide.nextQuery(reader, wantRows)
+                if found = invalid then exit for
+                hours = (found.query.start - tests.tvData.start()) \ tests.tvData.HOUR
+                key = reader.restarts.ToStr() + "|" + hours.ToStr() + "|" + found.query.cursor
+                asked.Push(key)
+                answer = answers[key]
+                if answer = invalid then m.fail("no answer for " + key)
+                if answer = invalid then exit for
+                if type(answer) = "roAssociativeArray"
+                    tv.guide.applyPage(reader, found.pass, answer)
+                else
+                    tv.guide.failed(reader, answer)
+                end if
+            end for
+            return asked
+        end function
+
+        function block() as Object
+            return tv.guide.newReader(tests.tvData.start(), tests.tvData.start() + 6 * tests.tvData.HOUR)
+        end function
+
+        ' [[start, end, "program" | "unavailable"]] of a row, in hours
+        ' from the block's start.
+        function spans(reader as Object, channelId as String) as Object
+            out = []
+            for each cell in reader.rows[channelId].cells
+                status = "unavailable"
+                if cell.p <> invalid then status = "program"
+                out.Push([(cell.s - tests.tvData.start()) \ tests.tvData.HOUR, (cell.e - tests.tvData.start()) \ tests.tvData.HOUR, status])
+            end for
+            return out
+        end function
+
+        @describe("reading a block")
+
+        @it("follows the cursor through every page of channels")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            asked = m.drain(reader, 100, {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 6 * h)]]], { cursor: "c1", hasMore: true }),
+                "0|0|c1": tests.tvData.page([["b", [tests.tvData.program("b", t, t + 6 * h)]]])
+            })
+            m.assertEqual(asked, ["0|0|", "0|0|c1"])
+            m.assertEqual(reader.order, ["a", "b"])
+            m.assertTrue(tv.guide.exhausted(reader))
+        end sub
+
+        @it("reads only the pages the viewer is near, and goes on when asked for more rows")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            answers = {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 6 * h)]]], { cursor: "c1", hasMore: true }),
+                "0|0|c1": tests.tvData.page([["b", [tests.tvData.program("b", t, t + 6 * h)]]])
+            }
+            m.assertEqual(m.drain(reader, 1, answers), ["0|0|"])
+            m.assertEqual(reader.order, ["a"])
+            m.assertFalse(tv.guide.exhausted(reader))
+            m.assertEqual(m.drain(reader, 2, answers), ["0|0|c1"])
+            m.assertEqual(reader.order, ["a", "b"])
+            ' Nothing is read twice.
+            m.assertEqual(m.drain(reader, 2, answers), [])
+        end sub
+
+        @it("starts again from the first page when the lineup changed under its cursor")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            asked = m.drain(reader, 100, {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 6 * h)]]], { cursor: "stale", hasMore: true }),
+                "0|0|stale": "invalid_cursor",
+                "1|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 6 * h)]], ["c", [tests.tvData.program("c", t, t + 6 * h)]]], { revision: "rev-2" })
+            })
+            ' First page, the refused cursor, then the first page again.
+            m.assertEqual(asked, ["0|0|", "0|0|stale", "1|0|"])
+            m.assertEqual(reader.order, ["a", "c"])
+            m.assertEqual(reader.failure, "")
+        end sub
+
+        @it("gives up on a cursor that keeps being refused")
+        sub _()
+            reader = m.block()
+            first = tests.tvData.page([["a", []]], { cursor: "stale", hasMore: true })
+            asked = m.drain(reader, 100, {
+                "0|0|": first, "0|0|stale": "invalid_cursor",
+                "1|0|": first, "1|0|stale": "invalid_cursor",
+                "2|0|": first, "2|0|stale": "invalid_cursor",
+                "3|0|": first, "3|0|stale": "invalid_cursor"
+            })
+            m.assertEqual(asked.Count(), 8)
+            m.assertEqual(reader.restarts, tv.guide.MAX_CURSOR_RESTARTS)
+            m.assertEqual(reader.failure, "invalid_cursor")
+            m.assertInvalid(tv.guide.nextQuery(reader, 100))
+            m.assertTrue(tv.guide.exhausted(reader))
+        end sub
+
+        @it("keeps what it read when a page fails for another reason, and reads no more")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            m.drain(reader, 100, {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 6 * h)]]], { cursor: "c1", hasMore: true }),
+                "0|0|c1": "error"
+            })
+            m.assertEqual(reader.order, ["a"])
+            m.assertEqual(reader.failure, "error")
+            m.assertInvalid(tv.guide.nextQuery(reader, 100))
+        end sub
+
+        @describe("a block the server cut short")
+
+        @it("reads the rest from the reported end, and joins it row by row")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            cut = t + 2 * h
+            reader = m.block()
+            asked = m.drain(reader, 100, {
+                ' A full-length row, then the page ends: the next channel is too dense.
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 6 * h)]]], { cursor: "dense", hasMore: true }),
+                ' The dense channel alone, cut at two hours; end says so.
+                "0|0|dense": tests.tvData.page([["dense", [tests.tvData.program("dense", t, t + h), tests.tvData.program("dense", t + h, cut)]]], { end: cut }),
+                ' The remainder, asked for from the reported end.
+                "0|2|": tests.tvData.page([["a", [tests.tvData.program("a", cut, t + 6 * h)]], ["dense", [tests.tvData.program("dense", cut, t + 6 * h)]]])
+            })
+            m.assertEqual(asked, ["0|0|", "0|0|dense", "0|2|"])
+            ' The row that already reached the end is not given the same time twice.
+            m.assertEqual(m.spans(reader, "a"), [[0, 6, "program"]])
+            m.assertEqual(m.spans(reader, "dense"), [[0, 1, "program"], [1, 2, "program"], [2, 6, "program"]])
+            m.assertTrue(tv.guide.exhausted(reader))
+        end sub
+
+        @it("leaves no hole when two dense channels are cut at different times")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            ' One program on each channel runs across both cuts; the server
+            ' reports the part of it each page's window holds, under one ID.
+            m.drain(reader, 100, {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 3 * h, "a-long")]]], { end: t + 3 * h, cursor: "b", hasMore: true }),
+                "0|0|b": tests.tvData.page([["b", [tests.tvData.program("b", t, t + 2 * h, "b-long")]]], { end: t + 2 * h }),
+                ' The second pass starts at two hours, inside the time row a already has.
+                "0|2|": tests.tvData.page([
+                    ["a", [tests.tvData.program("a", t + 2 * h, t + 4 * h, "a-long"), tests.tvData.program("a", t + 4 * h, t + 6 * h)]],
+                    ["b", [tests.tvData.program("b", t + 2 * h, t + 6 * h)]]
+                ])
+            })
+            ' Row a's long program is one cell to four hours, not a cell to three and a gap.
+            m.assertEqual(m.spans(reader, "a"), [[0, 4, "program"], [4, 6, "program"]])
+            m.assertEqual(m.spans(reader, "b"), [[0, 2, "program"], [2, 6, "program"]])
+        end sub
+
+        @it("starts a different program where the row ends when a later pass overlaps it")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            m.drain(reader, 100, {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 3 * h)]]], { end: t + 3 * h, cursor: "b", hasMore: true }),
+                "0|0|b": tests.tvData.page([["b", [tests.tvData.program("b", t, t + 2 * h)]]], { end: t + 2 * h }),
+                ' Unavailable time on row a from two hours on, where the row
+                ' already holds a program to three hours.
+                "0|2|": tests.tvData.page([["a", [tests.tvData.unavailable(t + 2 * h, t + 6 * h)]], ["b", [tests.tvData.program("b", t + 2 * h, t + 6 * h)]]])
+            })
+            m.assertEqual(m.spans(reader, "a"), [[0, 3, "program"], [3, 6, "unavailable"]])
+        end sub
+
+        @it("reads the lineup's next page before a later pass, so every row it joins is held from its start")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            ' Only the first row is wanted, and its page stops at three
+            ' hours. The pass for the rest waits for the page after it,
+            ' which stops earlier still; the rest is then read from there.
+            asked = m.drain(reader, 1, {
+                "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 3 * h, "a-long")]]], { end: t + 3 * h, cursor: "b", hasMore: true }),
+                "0|0|b": tests.tvData.page([["b", [tests.tvData.program("b", t, t + 2 * h, "b-long")]]], { end: t + 2 * h }),
+                "0|2|": tests.tvData.page([
+                    ["a", [tests.tvData.program("a", t + 2 * h, t + 6 * h, "a-long")]],
+                    ["b", [tests.tvData.program("b", t + 2 * h, t + 6 * h, "b-long")]]
+                ])
+            })
+            m.assertEqual(asked, ["0|0|", "0|0|b", "0|2|"])
+            m.assertEqual(m.spans(reader, "a"), [[0, 6, "program"]])
+            m.assertEqual(m.spans(reader, "b"), [[0, 6, "program"]])
+        end sub
+
+        @it("restarts the later passes when a page further down stops earlier than they began")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            ' Twenty-five whole rows cut at three hours, so the second pass
+            ' begins there with the first one a full page ahead.
+            rows = []
+            for i = 0 to 24
+                id = "c" + i.ToStr()
+                rows.Push([id, [tests.tvData.program(id, t, t + 3 * h, id + "-long")]])
+            end for
+            tv.guide.applyPage(reader, 0, tests.tvData.page(rows, { end: t + 3 * h, cursor: "more", hasMore: true }))
+            found = tv.guide.nextQuery(reader, 25)
+            m.assertEqual([found.pass, found.query.start], [1, t + 3 * h])
+            ' The lineup's next page is cut at two hours.
+            tv.guide.applyPage(reader, 0, tests.tvData.page([["late", [tests.tvData.program("late", t, t + 2 * h)]]], { end: t + 2 * h }))
+            m.assertEqual(reader.passes.Count(), 1)
+            found = tv.guide.nextQuery(reader, 26)
+            m.assertEqual([found.pass, found.query.start], [1, t + 2 * h])
+        end sub
+
+        @it("shows time it could not read as unavailable, so every row tiles the block")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            ' A server that answers less than the block and never says more.
+            m.drain(reader, 100, { "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t, t + 2 * h)]]]) })
+            m.assertTrue(tv.guide.exhausted(reader))
+            tv.guide.fill(reader)
+            m.assertEqual(m.spans(reader, "a"), [[0, 2, "program"], [2, 6, "unavailable"]])
+            m.assertTrue(reader.filled)
+        end sub
+
+        @it("stops after MAX_PASSES when the server keeps answering less than it was asked for")
+        sub _()
+            t = tests.tvData.start()
+            reader = m.block()
+            asked = 0
+            for i = 1 to 40
+                found = tv.guide.nextQuery(reader, 100)
+                if found = invalid then exit for
+                asked = asked + 1
+                from = found.query.start
+                tv.guide.applyPage(reader, found.pass, tests.tvData.page([["a", [tests.tvData.program("a", from, from + 60)]]], { end: from + 60 }))
+            end for
+            m.assertEqual(asked, tv.guide.MAX_PASSES)
+            m.assertTrue(tv.guide.exhausted(reader))
+            tv.guide.fill(reader)
+            cells = reader.rows["a"].cells
+            m.assertEqual(cells[cells.Count() - 1].e, t + 6 * tests.tvData.HOUR)
+        end sub
+
+        @it("starts a row whose first cell is missing with unavailable time")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            m.drain(reader, 100, { "0|0|": tests.tvData.page([["a", [tests.tvData.program("a", t + 60, t + 6 * h)]], ["b", [tests.tvData.unavailable(t, t + 6 * h)]]]) })
+            cells = reader.rows["a"].cells
+            m.assertEqual([cells[0].s, cells[0].e, cells.Count()], [t, t + 60, 2])
+            m.assertInvalid(cells[0].p)
+            m.assertEqual(reader.rows["b"].cells.Count(), 1)
+        end sub
+
+        @it("covers the start of a row whose first usable cell arrives in a later pass")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            reader = m.block()
+            m.drain(reader, 100, {
+                "0|0|": tests.tvData.page([["a", []]], { end: t + 2 * h }),
+                "0|2|": tests.tvData.page([["a", [tests.tvData.program("a", t + 2 * h, t + 6 * h)]]])
+            })
+            tv.guide.fill(reader)
+            m.assertEqual(m.spans(reader, "a"), [[0, 2, "unavailable"], [2, 6, "program"]])
+        end sub
+
+        @describe("joining cells")
+
+        @it("closes a gap between a row's end and a later cell with unavailable time")
+        sub _()
+            t = tests.tvData.start()
+            row = { channel: tests.tvData.channel("a"), cells: [tests.tvData.program("a", t, t + 100)] }
+            tv.guide.appendCell(row, tests.tvData.program("a", t + 300, t + 400))
+            m.assertEqual(row.cells.Count(), 3)
+            m.assertEqual([row.cells[1].s, row.cells[1].e], [t + 100, t + 300])
+            m.assertInvalid(row.cells[1].p)
+            ' Unavailable time on both sides of a gap is one cell.
+            row = { channel: tests.tvData.channel("a"), cells: [tests.tvData.unavailable(t, t + 100)] }
+            tv.guide.appendCell(row, tests.tvData.unavailable(t + 300, t + 400))
+            m.assertEqual(row.cells.Count(), 1)
+            m.assertEqual(row.cells[0].e, t + 400)
+        end sub
+
+        @it("ignores a cell the row already holds")
+        sub _()
+            t = tests.tvData.start()
+            row = { channel: tests.tvData.channel("a"), cells: [tests.tvData.program("a", t, t + 400)] }
+            tv.guide.appendCell(row, tests.tvData.program("a", t + 100, t + 300, "other"))
+            m.assertEqual(row.cells.Count(), 1)
+        end sub
+
+        @describe("lookups")
+
+        @it("names what a channel shows at an instant and the program after it")
+        sub _()
+            t = tests.tvData.start()
+            h = tests.tvData.HOUR
+            cells = [tests.tvData.program("a", t, t + h), tests.tvData.unavailable(t + h, t + 2 * h), tests.tvData.program("a", t + 2 * h, t + 3 * h)]
+            found = tv.guide.nowAndNext(cells, t + 1800)
+            m.assertEqual(found.now.s, t)
+            ' Unavailable time is not a "next".
+            m.assertEqual(found.next.s, t + 2 * h)
+            ' Outside the row nothing is known.
+            found = tv.guide.nowAndNext(cells, t + 7 * h)
+            m.assertInvalid(found.now)
+            m.assertInvalid(found.next)
+            m.assertInvalid(tv.guide.nowAndNext(invalid, t).now)
+        end sub
+
+        @it("finds the cell at a time, and the cells a view overlaps")
+        sub _()
+            t = tests.tvData.start()
+            cells = [tests.tvData.program("a", t, t + 100), tests.tvData.program("a", t + 100, t + 200), tests.tvData.program("a", t + 200, t + 300)]
+            m.assertEqual(tv.guide.cellAt(cells, t + 100).s, t + 100)
+            m.assertEqual(tv.guide.cellAt(cells, t + 99).s, t)
+            m.assertInvalid(tv.guide.cellAt(cells, t + 300))
+            m.assertInvalid(tv.guide.cellAt(cells, t - 1))
+            m.assertInvalid(tv.guide.cellAt([], t))
+            m.assertEqual(tv.guide.cellRange(cells, t + 50, t + 150), [0, 2])
+            m.assertEqual(tv.guide.cellRange(cells, t + 100, t + 200), [1, 2])
+            m.assertEqual(tv.guide.cellRange(cells, t + 300, t + 400), [3, 3])
+            m.assertEqual(tv.guide.cellRange(cells, t - 100, t), [0, 0])
+            m.assertEqual(tv.guide.cellRange([], t, t + 100), [0, 0])
+        end sub
+
+        @describe("windows")
+
+        @it("starts the view on the half hour that holds now, inside what the server keeps")
+        sub _()
+            t = tests.tvData.start()
+            m.assertEqual(tv.guide.viewStart(t + 604), t)
+            m.assertEqual(tv.guide.viewStart(t + 1800), t + 1800)
+            limits = tv.guide.bounds(t + 604)
+            m.assertEqual(limits.first, t - 48 * 3600 + 1800)
+            m.assertEqual(limits.last, t + 14 * 86400)
+        end sub
+
+        @it("counts blocks from the first one's start, before it too")
+        sub _()
+            t = tests.tvData.start()
+            m.assertEqual(tv.guide.blockIndex(t, t), 0)
+            m.assertEqual(tv.guide.blockIndex(t, t + 21599), 0)
+            m.assertEqual(tv.guide.blockIndex(t, t + 21600), 1)
+            m.assertEqual(tv.guide.blockIndex(t, t - 1), -1)
+            m.assertEqual(tv.guide.blockIndex(t, t - 21600), -1)
+            m.assertEqual(tv.guide.blockIndex(t, t - 21601), -2)
+            m.assertEqual(tv.guide.blockStart(t, -2), t - 43200)
+        end sub
+    end class
+end namespace

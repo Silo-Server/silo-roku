@@ -1,0 +1,130 @@
+import "pkg:/source/auth/coordinator.bs"
+import "pkg:/source/auth/profiles.bs"
+import "pkg:/source/tests/helpers/channelPlayer.bs"
+import "pkg:/source/tests/helpers/devices.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/sessions.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' A player and its session reducer, joined to ApiTask's worker and
+    ' scheduler (tests.sessions), against a server that ends the session a stop
+    ' names and no other. The spec answers each request, so a stop or an answer
+    ' can come as late as it likes.
+    class PlaybackServerSuite extends tests.ChannelPlayerSuite
+
+        protected override sub beforeEach()
+            record = tests.sessions.signedIn()
+            record.expiresAt = 2147000000
+            record.refreshAt = 2146000000
+            m.loop = tests.sessions.create(record)
+            profile = api.auth.profiles.list(tests.sessions.fixture("list_profiles_ok"))[0]
+            tests.sessions.send(m.loop, { requestId: "select", session: "selectProfile", profile: profile })
+            m.loop.device = tests.devices.fromFixture(tests.devices.fixture("dev-tv-tcl-55r625"))
+            m.loop.events = []
+            ' The player's requests handed over so far, and their handles.
+            m.handed = 0
+            m.handles = {}
+            ' The server's sessions, each "on" or "ended".
+            m.server = {}
+        end sub
+
+        override function viewer() as Object
+            identity = api.auth.coordinator.identity(m.loop.session)
+            return { status: "signed_in", origin: identity.server, accountId: identity.account, profile: { id: identity.profile, name: "Adult" }, accounts: [], servers: [] }
+        end function
+
+        ' Hands the player's playback requests to the worker and the answers
+        ' back until neither has more to say, and runs the worker's due work, as
+        ' ApiTask's loop does. Route events are answered at once.
+        sub pump()
+            moved = true
+            while moved
+                moved = false
+                sent = tests.scene.sent()
+                while m.handed < sent.Count()
+                    entry = sent[m.handed]
+                    m.handed = m.handed + 1
+                    if util.isString(entry.request.playback) or util.isString(entry.request.session)
+                        m.handles[entry.request.requestId] = entry.handle
+                        tests.sessions.send(m.loop, entry.request)
+                        moved = true
+                    end if
+                end while
+                route = m.running("route-events")
+                while route <> invalid
+                    tests.sessions.respond(m.loop, route, 204)
+                    route = m.running("route-events")
+                end while
+                tests.sessions.tick(m.loop)
+                for each id in m.loop.delivered.Keys()
+                    result = m.loop.delivered[id]
+                    m.loop.delivered.Delete(id)
+                    if m.handles.DoesExist(id)
+                        status = "error"
+                        if result.ok = true then status = "ok"
+                        tests.scene.deliver(m.handles[id], result, status)
+                        moved = true
+                    end if
+                end for
+            end while
+        end sub
+
+        ' The request running for a playback path, or invalid.
+        function running(path as String) as Dynamic
+            return tests.sessions.runningId(m.loop, "/api/v2/playback/" + path)
+        end function
+
+        ' The starts and stops sent to the server, in order.
+        function wire() as Object
+            out = []
+            prefix = "start /api/v2/playback/"
+            for each event in m.loop.events
+                path = Mid(event, Len(prefix) + 1)
+                if Left(event, Len(prefix)) <> prefix
+                    ' Not a playback request.
+                else if path = "start"
+                    out.Push("start")
+                else if Left(path, 2) = "s-" and Instr(1, path, "/") = 0
+                    out.Push("stop " + path)
+                end if
+            end for
+            return out
+        end function
+
+        ' The server answers the start running with code and body.
+        sub answersStart(code as Integer, body = invalid as Dynamic)
+            capabilities = m.running("capabilities")
+            if capabilities <> invalid
+                tests.sessions.respond(m.loop, capabilities, 200, tests.sessions.fixture("playback_capability_available"))
+                m.pump()
+            end if
+            tests.sessions.respond(m.loop, m.running("start"), code, body)
+            m.pump()
+        end sub
+
+        ' The server creates session sessionId for the start running.
+        sub accepts(sessionId as String)
+            m.server[sessionId] = "on"
+            plan = {
+                plan_id: "plan:" + sessionId,
+                plan_attempt_key: "v3:" + sessionId,
+                delivery: "original_http",
+                stream: { url: "/api/v2/stream/" + sessionId + "?st=probe", protocol: "http_progressive", container: "mp4", headers: {}, header_refresh: "none" },
+                timeline: { source_start_seconds: 0, stream_origin_seconds: 0, player_start_seconds: 0, timeline_offset_seconds: 0, can_seek_anywhere: true },
+                selected_tracks: { audio: { id: "file:1:audio:0", index: 0 } },
+                subtitle: { mode: "off", inventory: [] },
+                source: { duration_seconds: 7200 }
+            }
+            m.answersStart(201, { protocol_version: 3, outcome: "playable", session_id: sessionId, server_features: [], playback_plan: plan })
+        end sub
+
+        ' The server answers the stop of sessionId running.
+        sub stops(sessionId as String)
+            m.server[sessionId] = "ended"
+            tests.sessions.respond(m.loop, m.running(sessionId), 200, { outcome: "stopped" })
+            m.pump()
+        end sub
+    end class
+end namespace

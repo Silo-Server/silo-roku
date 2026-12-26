@@ -1,0 +1,565 @@
+import "pkg:/components/theme/helpers.bs"
+import "pkg:/components/theme/tv.bs"
+import "pkg:/components/tv/groups.bs"
+import "pkg:/components/tv/keyRepeat.bs"
+import "pkg:/components/tv/programMark.bs"
+import "pkg:/components/tv/searchCheck.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/api/session.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/brand.bs"
+import "pkg:/source/tv/icons.bs"
+import "pkg:/source/tv/mark.bs"
+import "pkg:/source/tv/view.bs"
+
+const DRAWER_ROWS = 8
+const DRAWER_WIDTH = 760
+const ROW_HEIGHT = 104
+const ROW_X = 106
+const TRACK_WIDTH = 630
+const DRAWER_BACKGROUND = "0x29292DFF"
+
+sub init()
+    m.heading = m.top.findNode("heading")
+    m.heading.font = theme.font(theme.textStyle.PLAYER_TITLE)
+    m.heading.text = i18n.text("tv.player.channels")
+    m.count = m.top.findNode("count")
+    m.count.setFields({ font: theme.font(theme.textStyle.MENU_SECTION), color: theme.color.TEXT_SECONDARY })
+    m.keys = m.top.findNode("keys")
+    m.modal = m.top.findNode("modal")
+    m.state = m.top.findNode("state")
+    m.state.font = theme.font(theme.textStyle.ROW_TITLE)
+    m.rows = m.top.findNode("rows")
+    m.buttons = m.top.findNode("buttons")
+    m.actions = {}
+    for each key in ["filter", "search", "clear", "done", "retry"]
+        fill = m.buttons.createChild("Poster")
+        fill.setFields({ height: 64, uri: "pkg:/images/player/capsule_62_fill_$$RES$$.9.png" })
+        text = m.buttons.createChild("Label")
+        text.setFields({ font: theme.font(theme.textStyle.TAB_LABEL), height: 64, horizAlign: "center", vertAlign: "center" })
+        icon = m.buttons.createChild("Poster")
+        icon.setFields({ width: 32, height: 32 })
+        m.actions[key] = { fill: fill, label: text, icon: icon }
+    end for
+    m.chevron = m.buttons.createChild("Poster")
+    m.chevron.setFields({ uri: tv.icons.uri("channelDown"), width: 26, height: 26 })
+    m.pool = []
+    m.items = []
+    m.at = 0
+    m.first = 0
+    m.filter = invalid
+    groupsInit("onGroups")
+    m.collections = []
+    m.query = ""
+    m.failed = false
+    m.preferred = ""
+    m.focus = "row"
+    m.spoken = ""
+    m.closed = false
+    m.offset = 0
+    ' No page is read before this, after one that failed.
+    m.pageAfter = 0#
+    keyRepeatInit()
+    m.searchCheck = newSearchCheck("onSearchAgain")
+    m.refresh = m.top.createChild("Timer")
+    m.refresh.setFields({ duration: 30, repeat: true })
+    m.refresh.observeField("fire", "refreshRows")
+end sub
+
+sub open(config as Object)
+    m.owner = config.owner + ":drawer"
+    m.tuned = config.channel.id
+    m.baseUrl = api.session.current().origin
+    m.strings = m.global.strings
+    m.keys.setFocus(true)
+    readRows(true)
+    m.refresh.control = "start"
+    readGroups(m.owner)
+    handle = api.newHandle(m.owner)
+    handle.observeField("status", "onCollections")
+    api.send(tv.api.collections(), handle)
+end sub
+
+sub refreshRows()
+    if not m.closed and m.read = invalid and m.keyboard = invalid and m.sheet = invalid then requestRows(m.offset)
+end sub
+
+sub onGroups(event as Object)
+    if not m.closed and not groupsAnswer(event) then m.top.tvDisabled = true
+end sub
+
+sub onCollections(event as Object)
+    if m.closed then return
+    result = api.resultOf(event.getRoSGNode())
+    if tv.api.failureOf(result) = "disabled" then m.top.tvDisabled = true
+    if not result.ok then return
+    m.collections = result.body.collections
+    drawHeader()
+end sub
+
+sub onSearchAgain()
+    if not m.closed and m.read = invalid then requestRows(m.offset)
+end sub
+
+sub readRows(around as Boolean)
+    endSearchCheck(m.searchCheck)
+    if m.read <> invalid then api.cancel(m.read)
+    if m.items.Count() > 0 then m.preferred = m.items[m.at].channel.id
+    m.items = []
+    m.at = 0
+    m.first = 0
+    m.offset = 0
+    m.total = 0
+    m.failed = false
+    m.target = ""
+    if around
+        m.target = m.preferred
+        if m.target = "" then m.target = m.tuned
+    end if
+    m.state.text = i18n.text("tv.guide.spoken.loading")
+    if m.query <> "" then m.state.text = i18n.text("search.searching")
+    draw()
+    requestRows(0)
+end sub
+
+' An overlapping page keeps the selected channel in the middle, with a
+' fixed amount of text and eight sets of image nodes even in large lists.
+sub requestRows(offset as Integer)
+    query = tv.api.onNow(m.filter, true)
+    if m.query <> "" then query.query.q = m.query
+    if m.target <> ""
+        query.query.around = m.target
+    else
+        query.query.offset = offset
+    end if
+    m.read = api.newHandle(m.owner)
+    m.read.addFields({ paging: offset <> m.offset })
+    m.read.observeField("status", "onRows")
+    api.send(query, m.read)
+end sub
+
+sub onRows(event as Object)
+    if m.closed or m.read = invalid or not m.read.isSameNode(event.getRoSGNode()) then return
+    paging = m.read.paging
+    result = api.resultOf(m.read)
+    m.read = invalid
+    if not result.ok
+        if tv.api.failureOf(result) = "disabled"
+            m.top.tvDisabled = true
+            return
+        end if
+        if m.target <> "" and result.status = 404
+            m.target = ""
+            requestRows(0)
+            return
+        end if
+        m.pageAfter = tv.time.wallMs() + tv.repeat.FAILED_READ_MS
+        if searchMissed(m.searchCheck) then return
+        m.state.text = i18n.text("tv.onNow.loadFailed")
+        if m.items.Count() = 0
+            m.failed = true
+            if m.keyboard = invalid then m.focus = "retry"
+        end if
+        draw()
+        return
+    end if
+    m.failed = false
+    checkSearch(m.searchCheck, util.isTrue(result.body.partial))
+    target = m.target
+    if target = "" then target = m.preferred
+    if m.items.Count() > 0 then target = m.items[m.at].channel.id
+    at = tv.onNow.indexOf(result.body.items, target)
+    ' The viewer can move back outside the overlap while the page loads.
+    if paging and m.items.Count() > 0 and at < 0 then return
+    m.target = ""
+    m.items = result.body.items
+    ' The rows on screen keep their place on another page.
+    m.first = m.first + m.offset
+    m.offset = result.body.position.offset
+    m.first = m.first - m.offset
+    m.total = result.body.position.total
+    m.clock = tv.time.offsetMs(result.body.serverTime, tv.time.wallMs())
+    m.at = at
+    if m.at < 0 then m.at = 0
+    if m.first < 0 or m.at < m.first or m.at >= m.first + DRAWER_ROWS then m.first = m.at - 3
+    if m.items.Count() = 0
+        copy = tv.view.emptyState(m.filter)
+        m.state.text = i18n.text(copy.title) + Chr(10) + i18n.text(copy.body)
+        if m.query <> ""
+            scope = tv.view.filterLabel(m.filter, m.collections, m.strings)
+            m.state.text = i18n.text("search.empty") + Chr(10) + scope + " · " + m.query + Chr(10) + i18n.text("search.emptyBody")
+            if m.searchCheck.checking then m.state.text = i18n.text("tv.search.checkingPrograms") + Chr(10) + scope + " · " + m.query
+        end if
+        ' Focus waits for the rows while the server still looks.
+        if m.keyboard = invalid and not m.searchCheck.checking and (m.focus = "row" or m.focus = "retry")
+            m.focus = "filter"
+            if m.query <> "" then m.focus = "clear"
+        end if
+    else if m.focus = "retry"
+        m.focus = "row"
+    end if
+    draw()
+end sub
+
+sub drawHeader()
+    for each key in m.actions
+        node = m.actions[key]
+        node.fill.visible = false
+        node.label.visible = false
+        node.icon.visible = false
+    end for
+    m.count.text = ""
+    if m.total > 0
+        unit = "tv.collections.channelCount"
+        if m.query <> "" then unit = "search.result"
+        m.count.text = i18n.plural(unit, m.total, { count: m.total })
+    end if
+    filterIcon = "filter"
+    if tv.view.filterKey(m.filter) = tv.view.FILTER_FAVORITES then filterIcon = "favorites"
+    label = m.query
+    if label = "" then label = i18n.text("topBar.search")
+    entries = [["filter", tv.view.filterLabel(m.filter, m.collections, m.strings), 254, filterIcon]]
+    width = 300
+    if m.query <> "" then width = width - 76
+    entries.Push(["search", label, width, "search"])
+    if m.query <> "" then entries.Push(["clear", i18n.text("search.clear"), 64, "clear"])
+    entries.Push(["done", i18n.text("common.done"), 182, "done"])
+    m.order = []
+    x = 0
+    for each item in entries
+        key = item[0]
+        m.order.Push(key)
+        drawAction(key, item[1], item[3], x, 0, item[2])
+        x = x + item[2] + 12
+    end for
+    if m.failed and m.keyboard = invalid then drawAction("retry", i18n.text("states.retry"), "", 230, 490, 300)
+end sub
+
+sub drawAction(key as String, text as String, glyph as String, x as Integer, y as Integer, width as Integer)
+    node = m.actions[key]
+    bg = "0x39393EFF"
+    fg = theme.color.WHITE
+    if m.focus = key
+        bg = theme.color.WHITE
+        fg = theme.color.ON_FOCUS
+        spoken = text
+        if m.items.Count() = 0 and m.read = invalid then spoken = m.state.text + ". " + text
+        announce(spoken)
+    end if
+    node.fill.setFields({ visible: true, blendColor: bg, width: width, translation: [x, y] })
+    if key = "clear"
+        node.icon.setFields({ visible: true, uri: tv.icons.uri(glyph), translation: [x + 16, y + 16], blendColor: fg })
+        return
+    end if
+    if node.textWidth = invalid or node.label.text <> text
+        node.label.width = 0
+        node.label.text = text
+        node.textWidth = Int(node.label.boundingRect().width) + 4
+    end if
+    iconWidth = 0
+    if glyph <> "" then iconWidth = 42
+    trailing = 0
+    if key = "filter" then trailing = 32
+    labelWidth = node.textWidth
+    if labelWidth > width - iconWidth - trailing - 32 then labelWidth = width - iconWidth - trailing - 32
+    start = x + (width - iconWidth - labelWidth - trailing) \ 2
+    if key = "filter" then m.chevron.setFields({ translation: [start + iconWidth + labelWidth + 6, y + 19], blendColor: fg })
+    if iconWidth > 0 then node.icon.setFields({ visible: true, uri: tv.icons.uri(glyph), translation: [start, y + 16], blendColor: fg })
+    node.label.setFields({ visible: true, color: fg, width: labelWidth, translation: [start + iconWidth, y] })
+end sub
+
+function newLine(group as Object, style as String, x as Integer, y as Integer, width as Integer, height as Integer) as Object
+    node = group.createChild("Label")
+    node.setFields({ width: width, height: height, translation: [x, y], font: theme.font(style), vertAlign: "center" })
+    return node
+end function
+
+function newRow(index as Integer) as Object
+    group = m.rows.createChild("Group")
+    group.translation = [0, index * ROW_HEIGHT]
+    fill = group.createChild("Poster")
+    fill.setFields({ width: DRAWER_WIDTH, height: ROW_HEIGHT - 8, uri: "pkg:/images/player/rounded_10_fill_$$RES$$.9.png" })
+    tile = group.createChild("TvChannelTile")
+    tile.setFields({ size: 64, translation: [20, 16] })
+    info = newLine(group, theme.textStyle.MENU_SECTION, ROW_X, 5, 406, 30)
+    favorite = group.createChild("Poster")
+    favorite.setFields({ uri: tv.icons.uri("star"), width: 24, height: 24, translation: [ROW_X, 8] })
+    title = newLine(group, theme.textStyle.ROW_TITLE, ROW_X, 32, TRACK_WIDTH, 42)
+    left = newLine(group, theme.textStyle.MENU_SECTION, 522, 5, 214, 30)
+    left.horizAlign = "right"
+    tuned = group.createChild("Poster")
+    tuned.setFields({ uri: tv.icons.uri("waveform"), width: 28, height: 28 })
+    track = group.createChild("Rectangle")
+    track.setFields({ width: TRACK_WIDTH, height: 4, translation: [ROW_X, 79] })
+    bar = group.createChild("Rectangle")
+    bar.setFields({ height: 4, translation: [ROW_X, 79] })
+    return { group: group, favorite: favorite, fill: fill, tile: tile, info: info, title: title, mark: invalid, left: left, track: track, bar: bar, tuned: tuned }
+end function
+
+sub draw()
+    drawHeader()
+    count = m.items.Count()
+    m.state.visible = count = 0
+    shown = DRAWER_ROWS
+    ' Roku may put a phone keyboard prompt over the top 200 px.
+    shift = 0
+    if m.keyboard <> invalid
+        shift = 180
+        shown = 6
+    end if
+    m.heading.translation = [1080, 44 + shift]
+    m.count.translation = [1616, 50 + shift]
+    m.buttons.translation = [1080, 118 + shift]
+    m.rows.translation = [1080, 202 + shift]
+    if m.first > m.at then m.first = m.at
+    if m.at >= m.first + shown then m.first = m.at - shown + 1
+    if m.first > count - shown then m.first = count - shown
+    if m.first < 0 then m.first = 0
+    while m.pool.Count() < count and m.pool.Count() < shown
+        m.pool.Push(newRow(m.pool.Count()))
+    end while
+    for i = 0 to m.pool.Count() - 1
+        row = m.pool[i]
+        index = m.first + i
+        row.group.visible = index < count and i < shown
+        if row.group.visible
+            drawRow(row, m.items[index], m.focus = "row" and index = m.at)
+        else
+            row.tile.model = tv.brand.blank()
+        end if
+    end for
+end sub
+
+sub drawRow(row as Object, item as Object, focused as Boolean)
+    channel = item.channel
+    tuned = channel.id = m.tuned
+    bg = DRAWER_BACKGROUND
+    fg = theme.color.WHITE
+    secondary = theme.color.TEXT_SECONDARY
+    track = "0xFFFFFF38"
+    star = theme.tv.FAVORITE
+    if tuned then bg = "0x40404AFF"
+    if focused
+        bg = theme.color.WHITE
+        fg = theme.color.ON_FOCUS
+        secondary = "0x35353AFF"
+        track = "0x00000030"
+        star = fg
+    end if
+    row.fill.blendColor = bg
+    row.tile.model = tv.brand.tile(channel, m.baseUrl)
+    label = tv.player.channelLabel(channel)
+    row.favorite.setFields({ visible: channel.favorite, blendColor: star })
+    textX = ROW_X
+    if channel.favorite then textX = textX + 32
+    row.tuned.setFields({ visible: tuned, blendColor: fg, translation: [textX, 6] })
+    if tuned then textX = textX + 34
+    row.info.setFields({ text: label, color: secondary, width: 516 - textX, translation: [textX, 5] })
+    title = i18n.text("tv.guide.nothingScheduled")
+    mark = invalid
+    remaining = ""
+    unlisted = item.on <> invalid and util.isTrue(item.on.p.unlisted)
+    match = ""
+    if util.isNumber(channel.matchedAt) then match = tv.view.matchText(channel, listClock(), m.strings)
+    ' What is on now does not answer a search for something still to come.
+    row.bar.visible = item.on <> invalid and not unlisted and match = ""
+    row.track.visible = row.bar.visible
+    if match <> ""
+        title = match
+    else if unlisted
+        title = i18n.text("tv.guide.noListings")
+    else if item.on <> invalid
+        program = item.on.p
+        title = program.title
+        if item.on.sum <> invalid and util.text(item.on.sum.heading) <> "" then title = item.on.sum.heading
+        named = title <> channel.name
+        if not named then title = i18n.text("tv.player.live")
+        now = tv.time.serverSeconds(tv.time.wallMs(), m.clock)
+        mark = tv.mark.besideName(tv.mark.at(program, now, m.strings), named)
+        remaining = i18n.text("home.timeLeft", { time: i18n.durationIn(m.strings, tv.onNow.minutesLeft(program.e, now)) })
+        row.track.color = track
+        accent = tv.brand.accent(channel)
+        if accent = "" then accent = theme.tv.NOW_COLOR
+        row.bar.setFields({ width: Int(TRACK_WIDTH * tv.onNow.through(program.s, program.e, now)), color: accent })
+    end if
+    note = tv.view.unplayableNote(channel, m.strings)
+    if note <> "" then remaining = note
+    row.group.opacity = 1
+    if note <> "" and not focused then row.group.opacity = theme.tv.UNPLAYABLE
+    titleOpacity = 1
+    if unlisted and match = "" then titleOpacity = theme.tv.MUTED
+    row.title.setFields({ text: title, width: TRACK_WIDTH, color: fg, opacity: titleOpacity })
+    row.mark = tv.programMark.draw(row.mark, row.group, row.title, mark)
+    row.left.setFields({ text: remaining, color: secondary })
+    if focused
+        if tuned then label = i18n.text("search.filterSelected", { name: label })
+        if channel.favorite then label = label + ". " + i18n.text("tv.guide.spoken.favorite")
+        announce(label + ". " + tv.mark.spoken(title, mark, ". ") + ". " + remaining)
+    end if
+end sub
+
+' The Roku's own zone and clock format, and the server's time.
+function listClock() as Object
+    if m.clockFormat = invalid then m.clockFormat = { shown: tv.time.zone(invalid, ""), clock24: CreateObject("roDeviceInfo").GetClockFormat() = "24h" }
+    return { shown: m.clockFormat.shown, clock24: m.clockFormat.clock24, now: tv.time.serverSeconds(tv.time.wallMs(), m.clock) }
+end function
+
+sub announce(text as String)
+    if text = m.spoken then return
+    m.spoken = text
+    if m.audioGuide = invalid then m.audioGuide = CreateObject("roAudioGuide")
+    if m.audioGuide <> invalid then m.audioGuide.Say(text, true, true)
+end sub
+
+sub closeDrawer()
+    if m.closed then return
+    m.closed = true
+    keyRepeatStop()
+    m.refresh.control = "stop"
+    endSearchCheck(m.searchCheck)
+    api.release(m.owner)
+end sub
+
+sub finish(channel as Object)
+    closeDrawer()
+    m.top.choice = channel
+end sub
+
+sub searchField()
+    m.focus = "keyboard"
+    m.searchOrigin = m.preferred
+    if m.items.Count() > 0 then m.searchOrigin = m.items[m.at].channel.id
+    m.keyboard = m.modal.createChild("TvStationSearch")
+    m.top.searching = true
+    m.keyboard.translation = [160, 220]
+    m.keyboard.observeField("query", "onSearchTyped")
+    m.keyboard.observeField("closed", "onEntry")
+    m.keyboard.callFunc("open", { text: m.query, title: i18n.text("topBar.search") })
+    draw()
+end sub
+
+sub onSearchTyped()
+    if m.closed or m.keyboard = invalid or m.keyboard.query = m.query then return
+    m.query = m.keyboard.query
+    if m.keyboard.cancelled
+        m.preferred = m.searchOrigin
+        m.items = []
+    end if
+    readRows(m.keyboard.cancelled)
+end sub
+
+sub onEntry()
+    if m.closed or m.keyboard = invalid then return
+    m.focus = "row"
+    cancelled = m.keyboard.cancelled
+    if cancelled then m.focus = "search"
+    m.keys.setFocus(true)
+    m.modal.removeChild(m.keyboard)
+    m.keyboard = invalid
+    m.top.searching = false
+    if m.failed
+        m.focus = "retry"
+    else if m.items.Count() = 0 and m.read = invalid and not cancelled and not m.searchCheck.checking
+        m.focus = "filter"
+        if m.query <> "" then m.focus = "clear"
+    end if
+    draw()
+end sub
+
+sub onSelection()
+    key = m.sheet.chosen
+    m.keys.setFocus(true)
+    m.modal.removeChild(m.sheet)
+    m.sheet = invalid
+    if key = "cancel"
+        draw()
+        return
+    end if
+    m.filter = tv.view.filterOf(key)
+    m.focus = "row"
+    readRows(true)
+end sub
+
+' Up and Down by steps rows, Rewind and Fast Forward by a screen, inside
+' the channels read so far; the pages beyond them are read on the way, and
+' the highlight waits at the last one until they arrive.
+sub keyRepeated(key as String, steps as Integer)
+    if m.focus <> "row" or m.items.Count() = 0 then return
+    target = tv.repeat.target(m.at, key, m.items.Count(), DRAWER_ROWS, steps)
+    moved = target <> m.at
+    m.at = target
+    readAround()
+    if moved then draw()
+end sub
+
+' Reads the page before or after when the highlight nears its edge.
+sub readAround()
+    if m.read <> invalid or m.items.Count() = 0 or tv.time.wallMs() < m.pageAfter then return
+    if m.offset + m.items.Count() < m.total and m.at >= m.items.Count() - 15
+        offset = m.offset + m.at - 40
+        if offset > m.offset then requestRows(offset)
+    else if m.offset > 0 and m.at < 15
+        offset = m.offset - 50
+        if offset < 0 then offset = 0
+        requestRows(offset)
+    end if
+end sub
+
+function onKeyEvent(key as String, press as Boolean) as Boolean
+    keyRepeatTrack(key, press)
+    if not press or m.closed or m.sheet <> invalid or m.keyboard <> invalid then return true
+    if key = "back"
+        finish({})
+        return true
+    end if
+    if m.focus = "row"
+        if key = "left" or (key = "up" and m.at = 0 and m.offset = 0)
+            m.focus = "filter"
+        else if key = "up" or key = "down" or tv.repeat.isPage(key)
+            keyRepeated(key, 1)
+            keyRepeatArm(key, m.keys)
+            return true
+        else if key = "OK" and m.at < m.items.Count()
+            finish(m.items[m.at].channel)
+            return true
+        end if
+    else if m.focus = "retry"
+        if key = "OK"
+            m.focus = "row"
+            readRows(true)
+            return true
+        else if key = "up"
+            m.focus = "filter"
+        end if
+    else if key = "left" or key = "right"
+        for i = 0 to m.order.Count() - 1
+            if m.order[i] = m.focus
+                if key = "left" and i > 0 then m.focus = m.order[i - 1]
+                if key = "right" and i + 1 < m.order.Count() then m.focus = m.order[i + 1]
+                exit for
+            end if
+        end for
+    else if key = "down"
+        if m.items.Count() > 0 then m.focus = "row"
+        if m.failed then m.focus = "retry"
+    else if key = "OK"
+        if m.focus = "done"
+            finish({})
+        else if m.focus = "clear"
+            m.query = ""
+            m.focus = "row"
+            readRows(false)
+        else if m.focus = "search"
+            searchField()
+        else if m.focus = "filter"
+            m.sheet = m.modal.createChild("TvSheet")
+            m.sheet.observeField("chosen", "onSelection")
+            selected = tv.view.filterKey(m.filter)
+            m.sheet.model = { right: true, selected: selected, title: i18n.text("tv.guide.filterLabel"), rows: tv.view.choices(m.collections, m.groups, m.strings, false), focus: selected }
+            m.sheet.setFocus(true)
+        end if
+        return true
+    end if
+    draw()
+    return true
+end function

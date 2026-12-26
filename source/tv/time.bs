@@ -1,0 +1,208 @@
+import "pkg:/source/calendar/page.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+import "pkg:/source/watchparty/time.bs"
+
+' Time for TV channels (docs/spec.md section 5.12). The server's instants
+' are RFC 3339 in UTC. The guide's cells cross from ApiTask in whole epoch
+' seconds, an Integer, as roDateTime's own are; a tune's instants are read
+' on the render thread in epoch milliseconds, a Double, and never cross a
+' node field, which may narrow a Double.
+'
+' The server's clock. The guide and every tune carry server_time; its
+' difference to this device's clock when the answer arrived (offsetMs)
+' places the now-line and times slot ends, so a Roku whose clock is minutes
+' off still shows what is on air.
+'
+' The display zone. Roku has no time zone database: roDateTime converts to
+' the device's own zone and nothing else. Times show in the device's zone
+' while the profile's tv.timezone was never set and when it names the
+' device's zone. Any other zone is shown by the offsets the server sends
+' with each guide or on-now page (utc_offsets: the zone's offset from UTC at
+' every instant the page names), which need no database.
+namespace tv.time
+    const SECONDS_PER_DAY = 86400
+
+    ' Epoch milliseconds of an RFC 3339 instant, or invalid.
+    function parseMs(text as Dynamic) as Dynamic
+        return watchparty.time.parseMs(text)
+    end function
+
+    ' Whole epoch seconds of an RFC 3339 instant (a fraction is cut), or
+    ' invalid.
+    function parseSeconds(text as Dynamic) as Dynamic
+        ms = watchparty.time.parseMs(text)
+        if ms = invalid then return invalid
+        return secondsOf(ms)
+    end function
+
+    ' Whole seconds of epoch milliseconds, floored. Never Int(ms / 1000#):
+    ' a Roku's Int takes a Float, whose 24 bits round a count of seconds
+    ' this large to a multiple of 128 (18:21:00 became 18:20:48 on a Roku
+    ' Ultra, while the headless interpreter keeps the Double). Int is asked
+    ' only for numbers a Float holds, and each answer is checked against
+    ' the Double.
+    function secondsOf(ms as Double) as Integer
+        total = ms / 1000#
+        high = Int(total / 65536#)
+        if high * 65536# > total then high = high - 1
+        if (high + 1) * 65536# <= total then high = high + 1
+        rest = total - high * 65536#
+        low = Int(rest)
+        if low > rest then low = low - 1
+        if low + 1 <= rest then low = low + 1
+        return high * 65536 + low
+    end function
+
+    ' A count of seconds kept in a table (a saved view) as the Integer it
+    ' was stored as; a Double is floored without Int's Float.
+    function whole(value as Dynamic) as Integer
+        if type(value) = "Integer" or type(value) = "roInt" or type(value) = "roInteger" then return value
+        return secondsOf(value * 1000#)
+    end function
+
+    ' "2026-09-24T18:00:00.000Z" for epoch seconds, as a guide request's
+    ' start and end.
+    function formatSeconds(seconds as Integer) as String
+        ' In Integers alone (see secondsOf).
+        dayStart = floorTo(seconds, SECONDS_PER_DAY)
+        rest = seconds - dayStart
+        civil = watchparty.time.civilFromDays(dayStart \ SECONDS_PER_DAY)
+        out = watchparty.time.pad(civil.year, 4) + "-" + watchparty.time.pad(civil.month, 2) + "-" + watchparty.time.pad(civil.day, 2)
+        return out + "T" + watchparty.time.pad(rest \ 3600, 2) + ":" + watchparty.time.pad((rest mod 3600) \ 60, 2) + ":" + watchparty.time.pad(rest mod 60, 2) + ".000Z"
+    end function
+
+    ' This device's wall clock in epoch milliseconds.
+    function wallMs() as Double
+        clock = CreateObject("roDateTime")
+        return clock.AsSeconds() * 1000# + clock.GetMilliseconds()
+    end function
+
+    ' server_time minus this device's clock, from an answer that arrived at
+    ' receivedMs; 0 when the answer carried no readable time.
+    function offsetMs(serverTime as Dynamic, receivedMs as Double) as Double
+        serverMs = watchparty.time.parseMs(serverTime)
+        if serverMs = invalid then return 0#
+        return serverMs - receivedMs
+    end function
+
+    ' The server's time, in whole epoch seconds, at this device's wallMs.
+    function serverSeconds(deviceMs as Double, clockOffsetMs as Double) as Integer
+        return secondsOf(deviceMs + clockOffsetMs)
+    end function
+
+    ' seconds moved down to a multiple of stepSeconds.
+    function floorTo(seconds as Integer, stepSeconds as Integer) as Integer
+        rest = seconds mod stepSeconds
+        if rest < 0 then rest = rest + stepSeconds
+        return seconds - rest
+    end function
+
+    ' ---- The display zone
+
+    ' The zone the guide's times show in: { kind, name }. kind is "device"
+    ' (the Roku's zone, by its own rules for each instant) or "table" (the
+    ' server's offsets, entries). setting is the profile's tv.timezone as
+    ' the settings read gives it, { value, source }, or invalid before it is
+    ' known; deviceZone is the Roku's zone as the server names it
+    ' (calendarPage.timeZone), "" when unknown; offsets is mergeOffsets' table
+    ' from the pages held, [] or invalid before the first one.
+    function zone(setting as Dynamic, deviceZone as String, offsets = invalid as Dynamic) as Object
+        device = { kind: "device", name: deviceZone }
+        if not util.isObject(setting) or not isSet(setting) then return device
+        name = util.text(setting.value).Trim()
+        if name = "" or LCase(name) = LCase(deviceZone) then return device
+        if type(offsets) <> "roArray" or offsets.Count() = 0 then return device
+        return { kind: "table", name: name, entries: offsets }
+    end function
+
+    ' Whether a settings item holds a value someone chose: its source is a
+    ' stored row's scope, not the definition's default.
+    function isSet(setting as Object) as Boolean
+        source = util.text(setting.source)
+        return source <> "" and source <> "default"
+    end function
+
+    ' Seconds east of UTC in shown at instant (epoch seconds).
+    function offsetAt(shown as Object, instant as Integer) as Integer
+        if shown.kind = "table" then return tableOffset(shown.entries, instant)
+        return calendarPage.localOffset(instant)
+    end function
+
+    ' The offset a table gives an instant: that of the last entry whose
+    ' from is not after it; of the first entry for an instant before the
+    ' table, which the pages held do not name.
+    function tableOffset(entries as Object, instant as Integer) as Integer
+        found = entries[0].offset
+        for each entry in entries
+            if entry.from > instant then exit for
+            found = entry.offset
+        end for
+        return found
+    end function
+
+    ' One table from the offsets of several guide pages (tv.map's
+    ' { from, offset } lists): in time order, without the entries that
+    ' repeat the offset before them. Each page's list is true for the time
+    ' that page names, so together they are true for all of it.
+    function mergeOffsets(lists as Object) as Object
+        all = []
+        for each list in lists
+            if type(list) = "roArray"
+                for each entry in list
+                    ' An insertion sort: the lists are a few entries each.
+                    at = all.Count()
+                    while at > 0 and all[at - 1].from > entry.from
+                        at = at - 1
+                    end while
+                    following = []
+                    while all.Count() > at
+                        following.Unshift(all.Pop())
+                    end while
+                    all.Push(entry)
+                    all.Append(following)
+                end for
+            end if
+        end for
+        out = []
+        for each entry in all
+            if out.Count() = 0 or out[out.Count() - 1].offset <> entry.offset then out.Push(entry)
+        end for
+        return out
+    end function
+
+    ' The day in shown that holds instant, in days since 1970-01-01.
+    function dayOf(shown as Object, instant as Integer) as Integer
+        local = instant + offsetAt(shown, instant)
+        return floorTo(local, SECONDS_PER_DAY) \ SECONDS_PER_DAY
+    end function
+
+    ' "9:05 PM", or "21:05" on a 24-hour clock, for instant in shown.
+    function clockText(shown as Object, instant as Integer, clock24 as Boolean, strings as Object) as String
+        local = instant + offsetAt(shown, instant)
+        minuteOfDay = (local - floorTo(local, SECONDS_PER_DAY)) \ 60
+        return calendarPage.clockText(minuteOfDay \ 60, minuteOfDay mod 60, clock24, strings)
+    end function
+
+    ' A player can stay on screen when the guide’s zone heading is gone.
+    function playerRange(shown as Object, startSeconds as Integer, endSeconds as Integer, clock24 as Boolean, strings as Object) as String
+        label = rangeText(shown, startSeconds, endSeconds, clock24, strings)
+        if shown.kind = "table" then return label + " " + shown.name
+        return label
+    end function
+
+    ' "9:00 PM – 9:30 PM" for a program's or a cell's time.
+    function rangeText(shown as Object, startSeconds as Integer, endSeconds as Integer, clock24 as Boolean, strings as Object) as String
+        return i18n.format(i18n.lookup(strings, "tv.time.range"), { start: clockText(shown, startSeconds, clock24, strings), end: clockText(shown, endSeconds, clock24, strings) })
+    end function
+
+    ' The guide's day line: "" while the window starts today, else
+    ' "Tomorrow" or "Monday, June 9" (calendarPage.heading), so a viewer who
+    ' moved past midnight sees which day the times belong to.
+    function dayLabel(shown as Object, instant as Integer, currentSeconds as Integer, strings as Object) as String
+        day = dayOf(shown, instant)
+        today = dayOf(shown, currentSeconds)
+        if day = today then return ""
+        return calendarPage.heading(day, today, strings)
+    end function
+end namespace

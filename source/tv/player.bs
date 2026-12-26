@@ -1,0 +1,212 @@
+import "pkg:/source/tv/tuner.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' The player's channel mode (docs/spec.md section 5.12), pure: what a
+' player entry for a channel carries, where a channel's play starts and how
+' far a seek may go, what shows while nothing plays, when a failed start is
+' tried again, which channel Up and Down tune, and when this device's last
+' channel is written. components/player/PlayerChannel.bs carries it out.
+' Times are this device's wall clock in epoch milliseconds, a Double.
+namespace tv.player
+    ' Further behind the channel than this reads as "paused or rewound",
+    ' not as the few seconds a start takes.
+    const BEHIND_LIVE_SECONDS = 20
+    ' The channel banner stays this long after a tune.
+    const BANNER_MS = 6000
+    ' Up and Down pressed again within this long move on from the channel
+    ' they chose, and only the last one is tuned.
+    const ZAP_SETTLE_MS = 300
+    ' tv.last_channel is written after this long on an on-air channel.
+    const LAST_CHANNEL_DWELL_MS = 5000
+    ' A start the server or the network failed is tried again after these.
+    const START_RETRY_MS = [5000, 15000, 30000, 60000]
+
+    ' The Channels sheet occupies the right 880 px. Keep the whole
+    ' picture, including subtitles, in the remaining 16:9 frame.
+    function drawerFrame(searching = false as Boolean) as Object
+        ' During search, dock above the keyboard. The eight rows remain
+        ' visible on the right while the viewer refines the query.
+        if searching then return { x: 376, y: 40, width: 288, height: 162 }
+        return { x: 0, y: 247, width: 1040, height: 585 }
+    end function
+
+    ' ---- The entry
+
+    ' A nav.route.PLAYER entry's params for a channel: tv.map's, or what the
+    ' live player hands over (handed).
+    function params(channel as Object) as Object
+        return { channel: { channelId: channel.id, known: channel } }
+    end function
+
+    ' The channel a player entry plays, { channelId, known }, known invalid
+    ' for one by its ID alone; invalid for a library title's.
+    function channelOf(entryParams as Dynamic) as Dynamic
+        if not util.isObject(entryParams) or not util.isObject(entryParams.channel) then return invalid
+        channelId = util.text(entryParams.channel.channelId)
+        if channelId = "" then return invalid
+        known = invalid
+        if util.isObject(entryParams.channel.known) then known = entryParams.channel.known
+        return { channelId: channelId, known: known }
+    end function
+
+    ' ---- Between the live and the scheduled player
+
+    ' A channel one player hands to the other: with its name, which shows at
+    ' once, and the step of the on-screen button that chose it (1 up, -1
+    ' down, 0 another way), which stays selected. more counts the steps
+    ' pressed on the way.
+    function handed(channel as Object, direction as Integer) as Object
+        out = {}
+        out.Append(channel)
+        out.step = direction
+        out.more = 0
+        return out
+    end function
+
+    ' The controls' button for a step, "" for none, and its step.
+    function stepButton(direction as Dynamic) as String
+        if not util.isNumber(direction) or direction = 0 then return ""
+        if direction > 0 then return "channelUp"
+        return "channelDown"
+    end function
+
+    function buttonStep(button as Dynamic) as Integer
+        if util.text(button) = "channelUp" then return 1
+        if util.text(button) = "channelDown" then return -1
+        return 0
+    end function
+
+    ' ---- Positions
+
+    ' Where a play of a tuned channel starts: the channel's position now,
+    ' worked out as the start request is built, in source seconds.
+    function startPosition(tuned as Object, nowMs as Double) as Double
+        return tv.tuner.livePosition(tuned, nowMs)
+    end function
+
+    ' A seek target kept at or before the channel's position: no seek, from
+    ' the remote, a voice command, a phone, or a chapter, goes past what
+    ' the channel has aired. tuned is invalid for a library title, which
+    ' keeps its target.
+    function clampSeek(target as Dynamic, tuned as Dynamic, nowMs as Double) as Dynamic
+        if not util.isObject(tuned) or not util.isNumber(target) then return target
+        live = tv.tuner.livePosition(tuned, nowMs)
+        if target > live then return live
+        if target < 0 then return 0#
+        return target
+    end function
+
+    ' Whether the viewer is behind the channel: paused or rewound.
+    function isBehind(position as Dynamic, tuned as Dynamic, nowMs as Double) as Boolean
+        if not util.isObject(tuned) or not util.isNumber(position) then return false
+        return tv.tuner.livePosition(tuned, nowMs) - position > BEHIND_LIVE_SECONDS
+    end function
+
+    ' ---- A failed start
+
+    ' What follows a start that failed for the play of a tuned channel:
+    ' { retryAtMs } to try the same play again, or { waitNext: true } to
+    ' wait for the next program. retryable is the reducer's: true for a
+    ' server error or an unreachable server, false for a refusal (404,
+    ' adaptation_unavailable, a terminal that says not to retry). failures
+    ' counts the starts that failed before this one. A retry that would
+    ' land at or after the slot's end waits for the next program instead.
+    function afterStartFailure(retryable as Boolean, failures as Integer, tuned as Object, nowMs as Double) as Object
+        if not retryable then return { waitNext: true }
+        retryAt = nowMs + retryDelayMs(failures)
+        if retryAt >= tv.tuner.slotBoundaryMs(tuned) then return { waitNext: true }
+        return { retryAtMs: retryAt }
+    end function
+
+    ' How long to wait before the next try after failures earlier ones:
+    ' 5, 15, 30, then 60 s. The guide's lineup read uses it too.
+    function retryDelayMs(failures as Integer) as Integer
+        index = failures
+        if index < 0 then index = 0
+        if index > START_RETRY_MS.Count() - 1 then index = START_RETRY_MS.Count() - 1
+        return START_RETRY_MS[index]
+    end function
+
+    ' ---- What shows while nothing plays
+
+    ' The card over the picture for a tuner state and the play's own
+    ' state: { kind, title, body } with locale keys, or invalid while a
+    ' program plays. startFailed is "" for none, "retry" while the same
+    ' play is tried again, or "next" while it waits for the next program.
+    function card(shown as Dynamic, startFailed = "" as String) as Dynamic
+        if not util.isObject(shown) then return invalid
+        status = util.text(shown.status)
+        if status = "tuning" then return { kind: "tuning", title: "tv.player.tuning", body: "" }
+        if status = "not_found" then return { kind: "gone", title: "tv.player.channelGone.title", body: "tv.player.channelGone.body" }
+        if status = "disabled" then return { kind: "disabled", title: "tv.unavailable.title", body: "tv.unavailable.body" }
+        if status = "error" then return { kind: "unreachable", title: "tv.player.unreachable.title", body: "tv.player.unreachable.body" }
+        if status = "unavailable"
+            if util.text(shown.reason) = "between" then return { kind: "between", title: "tv.player.nothingPlaying.title", body: "tv.player.nothingPlaying.between" }
+            return { kind: "nothing", title: "tv.player.nothingPlaying.title", body: "tv.player.nothingPlaying.body" }
+        end if
+        if startFailed = "retry" then return { kind: "startFailed", title: "tv.player.startFailed.title", body: "tv.player.startFailed.retrying" }
+        if startFailed = "next" then return { kind: "startFailed", title: "tv.player.startFailed.title", body: "tv.player.startFailed.nextProgram" }
+        return invalid
+    end function
+
+    ' ---- Channels
+
+    function waitingActions(steppable as Boolean) as Object
+        if steppable then return ["channelDown", "channelUp", "guide", "channels"]
+        return ["guide", "channels"]
+    end function
+
+    ' Where channelId is in the lineup, or -1.
+    function indexOf(lineup as Dynamic, channelId as String) as Integer
+        if type(lineup) <> "roArray" then return -1
+        for i = 0 to lineup.Count() - 1
+            if lineup[i].id = channelId then return i
+        end for
+        return -1
+    end function
+
+    ' "5 · Release Fixtures", or the name alone for a channel without a
+    ' number.
+    function channelLabel(channel as Dynamic) as String
+        if not util.isObject(channel) then return ""
+        number = util.text(channel.number)
+        name = util.text(channel.name)
+        if number = "" then return name
+        if name = "" then return number
+        return number + " · " + name
+    end function
+
+    ' "S1 · E2" for a program with both numbers (catalog.episodeCaption's
+    ' template), else "".
+    function episodeLabel(program as Dynamic, template as String) as String
+        if not util.isObject(program) or not util.isNumber(program.season) or not util.isNumber(program.episode) then return ""
+        if program.season < 0 or program.episode < 0 then return ""
+        return i18n.format(template, { season: Int(program.season), episode: Int(program.episode) })
+    end function
+
+    ' A program's second line: "S1 · E2 · Episode title", either part
+    ' alone, or "".
+    function programDetail(program as Dynamic, template as String) as String
+        if not util.isObject(program) then return ""
+        parts = []
+        label = episodeLabel(program, template)
+        if label <> "" then parts.Push(label)
+        if util.text(program.sub) <> "" then parts.Push(program.sub)
+        return parts.Join(" · ")
+    end function
+
+    ' ---- This device's last channel
+
+    ' A dwell: the channel on air since sinceMs.
+    function newDwell(channelId as String, nowMs as Double) as Object
+        return { channelId: channelId, sinceMs: nowMs }
+    end function
+
+    ' When tv.last_channel is due for a dwell, in epoch milliseconds, or
+    ' invalid when it already holds the channel (stored) or there is none.
+    function lastChannelDueAt(dwell as Dynamic, stored as String) as Dynamic
+        if not util.isObject(dwell) or dwell.channelId = "" or dwell.channelId = stored then return invalid
+        return dwell.sinceMs + LAST_CHANNEL_DWELL_MS
+    end function
+end namespace

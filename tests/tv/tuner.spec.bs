@@ -1,0 +1,557 @@
+import "pkg:/source/tv/tuner.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+
+namespace tests
+
+    ' The cases of the web client's channel tuner
+    ' (silo-server web/src/lib/tv/channelTuner.test.ts), against the Roku
+    ' reducer.
+    @suite("tv tuner")
+    class TvTunerTests extends rooibos.BaseTestSuite
+
+        ' A tuner with a clock and a tune service. script is the answers
+        ' in order, the last one repeating; each is
+        '   { onAir: [programId, fileId, slotEndMs, position] }
+        '   { offAir: seconds }
+        '   { fail: kind }
+        '   { hold: true }       no answer until settle()
+        '   { slots: lengthMs }  on air with the slot of the clock's time
+        function harness(script as Object) as Object
+            return { state: tv.tuner.create(), now: tests.tvData.tuneStart(), script: script, tunes: 0, states: [], held: invalid }
+        end function
+
+        sub send(h as Object, event as Object)
+            for each command in tv.tuner.reduce(h.state, event, h.now)
+                if command.type = "state"
+                    h.states.Push(command.state)
+                else if command.type = "tune"
+                    index = h.tunes
+                    if index > h.script.Count() - 1 then index = h.script.Count() - 1
+                    h.tunes = h.tunes + 1
+                    answer = h.script[index]
+                    if answer.hold <> invalid
+                        h.held = command
+                    else
+                        m.answer(h, command, answer)
+                    end if
+                end if
+            end for
+        end sub
+
+        sub answer(h as Object, command as Object, spec as Object)
+            if spec.fail <> invalid
+                m.send(h, { type: "failure", generation: command.generation, kind: spec.fail })
+                return
+            end if
+            body = invalid
+            if spec.onAir <> invalid
+                body = tests.tvData.onAir(spec.onAir[0], spec.onAir[1], spec.onAir[2], spec.onAir[3], h.now)
+            else if spec.offAir <> invalid
+                body = tests.tvData.offAir(spec.offAir, h.now)
+            else if spec.slots <> invalid
+                index = Int((h.now - tests.tvData.tuneStart()) / spec.slots)
+                body = tests.tvData.onAir("p" + index.ToStr(), (5000 + index).ToStr(), tests.tvData.tuneStart() + (index + 1) * spec.slots, 0, h.now)
+            end if
+            m.send(h, { type: "answer", generation: command.generation, body: body })
+        end sub
+
+        ' Answers the held tune.
+        sub settle(h as Object, spec as Object)
+            command = h.held
+            h.held = invalid
+            m.answer(h, command, spec)
+        end sub
+
+        ' Lets ms pass, sending each wake as it comes due.
+        sub advance(h as Object, ms as Double)
+            target = h.now + ms
+            wake = h.now
+            for i = 1 to 10000
+                wake = tv.tuner.nextWake(h.state, h.now)
+                if wake = invalid or wake > target
+                    h.now = target
+                    return
+                end if
+                if wake > h.now then h.now = wake
+                m.send(h, { type: "wake" })
+            end for
+            m.fail("wake limit reached at " + wake.ToStr() + " with tuner state " + FormatJson(h.state))
+        end sub
+
+        function last(h as Object) as Object
+            return h.states[h.states.Count() - 1]
+        end function
+
+        ' How many different plays the player was handed.
+        function plays(h as Object) as Integer
+            seen = {}
+            for each shown in h.states
+                if shown.status = "on_air" then seen[shown.playKey] = true
+            end for
+            return seen.Count()
+        end function
+
+        function saw(h as Object, status as String) as Boolean
+            for each shown in h.states
+                if shown.status = status then return true
+            end for
+            return false
+        end function
+
+        ' A tuner on the first of two programs whose slot, as long as its
+        ' file, ends a minute after the start; next is what the second
+        ' tune answers, later what the ones after it do.
+        function atBoundary(following as Object) as Object
+            t0 = tests.tvData.tuneStart()
+            script = [{ onAir: ["first", "4217", t0 + 60000#, 2045] }]
+            script.Append(following)
+            h = m.harness(script)
+            m.send(h, { type: "start", channelId: "ch" })
+            return h
+        end function
+
+        function second() as Object
+            return { onAir: ["second", "4218", tests.tvData.tuneStart() + 31 * 60000#, 0] }
+        end function
+
+        @describe("at a program boundary")
+
+        @it("slot end, tune answer, then the old file's end: the late end changes nothing")
+        sub _()
+            h = m.atBoundary([m.second()])
+            firstKey = m.last(h).playKey
+            m.advance(h, 61000)
+            secondKey = m.last(h).playKey
+            m.assertNotEqual(secondKey, firstKey)
+            ' The outgoing player reports its end after the next program is set.
+            m.send(h, { type: "ended", playKey: firstKey })
+            m.advance(h, 5000)
+            m.assertEqual(m.last(h).status, "on_air")
+            m.assertEqual(m.last(h).playKey, secondKey)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.plays(h), 2)
+            m.assertFalse(m.saw(h, "unavailable"))
+        end sub
+
+        @it("slot end, the old file's end, then the tune answer: still one tune and one new play")
+        sub _()
+            h = m.atBoundary([{ hold: true }])
+            firstKey = m.last(h).playKey
+            m.advance(h, 61000)
+            m.assertEqual(h.tunes, 2)
+            m.send(h, { type: "ended", playKey: firstKey })
+            ' The tune in flight decides; the end asks for nothing more.
+            m.assertEqual(h.tunes, 2)
+            m.settle(h, m.second())
+            m.advance(h, 5000)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.plays(h), 2)
+            m.assertFalse(m.saw(h, "unavailable"))
+        end sub
+
+        @it("the file's end just before the slot end: the picture holds, then one tune")
+        sub _()
+            h = m.atBoundary([m.second()])
+            firstKey = m.last(h).playKey
+            m.advance(h, 59700)
+            m.send(h, { type: "ended", playKey: firstKey })
+            ' No "nothing playing" card for the moment before the next program.
+            m.assertEqual(m.last(h).status, "on_air")
+            m.assertEqual(m.last(h).playKey, firstKey)
+            m.assertEqual(h.tunes, 1)
+            m.advance(h, 5000)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.plays(h), 2)
+            m.assertFalse(m.saw(h, "unavailable"))
+        end sub
+
+        @it("the file's end after the slot end, before any tune was due: it asks once")
+        sub _()
+            ' This device's Timer is late: the clock is past the slot's end.
+            h = m.atBoundary([m.second()])
+            firstKey = m.last(h).playKey
+            h.now = tests.tvData.tuneStart() + 62000#
+            m.send(h, { type: "ended", playKey: firstKey })
+            m.send(h, { type: "ended", playKey: firstKey })
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.plays(h), 2)
+        end sub
+
+        @it("holds the last frame when verification confirms the ended file just before rollover")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            h = m.atBoundary([{ hold: true }, m.second()])
+            m.advance(h, 58000)
+            m.send(h, { type: "verify" })
+            m.send(h, { type: "ended", playKey: m.last(h).playKey })
+            ' The answer arrives with less than MIN_RETUNE_MS left.
+            m.advance(h, 1800)
+            m.settle(h, { onAir: ["first", "4217", t0 + 60000#, 2104] })
+            m.assertFalse(m.saw(h, "unavailable"))
+            m.advance(h, 599)
+            m.assertEqual(h.tunes, 2)
+            m.advance(h, 1)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(m.plays(h), 2)
+        end sub
+
+        @it("an answer that still names the ended program waits, and does not loop")
+        sub _()
+            ' The server's clock has not crossed the boundary this device's has.
+            t0 = tests.tvData.tuneStart()
+            first = { onAir: ["first", "4217", t0 + 60000#, 2045] }
+            h = m.atBoundary([first, first, m.second()])
+            firstKey = m.last(h).playKey
+            m.advance(h, 60450)
+            m.assertEqual(m.last(h).playKey, firstKey)
+            m.send(h, { type: "ended", playKey: firstKey })
+            ' The file is over and the schedule still names it: replaying
+            ' it would start the program again.
+            m.assertEqual(h.tunes, 3)
+            m.assertEqual(m.last(h).status, "unavailable")
+            m.assertEqual(m.last(h).reason, "between")
+            m.advance(h, 900)
+            m.assertEqual(h.tunes, 3)
+            m.advance(h, 200)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(h.tunes, 4)
+            m.assertEqual(m.plays(h), 2)
+        end sub
+
+        @it("shows nothing playing until the slot ends when the file is shorter than its slot")
+        sub _()
+            h = m.atBoundary([m.second()])
+            firstKey = m.last(h).playKey
+            m.advance(h, 20000)
+            m.send(h, { type: "ended", playKey: firstKey })
+            m.assertEqual(m.last(h).status, "unavailable")
+            m.assertEqual(m.last(h).reason, "between")
+            ' Nothing is asked: the slot's end is already known.
+            m.assertEqual(h.tunes, 1)
+            m.advance(h, 41000)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.plays(h), 2)
+        end sub
+
+        @it("runs thirty boundaries with one tune and one new play each, whatever the order")
+        sub _()
+            slot = 10000#
+            h = m.harness([{ slots: slot }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.advance(h, 1000)
+            ' Each pass starts one second into a slot and ends one second
+            ' into the next.
+            for boundary = 1 to 30
+                endingKey = m.last(h).playKey
+                ' When the outgoing file ends, measured from the end of its
+                ' slot: before it, after it but before the tune, and after
+                ' the tune's answer.
+                offsets = [-300, 100, 500]
+                fileEndsAt = offsets[boundary mod 3]
+                m.advance(h, slot - 1000 + fileEndsAt)
+                m.send(h, { type: "ended", playKey: endingKey })
+                m.advance(h, 1000 - fileEndsAt)
+                m.assertEqual(m.last(h).status, "on_air")
+                m.assertEqual(m.last(h).tune.fileId, (5000 + boundary).ToStr())
+            end for
+            m.assertEqual(m.plays(h), 31)
+            m.assertEqual(h.tunes, 31)
+            m.assertFalse(m.saw(h, "unavailable"))
+        end sub
+
+        @describe("tuning")
+
+        @it("asks nothing before the slot is over")
+        sub _()
+            h = m.harness([{ onAir: ["first", "4217", tests.tvData.tuneStart() + 60000#, 2045] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.advance(h, 59000)
+            m.assertEqual(h.tunes, 1)
+        end sub
+
+        @it("drops the answer for the channel before")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            h = m.harness([{ hold: true }, { onAir: ["on-b", "4300", t0 + 30 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "a" })
+            slow = h.held
+            m.send(h, { type: "start", channelId: "b" })
+            m.answer(h, slow, { onAir: ["on-a", "4200", t0 + 30 * 60000#, 0] })
+            m.assertEqual(m.last(h).status, "on_air")
+            m.assertEqual(m.last(h).channelId, "b")
+            m.assertEqual(m.last(h).tune.fileId, "4300")
+            for each shown in h.states
+                m.assertFalse(shown.status = "on_air" and shown.channelId = "a")
+            end for
+        end sub
+
+        @it("says nothing after it was stopped")
+        sub _()
+            h = m.harness([{ hold: true }])
+            m.send(h, { type: "start", channelId: "ch" })
+            slow = h.held
+            m.send(h, { type: "stop" })
+            m.answer(h, slow, { onAir: ["late", "4217", tests.tvData.tuneStart() + 30 * 60000#, 0] })
+            m.advance(h, 600000)
+            m.assertEqual(h.states.Count(), 1)
+            m.assertEqual(h.states[0].status, "tuning")
+            m.assertInvalid(tv.tuner.nextWake(h.state, h.now))
+        end sub
+
+        @it("waits out an unavailable channel for as long as the server said, then tunes again")
+        sub _()
+            h = m.harness([{ offAir: 45 }, { onAir: ["back", "4217", tests.tvData.tuneStart() + 31 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.assertEqual(m.last(h).status, "unavailable")
+            m.assertEqual(m.last(h).reason, "no_program")
+            m.advance(h, 44000)
+            m.assertEqual(h.tunes, 1)
+            m.advance(h, 1500)
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.last(h).tune.fileId, "4217")
+        end sub
+
+        @it("keeps retry_after_seconds within 1 to 300, and waits 300 without one")
+        sub _()
+            for each entry in [[0, 1000], [900, 300000], [45, 45000]]
+                h = m.harness([{ offAir: entry[0] }])
+                m.send(h, { type: "start", channelId: "ch" })
+                m.assertEqual(m.last(h).retryAtMs - h.now, entry[1] + 0#)
+            end for
+            h = m.harness([{ hold: true }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.send(h, { type: "answer", generation: h.held.generation, body: { status: "unavailable" } })
+            m.assertEqual(m.last(h).retryAtMs - h.now, 300000#)
+        end sub
+
+        @it("reports a channel outside the lineup and stops asking")
+        sub _()
+            h = m.harness([{ fail: "not_found" }])
+            m.send(h, { type: "start", channelId: "gone" })
+            m.assertEqual(m.last(h), { status: "not_found", channelId: "gone" })
+            m.send(h, { type: "verify" })
+            m.send(h, { type: "schedule", lineupChanged: false })
+            m.advance(h, 600000)
+            m.assertEqual(h.tunes, 1)
+        end sub
+
+        @it("asks about a channel outside the lineup again once the lineup changed")
+        sub _()
+            h = m.harness([{ fail: "not_found" }, { onAir: ["back", "4217", tests.tvData.tuneStart() + 30 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "gone" })
+            m.send(h, { type: "schedule", lineupChanged: true })
+            m.advance(h, 2000)
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.last(h).status, "on_air")
+        end sub
+
+        @it("stops what plays at once when TV channels are turned off, and drops a tune in flight")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            h = m.harness([{ onAir: ["p", "4217", t0 + 30 * 60000#, 0] }, { hold: true }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.send(h, { type: "verify" })
+            late = h.held
+            m.send(h, { type: "off" })
+            m.assertEqual(m.last(h), { status: "disabled", channelId: "ch" })
+            m.answer(h, late, { onAir: ["p", "4217", t0 + 30 * 60000#, 0] })
+            m.send(h, { type: "schedule", lineupChanged: true })
+            m.advance(h, 600000)
+            m.assertEqual(m.last(h).status, "disabled")
+            m.assertEqual(h.tunes, 2)
+        end sub
+
+        @it("reports TV channels turned off and stops asking")
+        sub _()
+            h = m.harness([{ fail: "disabled" }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.assertEqual(m.last(h), { status: "disabled", channelId: "ch" })
+            m.send(h, { type: "verify" })
+            m.advance(h, 600000)
+            m.assertEqual(h.tunes, 1)
+        end sub
+
+        @it("asks nothing deferred once the channel answered that it is gone")
+        sub _()
+            h = m.harness([{ offAir: 300 }, { hold: true }, { fail: "error" }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.send(h, { type: "verify" })
+            ' A schedule event settles while the tune is in flight.
+            m.send(h, { type: "schedule", lineupChanged: true })
+            m.advance(h, 2000)
+            m.settle(h, { fail: "not_found" })
+            m.advance(h, 600000)
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.last(h).status, "not_found")
+        end sub
+
+        @it("leaves the stream alone when a check fails, and asks again")
+        sub _()
+            same = { onAir: ["same", "4217", tests.tvData.tuneStart() + 30 * 60000#, 2045] }
+            h = m.harness([same, { fail: "error" }, same])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.send(h, { type: "verify" })
+            m.advance(h, 2500)
+            m.assertEqual(h.tunes, 3)
+            m.assertFalse(m.saw(h, "error"))
+            m.assertEqual(m.plays(h), 1)
+        end sub
+
+        @it("says the channel is unreachable when the first tune fails, and keeps trying")
+        sub _()
+            failing = { fail: "error" }
+            h = m.harness([failing, failing, { onAir: ["up", "4217", tests.tvData.tuneStart() + 30 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.assertEqual(m.last(h).status, "error")
+            ' Each failure waits longer than the one before.
+            m.advance(h, 2100)
+            m.assertEqual(h.tunes, 2)
+            m.advance(h, 4000)
+            m.assertEqual(h.tunes, 2)
+            m.advance(h, 1100)
+            m.assertEqual(m.last(h).status, "on_air")
+            m.assertEqual(m.last(h).tune.fileId, "4217")
+        end sub
+
+        @it("takes an on_air answer without a file, a program, or a slot end as nothing on air")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            whole = tests.tvData.onAir("p", "4217", t0 + 60000#)
+            for each member in ["file_id", "program", "slot_end_at"]
+                body = {}
+                body.Append(whole)
+                body.Delete(member)
+                m.assertInvalid(tv.tuner.onAirFrom(body, t0), member)
+            end for
+            m.assertNotInvalid(tv.tuner.onAirFrom(whole, t0))
+        end sub
+
+        @describe("while the viewer is away")
+
+        @it("keeps a paused viewer's play while the program is still on")
+        sub _()
+            h = m.harness([{ onAir: ["long", "4217", tests.tvData.tuneStart() + 120 * 60000#, 2045] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            key = m.last(h).playKey
+            ' No Timer ran; the clock moved on.
+            h.now = h.now + 10 * 60000#
+            m.send(h, { type: "verify" })
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.last(h).playKey, key)
+            m.assertEqual(m.plays(h), 1)
+        end sub
+
+        @it("moves on after a sleep only when the program has ended")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            h = m.harness([{ onAir: ["first", "4217", t0 + 5 * 60000#, 2045] }, { onAir: ["second", "4218", t0 + 35 * 60000#, 300] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            key = m.last(h).playKey
+            h.now = t0 + 10 * 60000#
+            m.send(h, { type: "verify" })
+            m.assertNotEqual(m.last(h).playKey, key)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+            m.assertEqual(m.last(h).tune.startPositionSeconds, 300#)
+        end sub
+
+        @it("notices a slot that ended while the device slept, by the wall clock")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            h = m.harness([{ onAir: ["first", "4217", t0 + 5 * 60000#, 2045] }, { onAir: ["second", "4218", t0 + 35 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            ' Timers stand still while a device sleeps; the clock does not.
+            h.now = t0 + 20 * 60000#
+            m.advance(h, 30000)
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.last(h).tune.fileId, "4218")
+        end sub
+
+        @it("checks a far due time against the clock at least every thirty seconds")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            h = m.harness([{ onAir: ["long", "4217", t0 + 120 * 60000#, 2045] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.assertEqual(tv.tuner.nextWake(h.state, h.now) - h.now, tv.tuner.TIMER_TICK_MS + 0#)
+        end sub
+
+        @describe("schedule events")
+
+        @it("asks nothing for a schedule change while a program plays")
+        sub _()
+            h = m.harness([{ onAir: ["same", "4217", tests.tvData.tuneStart() + 30 * 60000#, 2045] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            for i = 1 to 20
+                m.send(h, { type: "schedule", lineupChanged: false })
+                m.advance(h, 1000)
+            end for
+            m.assertEqual(h.tunes, 1)
+        end sub
+
+        @it("answers a burst of lineup changes with one tune, and keeps the play it names")
+        sub _()
+            h = m.harness([{ onAir: ["same", "4217", tests.tvData.tuneStart() + 30 * 60000#, 2045] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            for i = 1 to 5
+                m.send(h, { type: "schedule", lineupChanged: true })
+            end for
+            m.advance(h, 2000)
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.plays(h), 1)
+        end sub
+
+        @it("asks at once after a schedule change when nothing is playing")
+        sub _()
+            h = m.harness([{ offAir: 300 }, { onAir: ["filled", "4217", tests.tvData.tuneStart() + 30 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.send(h, { type: "schedule", lineupChanged: false })
+            m.advance(h, 2000)
+            m.assertEqual(h.tunes, 2)
+            m.assertEqual(m.last(h).tune.fileId, "4217")
+        end sub
+
+        @it("never cuts a tune in flight short, and asks once more after it")
+        sub _()
+            h = m.harness([{ offAir: 300 }, { hold: true }, { onAir: ["filled", "4217", tests.tvData.tuneStart() + 30 * 60000#, 0] }])
+            m.send(h, { type: "start", channelId: "ch" })
+            m.send(h, { type: "verify" })
+            m.assertEqual(h.tunes, 2)
+            ' Events keep arriving while the tune is on its way.
+            for i = 1 to 4
+                m.send(h, { type: "schedule", lineupChanged: true })
+                m.send(h, { type: "verify" })
+                m.advance(h, 1000)
+            end for
+            m.assertEqual(h.tunes, 2)
+            m.settle(h, { offAir: 300 })
+            m.advance(h, 100)
+            m.assertEqual(h.tunes, 3)
+            m.assertEqual(m.last(h).tune.fileId, "4217")
+        end sub
+
+        @describe("the channel's position")
+
+        @it("is the tuned position plus the time since the answer arrived")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            tuned = tv.tuner.onAirFrom(tests.tvData.onAir("p", "4217", t0 + 3600000#), t0)
+            m.assertEqual(tv.tuner.livePosition(tuned, t0), 2045#)
+            m.assertEqual(tv.tuner.livePosition(tuned, t0 + 12500#), 2057.5#)
+            ' A clock that stepped back never moves the channel back.
+            m.assertEqual(tv.tuner.livePosition(tuned, t0 - 5000#), 2045#)
+        end sub
+
+        @it("times the slot's end by the server's clock, not this device's")
+        sub _()
+            t0 = tests.tvData.tuneStart()
+            ' The server says 18:04:05 while this device believes six minutes later.
+            tuned = tv.tuner.onAirFrom(tests.tvData.onAir("p", "4217", t0 + 60000#), t0 + 360000#)
+            m.assertEqual(tuned.clockOffsetMs, -360000#)
+            m.assertEqual(tv.tuner.slotEndsAt(tuned), t0 + 420000# + tv.tuner.SLOT_END_SLACK_MS)
+        end sub
+    end class
+end namespace

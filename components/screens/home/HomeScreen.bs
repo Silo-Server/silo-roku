@@ -52,6 +52,10 @@ sub init()
     m.metadataRev = 0
     initHeroTranslation()
     initHomeWatchState()
+    m.homeTvRequest = invalid
+    m.homeTvZone = invalid
+    if not m.global.hasField("tvGate") then m.global.addFields({ tvGate: {} })
+    m.global.observeField("tvGate", "onHomeTvGate")
 end sub
 
 sub onShow(event as Object)
@@ -60,7 +64,7 @@ sub onShow(event as Object)
         lowTier = platform.current().memory.tier = "low"
         m.hero.lowTier = lowTier
         m.rows.owner = m.top.owner
-        m.source = { surface: "home", lowTier: lowTier }
+        m.source = { surface: "home", lowTier: lowTier, tvOwner: homeWatchOwner() }
         m.revision = personalRevision()
         m.metadataRev = metadataRevision()
         m.rows.callFunc("load", m.source)
@@ -74,7 +78,15 @@ sub onShow(event as Object)
     if (event.first or reattached) and target.content <> invalid then m.rows.callFunc("restoreFocus", target.content)
     shellRestore(target)
     ' The focused card may have changed while the page was hidden.
-    if not event.first then onRowsFocus()
+    if not event.first
+        if homeTvAllowed()
+            ' The refresh waits for playback writes; the times move on now.
+            m.rows.callFunc("updateTvTimes")
+        else
+            clearHomeTv()
+        end if
+        onRowsFocus()
+    end if
     ' A translation hiding stopped may start again for the card shown.
     if not event.first then heroTranslationFocus(m.heroCard)
     if event.refresh or personalRevision() <> m.revision or metadataRevision() <> m.metadataRev then m.refreshDue = true
@@ -88,6 +100,7 @@ sub onHide()
     m.refreshTimer.control = "stop"
     hideHomeWatchState()
     m.rows.callFunc("cancelQuietRefresh")
+    cancelHomeTvRead()
     hideHeroTranslation()
 end sub
 
@@ -161,6 +174,7 @@ end sub
 
 sub onStatusActivated()
     m.rows.callFunc("load", m.source)
+    onHomeTvGate()
 end sub
 
 ' The hero follows the focused card, but not onto a placeholder, not onto
@@ -170,7 +184,8 @@ end sub
 sub onRowsFocus()
     card = m.rows.focusedItem
     if not m.top.visible or card = invalid or card.id = "" then return
-    if m.heroCard <> invalid and m.heroCard.id = card.id and sameDescription(m.heroCard, card) then return
+    if card.itemType = "tvOnNow" and not homeTvAllowed() then return
+    if card.itemType <> "tvOnNow" and m.heroCard <> invalid and m.heroCard.id = card.id and sameDescription(m.heroCard, card) then return
     m.heroCard = card
     m.hero.content = card
     heroTranslationFocus(card)
@@ -184,9 +199,16 @@ function sameDescription(a as Object, b as Object) as Boolean
 end function
 
 ' A collection's card opens its page; any other card its detail page.
+' Roku reports a change inside a node as a change of the field that holds
+' it. A card left in selectedItem would open again when its text or times
+' change (updateHomeTimes, heroLand). onRowsMore clears its row likewise.
 sub onRowsSelected()
     card = m.rows.selectedItem
-    if catalog.cards.isCollection(card)
+    if card = invalid then return
+    m.rows.selectedItem = invalid
+    if card.itemType = "tvOnNow"
+        openHomeTv(card.getParent(), card)
+    else if catalog.cards.isCollection(card)
         nav.push(nav.route.COLLECTION, libraryCollections.homeParams(card))
     else
         nav.push(nav.route.DETAIL, homeFeed.detailParams(card))
@@ -195,7 +217,14 @@ end sub
 
 ' A row's Explore all card opens its full page (spec section 5.5).
 sub onRowsMore()
-    nav.push(nav.route.ROW, rowPage.sectionParams("home", m.rows.moreSelected, "", util.isTrue(m.source.lowTier)))
+    row = m.rows.moreSelected
+    if row = invalid then return
+    m.rows.moreSelected = invalid
+    if row.sectionType = "tvOnNow"
+        openHomeTv(row, invalid)
+    else
+        nav.push(nav.route.ROW, rowPage.sectionParams("home", row, "", util.isTrue(m.source.lowTier)))
+    end if
 end sub
 
 ' A change from a card's menu: Continue Watching, Next Up, and the
@@ -215,6 +244,7 @@ sub onRefreshTimer()
     m.revision = personalRevision()
     m.metadataRev = metadataRevision()
     m.rows.callFunc("refresh")
+    onHomeTvGate()
 end sub
 
 sub queueExternalHomeRefresh()
@@ -275,4 +305,81 @@ sub onLaunchTimeout()
     if m.top.ready then return
     log.warn("home", "launch complete before the visible rows loaded", { state: m.rows.state })
     launched()
+end sub
+
+' Use the same profile capability read as the Live TV tab. A server that
+' does not advertise Home rows never receives an extra request.
+function homeTvAllowed() as Boolean
+    owner = homeWatchOwner()
+    if owner = invalid or m.source.tvOwner = invalid or m.source.tvOwner.account <> owner.account then return false
+    if m.shellTvKey = "" or m.shellTvKey <> tv.ui.currentKey() then return false
+    gate = tv.ui.storedGate(m.shellTvKey)
+    return gate <> invalid and gate.available and util.isTrue(gate.homeRows)
+end function
+
+sub cancelHomeTvRead()
+    if m.homeTvRequest <> invalid and m.homeTvRequest.status = "" then api.cancel(m.homeTvRequest)
+    if m.homeTvZone <> invalid and m.homeTvZone.status = "" then api.cancel(m.homeTvZone)
+    m.homeTvRequest = invalid
+    m.homeTvZone = invalid
+end sub
+
+sub clearHomeTv()
+    cancelHomeTvRead()
+    if m.heroCard <> invalid and m.heroCard.itemType = "tvOnNow"
+        m.heroCard = invalid
+        m.hero.content = invalid
+    end if
+    m.rows.callFunc("setTvRows", [])
+end sub
+
+sub onHomeTvGate()
+    if m.top.getScene() = invalid or not m.top.visible or m.source.surface <> "home" then return
+    if not homeTvAllowed()
+        clearHomeTv()
+        shellApplyTv()
+        return
+    end if
+    if m.homeTvRequest <> invalid then return
+    m.homeTvRequest = api.newHandle(m.top.owner)
+    m.homeTvRequest.observeField("status", "onHomeTvRows")
+    ' The page timezone alone cannot distinguish default UTC from a choice.
+    ' Read the effective setting alongside the definitions, once for all rows.
+    m.homeTvZone = api.newHandle(m.top.owner)
+    m.homeTvZone.observeField("status", "onHomeTvRows")
+    request = tv.api.settingsRequest()
+    request.query.keys = [tv.api.TIMEZONE_KEY]
+    request.fence = m.source.tvOwner
+    api.send(request, m.homeTvZone)
+    api.send({ path: tv.api.BASE + "/home-rows", auth: "profile", fence: m.source.tvOwner, map: { kind: "tvHomeRows" } }, m.homeTvRequest)
+end sub
+
+sub onHomeTvRows(event as Object)
+    handle = event.getRoSGNode()
+    if m.homeTvRequest = invalid or not (m.homeTvRequest.isSameNode(handle) or m.homeTvZone.isSameNode(handle)) then return
+    if m.homeTvRequest.status = "" then return
+    result = api.resultOf(m.homeTvRequest)
+    hasRows = result.ok and result.body.shelves.Count() > 0
+    if hasRows and m.homeTvZone.status = "" then return
+    setting = invalid
+    if m.homeTvZone.status = "ok" then setting = tv.api.settingsOf(api.resultOf(m.homeTvZone).body).timezone
+    cancelHomeTvRead()
+    if not m.top.visible or not homeTvAllowed() then return
+    if hasRows
+        for each shelf in result.body.shelves
+            shelf.zoneSetting = setting
+        end for
+        m.rows.callFunc("setTvRows", result.body.shelves)
+    else if tv.api.failureOf(result) = "disabled"
+        tv.ui.disabled(m.shellTvKey)
+    else if result.ok or result.status = 404 or result.status = 403
+        clearHomeTv()
+    end if
+end sub
+
+sub openHomeTv(row as Dynamic, card as Dynamic)
+    if row = invalid or not homeTvAllowed() then return
+    params = { tvSelection: "onNow", tvFilter: row.itemsRequest.map.filter }
+    if card <> invalid and card.playable then params.tvChannelId = card.playId
+    nav.push(nav.route.LIVE_TV, params)
 end sub

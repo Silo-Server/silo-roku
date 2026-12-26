@@ -1,0 +1,391 @@
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/tests/helpers/catalog.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tests/helpers/tvScreen.bs"
+import "pkg:/source/tv/events.bs"
+import "pkg:/source/tv/grid.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/ui.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' The Live TV guide page (spec section 5.12) on the test scene
+    ' (tests/helpers/scene.bs) checks the initial reads, how it pages,
+    ' and how playback restores it.
+    @suite("tv guide screen")
+    class TvGuideScreenTests extends tests.TvScreenSuite
+
+        @describe("live station saves")
+
+        @it("writes one at a time, and again when an earlier write may have landed")
+        sub _()
+            node = m.opened()
+            path = "/api/v2/settings/values/tv.last_channel"
+            node.callFunc("probeWatched", "c1")
+            m.assertEqual(m.waiting(path).Count(), 0, "not before the settings name the stored one")
+            m.settled("c1")
+            node.callFunc("probeWatched", "")
+            m.assertEqual(m.waiting(path).Count(), 0, "it is stored already")
+            node.callFunc("probeWatched", "c2")
+            write = m.one(path)
+            m.assertEqual([write.request.body.value, write.handle.status], ["c2", ""])
+            node.callFunc("probeWatched", "c1")
+            m.assertEqual(m.waiting(path).Count(), 1, "the write before is still out")
+            m.refuse(write, 503, "dependency_unavailable")
+            node.callFunc("probeWatched", "")
+            write = m.one(path)
+            m.assertEqual(write.request.body.value, "c1", "the server may hold c2 by now")
+            ' The answer counts after the page is covered too.
+            node.callFunc("onHide")
+            tests.scene.answer(write, {})
+            node.callFunc("probeWatched", "c1")
+            m.assertEqual(m.waiting(path).Count(), 0)
+        end sub
+
+        @describe("station entry")
+
+        @it("looks up a Home station under this profile, plays through the guide and does not relaunch on restore")
+        sub _()
+            params = { tvSelection: "onNow", tvChannelId: "c1", tvFilter: { favoritesOnly: true } }
+            m.opened("guide", invalid, params)
+            read = m.one("/api/v2/tv/channels/c1")
+            m.assertEqual(read.request.fence.profile, "p-1")
+            m.assertEqual(read.request.auth, "profile")
+            tests.scene.answer(read, { id: "c1", name: "One", mode: "scheduled", listed: true })
+            moved = tests.scene.nav()
+            m.assertEqual(moved.Peek().route, nav.route.PLAYER)
+            m.assertEqual([moved.Peek().params.channel.channelId, moved.Peek().params.channel.known.name], ["c1", "One"], "the player knows its name")
+            m.opened("guide", { zone: "content" }, params)
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c1").Count(), 0)
+        end sub
+
+        @it("a missing or newly hidden station leaves the guide usable")
+        sub _()
+            node = m.opened("guide", invalid, { tvChannelId: "c1" })
+            tests.scene.answer(m.one("/api/v2/tv/channels/c1"), { id: "c1", name: "One", mode: "scheduled", listed: false })
+            m.assertEqual(tests.scene.nav().Count(), 0)
+            m.assertEqual(tests.scene.notices().Count(), 1)
+            m.assertTrue(node.ready)
+        end sub
+
+        @it("ignores a stale station selection when a new profile opens")
+        sub _()
+            m.opened("guide", invalid, { tvChannelId: "c1" })
+            read = m.one("/api/v2/tv/channels/c1")
+            m.top.callFunc("sceneSession", { status: "signed_in", origin: "https://media.example.com", accountId: "a", profile: { id: "p-2" } })
+            tests.scene.answer(read, { id: "c1", name: "One", mode: "scheduled", listed: true })
+            m.assertEqual(tests.scene.nav().Count(), 0)
+            m.assertEqual(tests.scene.notices().Count(), 0)
+        end sub
+
+        @describe("opening")
+
+        @it("reads the lineup, the collections, and the settings as the profile, then the guide from the half hour that holds now")
+        sub _()
+            node = m.opened()
+            m.assertEqual(m.waiting("/api/v2/tv/guide").Count(), 0, "no guide before the lineup")
+            m.assertEqual(m.one("/api/v2/tv/channels").request.auth, "profile")
+            m.assertEqual(m.one("/api/v2/tv/collections").request.query, {})
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(3))
+            page = m.one("/api/v2/tv/guide")
+            first = tv.time.parseSeconds(page.request.query.start)
+            m.assertEqual(first mod 1800, 0)
+            m.assertEqual(tv.time.parseSeconds(page.request.query.end) - first, 21600)
+            m.assertEqual(page.request.query.limit, 25)
+            m.assertInvalid(page.request.query.cursor)
+            ' The rows show before their programs arrive, and focus has a tile.
+            view = node.callFunc("probeView")
+            m.assertEqual(view.rows.Count(), 3)
+            m.assertEqual(view.rows[0].focused, 0)
+            tests.scene.answer(page, m.pageBody(page.request, 0, 2))
+            view = node.callFunc("probeView")
+            m.assertEqual(view.rows[0].titles[0], "c0 #0")
+            m.assertEqual(view.title, "c0 #0")
+            m.assertEqual(view.detail, "S1 · E1")
+            m.assertTrue(Instr(1, view.time, "On now") > 0, view.time)
+            m.assertTrue(view.gridFocused)
+        end sub
+
+        @it("focuses the channel this device watched last")
+        sub _()
+            node = m.opened()
+            for each entry in m.waiting("/api/v2/settings/values/effective")
+                if util.contains(entry.request.query.keys, "tv.last_channel") then tests.scene.answer(entry, { items: [{ key: "tv.last_channel", value: "c2", source: "profile_device" }, { key: "tv.timezone", value: "UTC", source: "default" }] })
+            end for
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(4))
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c2")
+        end sub
+
+        @it("keeps the chosen channel when scrolling back out of a pending page")
+        sub _()
+            node = m.opened("guide", { zone: "content", content: { zone: "grid", channel: "c75" } })
+            body = m.lineupBody(100)
+            body.position = { offset: 0, total: 148 }
+            tests.scene.answer(m.one("/api/v2/tv/channels"), body)
+            node.callFunc("pressKey", "down")
+            late = m.one("/api/v2/tv/channels")
+            m.assertEqual(late.request.query.offset, 48)
+            for i = 1 to 29
+                node.callFunc("pressKey", "up")
+            end for
+            later = m.lineupBody(148)
+            for i = 1 to 48
+                later.items.Shift()
+            end for
+            later.position = { offset: 48, total: 148 }
+            tests.scene.answer(late, later)
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c47")
+        end sub
+
+        @it("ignores an older collections list that lacks the selected collection")
+        sub _()
+            node = m.opened()
+            late = m.one("/api/v2/tv/collections")
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(2))
+            node.callFunc("probeFrame", { kind: tv.events.COLLECTIONS_CHANGED, revision: "rev-2" })
+            node.callFunc("probeEvents")
+            body = { items: [{ id: "col-1", name: "Everyone", channel_ids: ["c0"], hidden: false }], lineup_revision: "rev-2" }
+            tests.scene.answer(m.waiting("/api/v2/tv/collections")[1], body)
+            node.callFunc("probeFilter", "collection:col-1")
+            tests.scene.answer(m.waiting("/api/v2/tv/collections")[1], body)
+            tests.scene.answer(late, { items: [], lineup_revision: "rev-1" })
+            m.assertEqual(node.callFunc("probeView").selected, "collection:col-1")
+        end sub
+
+        @it("shows the profile's zone by the server's offsets")
+        sub _()
+            node = m.opened()
+            for each entry in m.waiting("/api/v2/settings/values/effective")
+                if util.contains(entry.request.query.keys, "tv.timezone") then tests.scene.answer(entry, { items: [{ key: "tv.timezone", value: "Asia/Kathmandu", source: "profile" }] })
+            end for
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(2))
+            page = m.one("/api/v2/tv/guide")
+            body = m.pageBody(page.request, 0, 1)
+            first = tv.time.parseSeconds(page.request.query.start)
+            body.timezone = "Asia/Kathmandu"
+            body.utc_offsets = [{ from: page.request.query.start, utc_offset_seconds: 20700 }]
+            tests.scene.answer(page, body)
+            view = node.callFunc("probeView")
+            m.assertEqual(view.zoneLine, "Times are in Asia/Kathmandu")
+            ' The focused program runs from the view's start for half an hour.
+            strings = i18n.load("en_US")
+            zone = { kind: "table", entries: [{ from: first, offset: 20700 }] }
+            clock24 = CreateObject("roDeviceInfo").GetClockFormat() = "24h"
+            m.assertTrue(Instr(1, view.time, tv.time.rangeText(zone, first, first + 1800, clock24, strings)) > 0, view.time)
+        end sub
+
+        @it("says so when the profile has no channels, and offers Retry when the lineup cannot be read")
+        sub _()
+            node = m.opened()
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(0))
+            view = node.callFunc("probeView")
+            m.assertEqual(view.status.message, "No channels yet")
+            m.assertFalse(view.gridVisible)
+            node = m.opened()
+            tests.scene.fail(m.one("/api/v2/tv/channels"))
+            view = node.callFunc("probeView")
+            m.assertEqual([view.status.message, view.status.action], ["The guide couldn’t be loaded.", "Retry"])
+        end sub
+
+        @it("leaves for Home and hides the entry when TV channels were turned off")
+        sub _()
+            node = m.opened()
+            ' The capability said yes when the page was opened.
+            tests.scene.answer(m.one("/api/v2/tv/capabilities"), { revision: "r", state: "available", allowed: true, supported_modes: ["scheduled"], timeshift_window_seconds: 0 })
+            m.assertTrue(tv.ui.available("https://media.example.com|p-1"))
+            m.assertTrue(node.findNode("bar").tabs.liveTv)
+            m.refuse(m.one("/api/v2/tv/channels"), 409, "capability_disabled")
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            moved = tests.scene.nav()
+            m.assertEqual(moved[moved.Count() - 1].route, nav.route.HOME)
+        end sub
+
+        @it("shows no entry to a profile the capability does not allow")
+        sub _()
+            node = m.opened()
+            tests.scene.answer(m.one("/api/v2/tv/capabilities"), { revision: "r", state: "available", allowed: false, supported_modes: ["scheduled"], timeshift_window_seconds: 0 })
+            tabs = node.findNode("bar").tabs
+            m.assertFalse(util.isObject(tabs) and util.isTrue(tabs.liveTv))
+            moved = tests.scene.nav()
+            m.assertEqual(moved[moved.Count() - 1].route, nav.route.HOME)
+        end sub
+
+        @it("returns from the player with focus on the channel watched last")
+        sub _()
+            node = m.shown(4)
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c0")
+            ' Up and Down in the player moved to c2, which it wrote.
+            node.callFunc("onShow", { first: false, restore: invalid, refresh: true })
+            for each entry in m.waiting("/api/v2/settings/values/effective")
+                if util.contains(entry.request.query.keys, "tv.last_channel") then tests.scene.answer(entry, { items: [{ key: "tv.last_channel", value: "c2", source: "profile_device" }] })
+            end for
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(4))
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c2")
+        end sub
+
+        @it("restores the view and search chosen on a docked player before reading its lineup")
+        sub _()
+            node = m.shown(3)
+            node.callFunc("onHide")
+            tv.ui.setView("onNow")
+            tv.ui.setFilter(tv.ui.currentKey(), { favoritesOnly: true, q: "news" })
+            node.callFunc("onShow", { first: false, refresh: true, restore: invalid })
+            read = m.one("/api/v2/tv/on-now")
+            m.assertEqual([read.request.query.favorites_only, read.request.query.q], [true, "news"])
+            m.assertEqual(m.waiting("/api/v2/tv/channels").Count(), 0)
+            tests.scene.answer(read, m.onNowBody(0, -1))
+            m.assertEqual(node.callFunc("probeView").status.action, "Clear search")
+            node.findNode("status").activated = true
+            read = m.one("/api/v2/tv/on-now")
+            m.assertTrue(read.request.query.favorites_only)
+            m.assertInvalid(read.request.query.q)
+        end sub
+
+        @it("keeps restored focus inside either end of a clamped window")
+        sub _()
+            for each delta in [-2592000, 2592000]
+                start = tv.time.secondsOf(tv.time.wallMs()) + delta
+                node = m.opened("guide", { content: { channel: "c0", viewStart: start, at: start + 300, following: false } })
+                view = node.callFunc("probeView")
+                m.assertTrue(view.focusAt >= view.viewStart and view.focusAt < view.viewStart + tv.grid.SPAN_SECONDS, delta.ToStr())
+            end for
+        end sub
+
+        @it("moves the view and focus to the server's now when this Roku's clock is hours ahead")
+        sub _()
+            node = m.opened()
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.lineupBody(3))
+            before = node.callFunc("probeView")
+            page = m.one("/api/v2/tv/guide")
+            ' The server's clock is three hours behind this device's.
+            tests.scene.answer(page, m.pageBody(page.request, 0, 2, "", "rev-1", tv.time.wallMs() - 3 * 3600000#))
+            view = node.callFunc("probeView")
+            m.assertTrue(view.viewStart <= before.viewStart - 3 * 3600 + 1800 and view.viewStart >= before.viewStart - 3 * 3600 - 1800, "the view follows the server's clock")
+            m.assertTrue(view.focusAt >= view.viewStart and view.focusAt < view.viewStart + 7200, "focus is inside the view")
+            m.assertTrue(view.gridFocused)
+        end sub
+
+        @it("keeps focus where the viewer moved it when the settings answer late")
+        sub _()
+            node = m.shown(4)
+            node.callFunc("pressKey", "down")
+            for each entry in m.waiting("/api/v2/settings/values/effective")
+                if util.contains(entry.request.query.keys, "tv.last_channel") then tests.scene.answer(entry, { items: [{ key: "tv.last_channel", value: "c3", source: "profile_device" }] })
+            end for
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c1")
+        end sub
+
+        @it("keeps the entry through a capability read that fails for a passing reason")
+        sub _()
+            key = "https://media.example.com|p-9"
+            tv.ui.setAvailable(key, true)
+            for each status in [429, 401, 503, 0]
+                m.assertFalse(tv.ui.remember(key, { ok: false, status: status }), status.ToStr())
+                m.assertTrue(tv.ui.available(key), status.ToStr())
+            end for
+            ' A server without the route has no TV channels.
+            m.assertTrue(tv.ui.remember(key, { ok: false, status: 404 }))
+            m.assertFalse(tv.ui.available(key))
+        end sub
+
+        ' These use the same screen as the guide. Keep them here so the
+        ' On Now shard fits in the headless runner's heap.
+        @describe("On Now paging")
+
+        @it("ignores a previous page after moving beyond its last card")
+        sub _()
+            node = m.opened("onNow", { zone: "content", content: { zone: "grid", channel: "c72" } })
+            tests.scene.answer(m.one("/api/v2/tv/on-now"), m.onNowBody(48, 147))
+            node.callFunc("pressKey", "up")
+            late = m.one("/api/v2/tv/on-now")
+            m.assertInvalid(late.request.query.offset)
+            for i = 1 to 8
+                node.callFunc("pressKey", "down")
+            end for
+            tests.scene.answer(late, m.onNowBody(0, 99, 148))
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c100")
+        end sub
+
+        @it("offers Retry, and stays on On Now, when a proxy answers 404")
+        sub _()
+            node = m.opened("onNow")
+            m.refuse(m.one("/api/v2/tv/on-now"), 404, "")
+            view = node.callFunc("probeView")
+            m.assertEqual([view.view, view.status.action], ["onNow", "Retry"])
+            node.findNode("status").activated = true
+            tests.scene.answer(m.one("/api/v2/tv/on-now"), m.onNowBody(0, 2))
+            m.assertEqual(node.callFunc("probeView").items, 3)
+        end sub
+
+        @describe("paging")
+
+        @it("reads the next page of channels only when the viewer nears it")
+        sub _()
+            node = m.shown(60)
+            m.assertEqual(m.waiting("/api/v2/tv/guide").Count(), 0, "the first page covers the rows in view and ahead")
+            ' Eight rows are read ahead of the focused one: the 25 of the
+            ' first page last until row 16.
+            for i = 1 to 16
+                node.callFunc("pressKey", "down")
+            end for
+            m.assertEqual(m.waiting("/api/v2/tv/guide").Count(), 0)
+            node.callFunc("pressKey", "down")
+            following = m.one("/api/v2/tv/guide")
+            m.assertEqual(following.request.query.cursor, "page-2")
+            view = node.callFunc("probeView")
+            m.assertEqual([view.focusRow, view.rowTop], [17, 10])
+            m.assertTrue(view.gridFocused)
+        end sub
+
+        @it("reads the next block when the view moves past the first six hours")
+        sub _()
+            node = m.shown(3)
+            first = node.callFunc("probeView").viewStart
+            ' Fast Forward moves two hours: the third press shows hours 6 to 8.
+            for i = 1 to 3
+                node.callFunc("pressKey", "fastforward")
+            end for
+            following = m.one("/api/v2/tv/guide")
+            m.assertEqual(tv.time.parseSeconds(following.request.query.start), first + 21600)
+            view = node.callFunc("probeView")
+            m.assertEqual(view.viewStart, first + 21600)
+            m.assertTrue(view.gridFocused, "focus stays in a row that has not loaded")
+            ' Replay returns to now.
+            node.callFunc("pressKey", "replay")
+            m.assertEqual(node.callFunc("probeView").viewStart, first)
+        end sub
+
+        @it("starts the block again, and reads the lists again, when its cursor is refused")
+        sub _()
+            node = m.shown(60)
+            for i = 1 to 17
+                node.callFunc("pressKey", "down")
+            end for
+            m.refuse(m.one("/api/v2/tv/guide"), 400, "invalid_cursor")
+            again = m.one("/api/v2/tv/guide")
+            m.assertInvalid(again.request.query.cursor, "from the first page")
+            node.callFunc("probeEvents")
+            m.assertEqual(m.waiting("/api/v2/tv/channels").Count(), 1, "the lineup changed under the read")
+        end sub
+
+        @it("reads a block again on the clock's tick after a page failed, keeping the rows it had")
+        sub _()
+            node = m.shown(60)
+            for i = 1 to 17
+                node.callFunc("pressKey", "down")
+            end for
+            tests.scene.fail(m.one("/api/v2/tv/guide"))
+            m.assertEqual(m.waiting("/api/v2/tv/guide").Count(), 0, "a failed read is not hammered")
+            node.callFunc("probeNow")
+            again = m.one("/api/v2/tv/guide")
+            m.assertInvalid(again.request.query.cursor)
+            view = node.callFunc("probeView")
+            m.assertEqual(view.rows[0].name, "Channel c10")
+            m.assertEqual(view.rows[0].titles[0], "c10 #0", "the rows read before the failure still show")
+            m.assertTrue(view.gridFocused)
+        end sub
+    end class
+end namespace

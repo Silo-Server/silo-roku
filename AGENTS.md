@@ -13,9 +13,12 @@ wire behavior, minimum OS or certification plans change.
 - Ebooks, offline downloads, server administration, and library management
   are not part of the first release. Watch Party is in it, on Roku OS 16 or
   later; `docs/watch-party.md` is its specification.
-- Live TV, OTA/DVB tuners, IPTV, EPG/XMLTV, DVR, `.strm` files, and equivalent
-  arbitrary remote-stream shortcuts are permanent Silo non-goals. Do not add
-  them here or expose them through a Roku-only path.
+- TV channels (the guide, and playing a channel the server's administrator
+  configured) are in scope; `docs/spec.md` section 5.12 describes them.
+  Recordings (DVR), tuner, playlist or guide setup on the device, any field
+  that takes a stream address, and `.strm` or other remote-stream shortcuts
+  are permanent Silo non-goals. Do not add them here or expose them through a
+  Roku-only path.
 - Use the native `/api/v2` API. Never fall back to retired v1 routes or jellycompat.
 - Match the existing Silo TV apps (tvOS and Android TV) in layout, navigation,
   focus, and player behavior, using the design reference in `docs/spec.md`.

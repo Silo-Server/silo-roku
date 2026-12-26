@@ -1,0 +1,332 @@
+import "pkg:/source/api/request.bs"
+import "pkg:/source/catalog/map.bs"
+import "pkg:/source/tests/helpers/catalog.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    @suite("tv api")
+    class TvApiTests extends rooibos.BaseTestSuite
+
+        function failure(status as Integer, problemType as Dynamic, kind = "http" as String) as Object
+            return { ok: false, status: status, error: { kind: kind, status: status, problemType: problemType } }
+        end function
+
+        @describe("the capability")
+
+        @it("shows the entry only when TV channels are on and allowed for the profile")
+        sub _()
+            m.assertTrue(tv.api.entryShown({ revision: "r", state: "available", allowed: true, supported_modes: ["scheduled"], timeshift_window_seconds: 0 }))
+            m.assertFalse(tv.api.entryShown({ state: "available", allowed: false }))
+            m.assertFalse(tv.api.entryShown({ state: "disabled", allowed: true }))
+            m.assertFalse(tv.api.entryShown({ state: "available" }))
+            m.assertFalse(tv.api.entryShown({ state: "available", allowed: "true" }))
+            m.assertFalse(tv.api.entryShown(invalid))
+            m.assertEqual(tv.api.capabilities(), { path: "/api/v2/tv/capabilities", auth: "profile" })
+        end sub
+
+        @describe("requests")
+
+        @it("reads the lineup and the collections as the profile, with the filters the server knows")
+        sub _()
+            m.assertEqual(tv.api.channels(), { path: "/api/v2/tv/channels", query: {}, auth: "profile", map: { kind: "tvChannels" } })
+            m.assertEqual(tv.api.channels({ collectionId: "col-1", favoritesOnly: false }).query, { collection_id: "col-1" })
+            m.assertEqual(tv.api.channels({ collectionId: "", favoritesOnly: true }).query, { favorites_only: true })
+            m.assertEqual(tv.api.collections().query, {})
+            m.assertEqual(tv.api.collections(true), { path: "/api/v2/tv/collections", query: { include_hidden: true }, auth: "profile", map: { kind: "tvCollections" } })
+        end sub
+
+        @it("asks for one guide page with the window, the page size, and the cursor unchanged")
+        sub _()
+            t = tests.tvData.start()
+            first = tv.api.guidePage({ start: t, end: t + 21600, cursor: "" })
+            m.assertEqual(first.path, "/api/v2/tv/guide")
+            m.assertEqual(first.query, { start: "2026-01-02T18:00:00.000Z", end: "2026-01-03T00:00:00.000Z", limit: 25 })
+            m.assertEqual(first.map, { kind: "tvGuide" })
+            m.assertEqual(first.auth, "profile")
+            following = tv.api.guidePage({ start: t, end: t + 21600, cursor: "eyJ2IjoxfQ.sig" }, { favoritesOnly: true })
+            m.assertEqual(following.query.cursor, "eyJ2IjoxfQ.sig")
+            m.assertTrue(following.query.favorites_only)
+            ' The URL as ApiTask sends it.
+            sent = api.request.url("https://media.example.com", api.request.normalize({ requestId: "1", path: first.path, query: first.query }))
+            m.assertTrue(Instr(1, sent, "start=2026-01-02T18%3A00%3A00.000Z") > 0, sent)
+            m.assertTrue(Instr(1, sent, "limit=25") > 0, sent)
+        end sub
+
+        @it("reads one channel's row by its ID, never together with a filter")
+        sub _()
+            t = tests.tvData.start()
+            request = tv.api.guidePage({ start: t, end: t + 21600, cursor: "", channelId: "ch-8" }, { favoritesOnly: true })
+            m.assertEqual(request.query, { channel_id: "ch-8", start: "2026-01-02T18:00:00.000Z", end: "2026-01-03T00:00:00.000Z", limit: 25 })
+        end sub
+
+        @it("tunes with a POST that has no body")
+        sub _()
+            request = tv.api.tune("154710396979180712")
+            m.assertEqual(request, { method: "POST", path: "/api/v2/tv/channels/154710396979180712/tune", auth: "profile" })
+            ' An ID is a path segment, whatever it holds.
+            m.assertEqual(tv.api.tune("a/b c").path, "/api/v2/tv/channels/a%2Fb%20c/tune")
+            m.assertEqual(tv.api.program("9d6adbd3-4d6c").path, "/api/v2/tv/programs/9d6adbd3-4d6c")
+        end sub
+
+        @it("writes favorites and hidden collections as PUT and DELETE, one at a time per ID")
+        sub _()
+            m.assertEqual(tv.api.favorite("ch-1", true), { method: "PUT", path: "/api/v2/tv/favorites/ch-1", auth: "profile", orderKey: "tv.favorite.ch-1" })
+            m.assertEqual(tv.api.favorite("ch-1", false).method, "DELETE")
+            m.assertEqual(tv.api.hideCollection("col-1", true), { method: "PUT", path: "/api/v2/tv/hidden-collections/col-1", auth: "profile", orderKey: "tv.hidden.col-1" })
+            m.assertEqual(tv.api.hideCollection("col-1", false).method, "DELETE")
+        end sub
+
+        @describe("settings")
+
+        @it("reads the profile's time zone with its source, and this device's last channel")
+        sub _()
+            m.assertEqual(tv.api.settingsRequest().query, { keys: ["tv.timezone", "tv.last_channel"] })
+            body = {
+                items: [
+                    { key: "tv.timezone", value: "Europe/Berlin", source: "profile", scope: "profile" },
+                    { key: "tv.last_channel", value: "ch-8", source: "profile_device" }
+                ]
+            }
+            m.assertEqual(tv.api.settingsOf(body), { timezone: { value: "Europe/Berlin", source: "profile" }, lastChannel: "ch-8" })
+            ' Unset: the default zone, and null for the channel.
+            unset = tv.api.settingsOf({ items: [{ key: "tv.timezone", value: "UTC", source: "default" }, { key: "tv.last_channel", value: invalid, source: "default" }] })
+            m.assertEqual(unset.timezone.source, "default")
+            m.assertEqual(unset.lastChannel, "")
+            m.assertEqual(tv.api.settingsOf(invalid), { timezone: invalid, lastChannel: "" })
+        end sub
+
+        @it("writes the last channel for this device only")
+        sub _()
+            request = tv.api.lastChannelWrite("ch-8")
+            m.assertEqual(request.method, "PUT")
+            m.assertEqual(request.path, "/api/v2/settings/values/tv.last_channel")
+            m.assertEqual(request.query, { scope: "profile_device" })
+            m.assertEqual(request.body, { value: "ch-8" })
+        end sub
+
+        @describe("failures")
+
+        @it("tells TV turned off, an ID outside the lineup, and a stale cursor from other failures")
+        sub _()
+            m.assertEqual(tv.api.failureOf({ ok: true, status: 200 }), "")
+            m.assertEqual(tv.api.failureOf(m.failure(409, "capability_disabled")), "disabled")
+            m.assertEqual(tv.api.failureOf(m.failure(404, "not_found")), "not_found")
+            m.assertEqual(tv.api.failureOf(m.failure(400, "invalid_cursor")), "invalid_cursor")
+            m.assertEqual(tv.api.failureOf(m.failure(409, "conflict")), "error")
+            m.assertEqual(tv.api.failureOf(m.failure(400, "validation_failed")), "error")
+            m.assertEqual(tv.api.failureOf(m.failure(503, "dependency_unavailable")), "error")
+            m.assertEqual(tv.api.failureOf(m.failure(0, invalid, "network")), "error")
+            m.assertEqual(tv.api.failureOf(m.failure(0, invalid, "cancelled")), "cancelled")
+            m.assertEqual(tv.api.failureOf(invalid), "error")
+        end sub
+    end class
+
+    @suite("tv map")
+    class TvMapTests extends rooibos.BaseTestSuite
+
+        ' A guide page as the server sends it, cut down.
+        function wirePage() as Object
+            return {
+                page: { next_cursor: "eyJ2IjoxfQ.sig", has_more: true },
+                start: "2026-12-03T10:32:11.446Z",
+                end: "2026-12-03T13:32:11.446Z",
+                server_time: "2026-12-03T10:32:11.446Z",
+                timezone: "Europe/Berlin",
+                lineup_revision: "d84c4315",
+                items: [
+                    {
+                        channel: { id: "154710396979180712", number: "1", name: "Release Fixtures", callsign: "FIX", mode: "scheduled", tags: ["movies"], favorite: true, listed: true },
+                        cells: [
+                            { start_at: "2026-12-03T10:32:11.446Z", end_at: "2026-12-03T11:17:20.000Z", status: "program", program: { id: "9d6adbd3", channel_id: "154710396979180712", start_at: "2026-12-03T09:50:36.000Z", end_at: "2026-12-03T11:17:20.000Z", title: "Holiday Affair", categories: ["Comedy"], rating: "NR", is_live: false, is_new: false } },
+                            { start_at: "2026-12-03T11:17:20.000Z", end_at: "2026-12-03T11:36:00.000Z", status: "program", program: { id: "f7a924cf", channel_id: "154710396979180712", start_at: "2026-12-03T11:17:20.000Z", end_at: "2026-12-03T11:36:00.000Z", title: "Kingdom 3", subtitle: "Episode 14", season_number: 1, episode_number: 6, categories: [], is_live: false, is_new: false } },
+                            { start_at: "2026-12-03T11:36:00.000Z", end_at: "2026-12-03T13:32:11.446Z", status: "unavailable", reason: "no_program" }
+                        ]
+                    }
+                ]
+            }
+        end function
+
+        function mapped(kind as String, body as Object) as Dynamic
+            result = catalog.map.apply({ map: { kind: kind } }, { ok: true, status: 200, body: body }, tests.catalogData.words())
+            if not util.isTrue(result.ok) then return invalid
+            return result.body
+        end function
+
+        @describe("a guide page")
+
+        @it("becomes rows of compact cells in whole seconds, on the Task thread")
+        sub _()
+            page = m.mapped("tvGuide", m.wirePage())
+            first = tv.time.parseSeconds("2026-12-03T10:32:11Z")
+            m.assertEqual([page.start, page.end], [first, first + 10800])
+            m.assertEqual([page.serverTime, page.revision], ["2026-12-03T10:32:11.446Z", "d84c4315"])
+            m.assertEqual([page.cursor, page.hasMore], ["eyJ2IjoxfQ.sig", true])
+            m.assertEqual(page.rows.Count(), 1)
+            row = page.rows[0]
+            m.assertEqual(row.channel, { id: "154710396979180712", number: "1", name: "Release Fixtures", favorite: true, listed: true, color: "", logo: "", live: false })
+            m.assertEqual(row.cells.Count(), 3)
+            ' The program keeps its own start, before the window cut it.
+            movie = row.cells[0]
+            m.assertEqual([movie.s, movie.p.s, movie.p.title, movie.p.season], [first, tv.time.parseSeconds("2026-12-03T09:50:36Z"), "Holiday Affair", -1])
+            episode = row.cells[1].p
+            m.assertEqual([episode.title, episode.sub, episode.season, episode.episode], ["Kingdom 3", "Episode 14", 1, 6])
+            ' Unavailable time has no title, ID, or reason.
+            m.assertEqual(row.cells[2], { s: tv.time.parseSeconds("2026-12-03T11:36:00Z"), e: first + 10800 })
+            ' The cells still tile the row.
+            m.assertEqual(row.cells[0].e, row.cells[1].s)
+            m.assertEqual(row.cells[1].e, row.cells[2].s)
+        end sub
+
+        @it("reads the zone's offsets in seconds")
+        sub _()
+            body = m.wirePage()
+            body.utc_offsets = [{ from: "2026-12-03T09:50:36.000Z", utc_offset_seconds: 3600 }, { from: "soon", utc_offset_seconds: 7200 }, { from: "2026-12-03T12:00:00Z" }, { from: "2026-12-03T12:00:00Z", utc_offset_seconds: 20700 }]
+            m.assertEqual(m.mapped("tvGuide", body).offsets, [{ from: tv.time.parseSeconds("2026-12-03T09:50:36Z"), offset: 3600 }, { from: tv.time.parseSeconds("2026-12-03T12:00:00Z"), offset: 20700 }])
+        end sub
+
+        @it("ends the paging without a cursor, whatever has_more says")
+        sub _()
+            body = m.wirePage()
+            body.page = { has_more: true }
+            m.assertFalse(m.mapped("tvGuide", body).hasMore)
+            body.Delete("page")
+            page = m.mapped("tvGuide", body)
+            m.assertEqual([page.hasMore, page.cursor], [false, ""])
+        end sub
+
+        @it("drops what it cannot place: a cell without times, a row without a channel")
+        sub _()
+            body = m.wirePage()
+            body.items[0].cells.Push({ status: "program" })
+            body.items[0].cells.Push({ start_at: "2026-12-03T13:00:00.200Z", end_at: "2026-12-03T13:00:00.900Z", status: "unavailable" })
+            body.items.Push({ cells: [] })
+            body.items.Push({ channel: { name: "No ID" }, cells: [] })
+            page = m.mapped("tvGuide", body)
+            m.assertEqual(page.rows.Count(), 1)
+            m.assertEqual(page.rows[0].cells.Count(), 3)
+        end sub
+
+        @it("fails as a malformed answer without items or a window")
+        sub _()
+            m.assertInvalid(m.mapped("tvGuide", { start: "2026-12-03T10:00:00Z", end: "2026-12-03T13:00:00Z" }))
+            m.assertInvalid(m.mapped("tvGuide", { items: [] }))
+        end sub
+
+        @describe("the lists")
+
+        @it("keeps a channel's identity, number, name, and the profile's marks")
+        sub _()
+            body = {
+                lineup_revision: "rev-1", items: [
+                    { id: "ch-1", number: "1", name: "Release Fixtures", callsign: "FIX", mode: "scheduled", tags: [], favorite: true, listed: true },
+                    { id: "ch-2", name: "No Number", mode: "scheduled", tags: [], favorite: false, listed: false },
+                    { name: "No ID" }
+                ]
+            }
+            list = m.mapped("tvChannels", body)
+            m.assertEqual([list.revision, list.position], ["rev-1", { offset: 0, total: 3 }])
+            m.assertEqual(list.channels.Count(), 2)
+            ' A missing number is "no number".
+            m.assertEqual(list.channels[1], { id: "ch-2", number: "", name: "No Number", favorite: false, listed: false, color: "", logo: "", live: false })
+        end sub
+
+        @it("keeps a collection's name, hidden mark, and size, not its channel list")
+        sub _()
+            body = { lineup_revision: "rev-1", items: [{ id: "col-1", name: "Everyone", channel_ids: ["a", "b", "c"], hidden: false }, { id: "col-2", name: "Kids", channel_ids: ["a"], hidden: true }] }
+            list = m.mapped("tvCollections", body)
+            m.assertEqual(list.collections, [{ id: "col-1", name: "Everyone", hidden: false, size: 3 }, { id: "col-2", name: "Kids", hidden: true, size: 1 }])
+            body.items[0].channel_ids = []
+            body.items[0].channel_count = 85
+            m.assertEqual(m.mapped("tvCollections", body).collections[0].size, 85)
+            m.assertInvalid(m.mapped("tvCollections", {}))
+        end sub
+
+        @it("keeps a channel's colour name and logo reference as the server sent them")
+        sub _()
+            body = { lineup_revision: "rev-1", items: [{ id: "ch-1", number: "1", name: "Movies", color: "indigo", logo_url: "/api/v2/artwork/tv-channel-images/ch-1/logo/w300.webp?sig=x", favorite: false, listed: true }] }
+            channel = m.mapped("tvChannels", body).channels[0]
+            m.assertEqual([channel.color, channel.logo], ["indigo", "/api/v2/artwork/tv-channel-images/ch-1/logo/w300.webp?sig=x"])
+        end sub
+
+        @describe("on now and summaries")
+
+        @it("asks for a page of a hundred channels with the card's picture width, and the low tier's smaller one")
+        sub _()
+            request = tv.api.onNow({ collectionId: "col-1", favoritesOnly: false })
+            m.assertEqual([request.path, request.auth, request.map.kind], ["/api/v2/tv/on-now", "profile", "tvOnNow"])
+            m.assertEqual(request.query, { collection_id: "col-1", limit: 100, backdrop_width: 412 })
+            low = tv.api.onNow({ collectionId: "", favoritesOnly: true }, true)
+            m.assertEqual(low.query, { favorites_only: true, limit: 100, backdrop_width: 300 })
+            m.assertEqual(tv.api.onNowChannel("ch-8").query, { channel_id: "ch-8" })
+        end sub
+
+        @it("asks the guide for summaries only when told to")
+        sub _()
+            t = tests.tvData.start()
+            plain = tv.api.guidePage({ start: t, end: t + 3600, cursor: "" })
+            m.assertInvalid(plain.query.include)
+            rich = tv.api.guidePage({ start: t, end: t + 3600, cursor: "", summaries: true, lowTier: true })
+            m.assertEqual([rich.query.include, rich.query.backdrop_width], ["summary", 300])
+        end sub
+
+        @it("cuts an on-now item down to what a card draws")
+        sub _()
+            t = tests.tvData.start()
+            body = {
+                lineup_revision: "rev-1", server_time: "2026-01-02T18:10:00.000Z", timezone: "UTC", position: { offset: 40, total: 90 }, items: [
+                    tests.tvData.onNowWire("a", "5", t, t + 3600),
+                    tests.tvData.onNowWire("q", "9", 0, 0, false),
+                    { channel: { name: "No ID" } }
+                ]
+            }
+            page = m.mapped("tvOnNow", body)
+            m.assertEqual([page.items.Count(), page.position, page.revision, page.serverTime], [2, { offset: 40, total: 90 }, "rev-1", "2026-01-02T18:10:00.000Z"])
+            item = page.items[0]
+            m.assertEqual([item.channel.id, item.channel.color], ["a", "teal"])
+            m.assertEqual([item.on.p.s, item.on.p.e, item.on.p.title, item.on.p.itemId, item.on.p.rating], [t, t + 3600, "On a", "item-a", "PG"])
+            m.assertEqual(item.on.sum, { itemId: "item-a", episode: false, heading: "Show a", title: "", year: 2020, runtime: 96, rating: "PG", genres: ["Animation", "Family"], overview: "About a.", poster: "", art: "/api/v2/artwork/a/backdrop.webp?sig=x" })
+            m.assertEqual(item.next, { s: t + 3600, title: "Later on a" })
+            quiet = page.items[1]
+            m.assertEqual([quiet.on, quiet.next], [invalid, invalid])
+        end sub
+
+        @it("heads an episode's summary with its series, and what follows with the series too")
+        sub _()
+            t = tests.tvData.start()
+            wire = tests.tvData.onNowWire("a", "5", t, t + 1800)
+            wire.now.summary = { media_item_id: "episode-1", type: "episode", title: "Landfall", series_title: "The Long Voyage", season_number: 2, episode_number: 5, genres: ["Drama", "Mystery", "Adventure", "History"] }
+            wire.next.summary = { media_item_id: "episode-2", type: "episode", title: "Ashore", series_title: "The Long Voyage" }
+            item = m.mapped("tvOnNow", { items: [wire] }).items[0]
+            m.assertEqual([item.on.sum.episode, item.on.sum.heading, item.on.sum.title, item.on.sum.year, item.on.sum.runtime, item.on.sum.art], [true, "The Long Voyage", "Landfall", -1, -1, ""])
+            m.assertEqual(item.on.sum.genres.Count(), 3)
+            m.assertEqual(item.next.title, "The Long Voyage")
+        end sub
+
+        @it("reads a program on air without readable times as nothing on")
+        sub _()
+            wire = tests.tvData.onNowWire("a", "5", 100, 200)
+            wire.now.program.end_at = "soon"
+            item = m.mapped("tvOnNow", { items: [wire] }).items[0]
+            m.assertInvalid(item.on)
+        end sub
+
+        @it("keeps a guide page's summaries by item, and a program's item where the server names it")
+        sub _()
+            body = m.wirePage()
+            body.items[0].cells[0].program.media_item_id = "movie-1"
+            body.summaries = { "movie-1": { media_item_id: "movie-1", type: "movie", title: "Holiday Affair", year: 1949, runtime: 87 }, "broken": { title: "No ID" } }
+            page = m.mapped("tvGuide", body)
+            m.assertEqual(page.rows[0].cells[0].p.itemId, "movie-1")
+            m.assertEqual(page.summaries.Count(), 1)
+            m.assertEqual([page.summaries["movie-1"].heading, page.summaries["movie-1"].year], ["Holiday Affair", 1949])
+            ' A page read without them has none, and its programs no item.
+            plain = m.mapped("tvGuide", m.wirePage())
+            m.assertEqual(plain.summaries, {})
+            m.assertFalse(plain.rows[0].cells[0].p.DoesExist("itemId"))
+        end sub
+    end class
+end namespace

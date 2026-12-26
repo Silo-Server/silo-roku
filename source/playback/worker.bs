@@ -37,6 +37,7 @@ import "pkg:/source/playback/options.bs"
 '   { playback: "progress", command }
 '   { playback: "routeEvent", command }
 '   { playback: "job", job }                      a "job" command's job
+'   { playback: "orphanStart", command }         an "orphanStart" command
 '   { playback: "refuseAudioCodec", codec }
 '   { playback: "outputContext" }                 re-probe the output
 ' Each gets one envelope whose body is { kind, status, ... }: kind is a
@@ -61,8 +62,11 @@ import "pkg:/source/playback/options.bs"
 ' start whose answer stayed uncertain. When that owner is released
 ' (cancel) before then, the session the start was accepted with is stopped
 ' here, and a start whose answer was uncertain is replayed, byte for byte,
-' to learn whether there is one. A start whose owner is released while its
-' capabilities are still being read is never sent.
+' to learn whether there is one. So is a start its player let go of
+' (orphanStart) to leave or to play something else. A start whose owner is
+' released while its capabilities are still being read is never sent. Once a
+' player sends a newer start of the same title, one that was let go of is not
+' replayed again (trackStart).
 namespace playback.worker
     const CAPABILITIES_PATH = "/api/v2/playback/capabilities"
     const START_PATH = "/api/v2/playback/start"
@@ -119,6 +123,7 @@ namespace playback.worker
         if op = "start" then return startPlayback(state, input, env)
         if op = "replan" then return replan(state, input, env)
         if op = "progress" then return postProgress(state, input, env)
+        if op = "orphanStart" then return orphanStart(state, input, env)
         if op = "routeEvent" then return [submit(build(state, { method: "POST", path: ROUTE_EVENTS_PATH, bodyText: FormatJson(command.body), fence: command.fence, summary: isSummary(command) }, { kind: "routeEvent", input: input }))]
         return [reply(answer(input, "rejected", 0))]
     end function
@@ -242,18 +247,13 @@ namespace playback.worker
         if key <> "owner" then return decisions
         for each id in state.ops
             op = state.ops[id]
-            if op.kind = "capabilities" and util.text(op.input.owner) = target and not util.isTrue(op.released)
-                op.released = true
-                decisions.Push(reply(api.response.failure(op.input, "cancelled", reason)))
-            end if
+            if op.kind = "capabilities" and util.text(op.input.owner) = target then decisions.Append(releaseRead(op, reason))
         end for
         for each entry in startsOf(state, target)
             if entry.sessionId <> invalid
                 decisions.Append(stopStart(state, entry, env, "its player left"))
             else if not entry.orphaned
-                entry.orphaned = true
-                ' An uncertain start the reducer would have replayed.
-                if entry.requestId = "" then entry.retryAt = env.now
+                orphan(entry, env)
             end if
         end for
         return decisions
@@ -296,7 +296,7 @@ namespace playback.worker
         else
             caps = invalid
         end if
-        if util.isTrue(op.released) then return [logged("info", "no start sent for a player that left while capabilities were read", invalid)]
+        if util.isTrue(op.released) then return [logged("info", "no start sent: its player left or went on while capabilities were read", invalid)]
         if caps <> invalid then return buildStart(state, op.input, caps, env)
         if result.ok <> true then return [reply(answer(op.input, resultKind(result), result.status))]
         fields = {}
@@ -330,6 +330,7 @@ namespace playback.worker
             audioTrack: tracks.audio,
             subtitleTrack: tracks.subtitle,
             pinsVersion: util.isTrue(intent.pinsVersion),
+            origin: util.text(intent.origin),
             partyPreparation: intent.partyPreparation,
             stereoAacRestart: util.isTrue(command.stereoAacRestart),
             app: env.app,
@@ -451,7 +452,9 @@ namespace playback.worker
     ' only to stop it without a sample (hardware run 9, T3d), which could
     ' write that start's older position over the newer session's; a session
     ' an uncertain start did create is left to the server's expiry (spec
-    ' section 9.5, assumption AG-145).
+    ' section 9.5, assumption AG-145). The same goes for a start of the same
+    ' title that another player let go of: the viewer went back and plays the
+    ' title again. One in flight keeps its answer, and is not replayed after it.
     sub trackStart(state as Object, input as Object, bodyText as String, context as Dynamic, requestId as String)
         command = input.command
         attemptId = util.text(command.playback_attempt_id)
@@ -464,6 +467,13 @@ namespace playback.worker
                 end for
             end if
             fence = command.fence
+            for each earlier in orphansOf(state, playback.jobs.titleOf(fence))
+                if earlier.requestId = ""
+                    removeStart(state, earlier)
+                else
+                    earlier.tries = ORPHAN_RETRIES
+                end if
+            end for
             installationId = ""
             if util.isObject(context) then installationId = util.text(context.installationId)
             if installationId = "" and state.capabilities <> invalid then installationId = util.text(state.capabilities.installationId)
@@ -476,6 +486,41 @@ namespace playback.worker
         entry.requestId = requestId
         entry.retryAt = invalid
     end sub
+
+    ' A start whose answer no player waits for: one that is not in flight had
+    ' an uncertain answer, and is replayed.
+    sub orphan(entry as Object, env as Object)
+        entry.orphaned = true
+        if entry.requestId = "" then entry.retryAt = env.now
+    end sub
+
+    ' The player lets go of a start and may send its next one, which would
+    ' settle this one too (trackStart) if it still were that player's. A start
+    ' whose capabilities are still being read has not been sent, and never is.
+    function orphanStart(state as Object, input as Object, env as Object) as Object
+        attemptId = util.text(input.command.playback_attempt_id)
+        if attemptId = "" then return [reply(answer(input, "rejected", 0))]
+        decisions = [reply(answer(input, "queued", 0))]
+        entry = startEntry(state, attemptId)
+        if entry <> invalid
+            entry.owner = ""
+            orphan(entry, env)
+        end if
+        for each id in state.ops
+            op = state.ops[id]
+            if op.kind = "capabilities" and util.isObject(op.input.command) and util.text(op.input.command.playback_attempt_id) = attemptId then decisions.Append(releaseRead(op, "request"))
+        end for
+        decisions.Append(tick(state, env))
+        return decisions
+    end function
+
+    ' The start that waits for a capabilities read is given up: it is answered
+    ' cancelled, once, and not sent (capabilitiesRead).
+    function releaseRead(op as Object, reason as String) as Object
+        if util.isTrue(op.released) then return []
+        op.released = true
+        return [reply(api.response.failure(op.input, "cancelled", reason))]
+    end function
 
     ' A tracked start answered. A session accepted for a player that is gone,
     ' or for an identity that is leaving, is stopped here; an uncertain answer
@@ -575,6 +620,17 @@ namespace playback.worker
         out = []
         for each entry in state.starts
             if entry.owner = owner then out.Push(entry)
+        end for
+        return out
+    end function
+
+    ' The starts of title (playback.jobs.titleOf) that no player waits for.
+    ' "" names no title, as a TV channel's start.
+    function orphansOf(state as Object, title as String) as Object
+        out = []
+        if title = "" then return out
+        for each entry in state.starts
+            if entry.orphaned and playback.jobs.titleOf(entry.fence) = title then out.Push(entry)
         end for
         return out
     end function

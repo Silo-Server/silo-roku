@@ -1,0 +1,178 @@
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvScreen.bs"
+import "pkg:/source/tv/ui.bs"
+
+namespace tests
+    @suite("Live TV program listing")
+    class TvLiveListingTests extends tests.TvScreenSuite
+        @describe("reading the tuned station")
+
+        function tune() as Object
+            node = m.opened()
+            m.guide = node
+            tests.scene.answer(m.one("/api/v2/tv/capabilities"), { revision: "r", state: "available", allowed: true, supported_modes: ["live"], timeshift_window_seconds: 0 })
+            lineup = m.lineupBody(1)
+            lineup.items[0].mode = "live"
+            tests.scene.answer(m.one("/api/v2/tv/channels"), lineup)
+            page = m.one("/api/v2/tv/guide")
+            tests.scene.answer(page, m.pageBody(page.request, 0, 0))
+            node.callFunc("pressKey", "play")
+            tests.scene.answer(m.one("/api/v2/playback/capabilities"), { installation_id: "device" })
+            tests.scene.answer(m.one("/api/v2/tv/channels/c0/session"), { id: "grant", channel_id: "c0", state: "starting" })
+            listing = m.one("/api/v2/tv/guide")
+            m.assertEqual(listing.request.query.channel_id, "c0")
+            return listing
+        end function
+
+        @it("keeps the station selected while a delayed drawer page arrives")
+        sub _()
+            node = m.opened()
+            drawer = node.createChild("TvDrawerProbe")
+            drawer.callFunc("open", { owner: "test", channel: { id: "c84" } })
+            tests.scene.answer(m.one("/api/v2/tv/on-now"), m.onNowBody(0, 99, 145))
+            drawer.callFunc("pressKey", "down")
+            page = m.one("/api/v2/tv/on-now")
+            m.assertEqual(page.request.query.offset, 45)
+            for i = 1 to 41
+                drawer.callFunc("pressKey", "up")
+            end for
+            tests.scene.answer(page, m.onNowBody(45, 144))
+            drawer.callFunc("pressKey", "OK")
+            m.assertEqual(drawer.choice.id, "c44")
+        end sub
+
+        @it("clears Go to live only when playback confirms the return to the edge")
+        sub _()
+            m.tune()
+            rewind = m.guide.callFunc("probeLivePosition", { duration: 120, position: 120, key: "rewind" })
+            m.assertFalse(rewind.atEdge)
+            before = m.guide.callFunc("probeLivePosition", { duration: 120, position: 110, key: "fastforward" })
+            m.assertFalse(before.atEdge)
+            paused = m.guide.callFunc("probeLivePosition", { duration: 120, position: 120, paused: true })
+            m.assertFalse(paused.atEdge)
+            edge = m.guide.callFunc("probeLivePosition", { duration: 120, position: 120 })
+            m.assertTrue(edge.atEdge)
+            for each button in edge.buttons
+                m.assertNotEqual(button.key, "live")
+            end for
+        end sub
+
+        @it("recognizes the native live point behind the end of the playlist")
+        sub _()
+            m.tune()
+            m.guide.callFunc("probeLivePosition", { duration: 120, position: 114 })
+            m.guide.callFunc("probeLivePosition", { duration: 120, position: 114, key: "rewind" })
+            behind = m.guide.callFunc("probeLivePosition", { duration: 120, position: 104 })
+            m.assertFalse(behind.atEdge)
+            edge = m.guide.callFunc("probeLivePosition", { duration: 130, position: 124 })
+            m.assertTrue(edge.atEdge)
+        end sub
+
+        @it("steps from live to scheduled at a lineup boundary and drops a step when the channel list opens")
+        sub _()
+            m.tune()
+            for each key in ["left", "left", "OK"]
+                m.guide.callFunc("pressKey", key)
+            end for
+            m.guide.callFunc("probeSettle")
+            read = m.one("/api/v2/tv/channels")
+            m.assertEqual(read.request.query.around, "c0")
+            page = m.lineupBody(3)
+            page.position = { offset: 0, total: 101 }
+            tests.scene.answer(read, page)
+            edge = m.one("/api/v2/tv/channels")
+            m.assertTrue(edge.request.query.offset <= 100 and edge.request.query.offset > 75, "the page that ends the lineup")
+            m.guide.callFunc("pressKey", "down")
+            last = { items: [{ id: "c100", number: "101", name: "Last", mode: "scheduled" }], position: { offset: 100, total: 101 }, lineup_revision: "rev-1" }
+            tests.scene.answer(edge, last)
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant").Count(), 0)
+            m.guide.callFunc("probeDrawer")
+            m.guide.callFunc("pressKey", "channeldown")
+            m.guide.callFunc("probeSettle")
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant").request.method, "DELETE")
+            moved = tests.scene.nav()
+            m.assertEqual(moved[moved.Count() - 1].params.channel.channelId, "c100")
+        end sub
+
+        @it("names a run of short programs with its times")
+        sub _()
+            listing = m.tune()
+            m.guide.callFunc("probeLivePosition", { duration: 120, position: 120 })
+            body = m.pageBody(listing.request, 0, 0)
+            now = tv.time.secondsOf(tv.time.wallMs())
+            body.items[0].cells = [{ status: "block", start_at: body.start, end_at: body.end, block: { start_at: tv.time.formatSeconds(now - 600), end_at: tv.time.formatSeconds(now + 600), program_count: 12 } }]
+            tests.scene.answer(listing, body)
+            view = m.guide.callFunc("probeLive").hud
+            m.assertEqual(view.title, "12 short programs")
+            m.assertNotEqual(view.range, "")
+            m.assertTrue(view.progress > 0.4 and view.progress < 0.6)
+        end sub
+
+        @it("keeps the grant after a temporary listing failure")
+        sub _()
+            m.refuse(m.tune(), 503, "dependency_unavailable")
+            m.assertTrue(tv.ui.available("https://media.example.com|p-1"))
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant").Count(), 0)
+        end sub
+
+        @it("releases the grant and leaves the guide when the listing denies TV access")
+        sub _()
+            m.refuse(m.tune(), 409, "capability_disabled")
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant").request.method, "DELETE")
+            moved = tests.scene.nav()
+            m.assertEqual(moved[moved.Count() - 1].route, nav.route.HOME)
+        end sub
+
+        @it("honors a profile denial for the previous station while changing channels")
+        sub _()
+            listing = m.tune()
+            m.guide.callFunc("surfStart", { id: "c1", number: "2", name: "Two", live: true })
+            start = m.one("/api/v2/tv/channels/c1/session")
+            m.refuse(listing, 409, "capability_disabled")
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            tests.scene.answer(start, { id: "late", channel_id: "c1", state: "starting" })
+            m.assertEqual(m.one("/api/v2/tv/sessions/late").request.method, "DELETE")
+        end sub
+
+        @it("ignores a denial from a profile that has been replaced")
+        sub _()
+            listing = m.tune()
+            m.top.callFunc("sceneSession", { status: "signed_in", origin: "https://media.example.com", accountId: "a", profile: { id: "p-2" } })
+            tv.ui.setAvailable(tv.ui.currentKey(), true, true)
+            m.refuse(listing, 409, "capability_disabled")
+            m.assertTrue(tv.ui.available("https://media.example.com|p-2"))
+        end sub
+
+        @it("stops playback when the drawer's station read denies TV access")
+        sub _()
+            m.tune()
+            m.guide.callFunc("pressKey", "right")
+            m.guide.callFunc("pressKey", "OK")
+            m.refuse(m.one("/api/v2/tv/on-now"), 409, "capability_disabled")
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant").request.method, "DELETE")
+        end sub
+
+        @it("stops playback when the guide group read denies TV access")
+        sub _()
+            m.tune()
+            m.refuse(m.one("/api/v2/tv/groups"), 409, "capability_disabled")
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant").request.method, "DELETE")
+        end sub
+
+        @it("leaves program details when the read denies TV access")
+        sub _()
+            node = m.shown(1)
+            tests.scene.answer(m.one("/api/v2/tv/capabilities"), { revision: "r", state: "available", allowed: true, supported_modes: ["scheduled"], timeshift_window_seconds: 0 })
+            node.callFunc("pressKey", "right")
+            node.callFunc("pressKey", "OK")
+            program = m.one("/api/v2/tv/programs/c0%40" + node.callFunc("probeView").focusAt.ToStr())
+            m.refuse(program, 409, "capability_disabled")
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            m.assertInvalid(node.callFunc("probeView").sheet)
+        end sub
+    end class
+end namespace

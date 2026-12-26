@@ -183,7 +183,8 @@ objects from a server conversion (E-AC-3 conversion is channel surround only).
   and Arabic titles on the 512 MB device; if a `Label` does not fall back to a
   system font for missing glyphs, catalog metadata uses Roku's system font and
   the chrome keeps Inter (a spec section 5.9 deviation).
-- **Package:** PNG artwork compressed, a CI budget of 3.5 MB, the Milestone 1 total
+- **Package:** PNG artwork compressed, everything else deflated at level 9
+  (`scripts/compress-package.js`), a CI budget of 3.5 MB, the Milestone 1 total
   at most 2.5 MB.
 
 ## 4. Architecture

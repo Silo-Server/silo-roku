@@ -10,6 +10,7 @@ import "pkg:/source/auth/headers.bs"
 import "pkg:/source/playback/worker.bs"
 import "pkg:/source/catalog/map.bs"
 import "pkg:/source/storage/registry.bs"
+import "pkg:/source/tv/prefs.bs"
 import "pkg:/source/util/log.bs"
 import "pkg:/source/util/values.bs"
 import "pkg:/source/util/version.bs"
@@ -133,7 +134,7 @@ sub startSession()
     m.session = api.auth.coordinator.create(record, facts, true)
     m.baseUrl = record.origin
     m.layoutPending = generated or unsaved
-    if m.layoutPending then persist()
+    if m.layoutPending or m.accountsStore.section.Exists(storage.APPROVAL_UNDO) then persist()
     apply(api.auth.coordinator.start(m.session, nowSeconds()))
     publish()
 end sub
@@ -238,12 +239,14 @@ sub submit(input as Dynamic)
     end if
     ' Browse's remembered sort and filters (source/library/prefs.bs), read
     ' and written in the order the page sent them, their JSON here; and the
-    ' app language kept for before sign-in (source/settings/appLanguage.bs).
+    ' app language kept for before sign-in (source/settings/appLanguage.bs);
+    ' and the Live TV view this Roku opens in (source/tv/prefs.bs).
     if util.isString(input.storage)
         result = api.response.envelope(input, 0)
         body = invalid
         if input.storage = libraryPrefs.OPERATION then body = libraryPrefs.carryOut(CreateObject("roRegistrySection", libraryPrefs.SECTION), input)
         if input.storage = appLanguage.OPERATION then body = appLanguage.carryOut(CreateObject("roRegistrySection", appLanguage.SECTION), input)
+        if input.storage = tv.prefs.OPERATION then body = tv.prefs.carryOut(CreateObject("roRegistrySection", tv.prefs.SECTION), input)
         if body <> invalid
             result.ok = true
             result.body = body
@@ -619,8 +622,17 @@ function settleApproval(request as Object, result as Object) as Object
         m.session.companion = invalid
         caller = op.input
     end if
+    failure = api.response.failure(caller, "limit_reached")
+    if util.isTrue(m.accountsStore.unprotected)
+        ' Neither a successful commit nor a safe refusal is known yet.
+        ' Wait for persist to restore the previous account before replying.
+        if m.refusals = invalid then m.refusals = []
+        m.refusals.Push(failure)
+        persist()
+        return []
+    end if
     persist()
-    return [api.auth.coordinator.reply(api.response.failure(caller, "limit_reached"))]
+    return [api.auth.coordinator.reply(failure)]
 end function
 
 ' Only the accounts flush commits. Retrying the device section mirrors
@@ -634,8 +646,8 @@ function commitApproval(record as Object, now as Integer) as Boolean
     if (raw.sync <> invalid or storage.hasPairedAccount(record)) and not storage.canKeepAll(record, now, raw) then return false
     ' Until migration and the installation ID have been saved, a restart
     ' may still rebuild the accounts section from the previous layout.
-    if util.isTrue(m.layoutPending) then return false
-    if not storage.save(m.accountsStore, raw, workerMs()) then return false
+    if util.isTrue(m.layoutPending) or util.isTrue(m.accountsStore.unprotected) then return false
+    if not storage.saveApproval(m.accountsStore, raw, workerMs()) then return false
     storage.save(m.store, storage.encode(record), workerMs())
     return true
 end function
@@ -708,6 +720,13 @@ sub persist()
     if not storage.saveAccounts(m.accountsStore, record, nowSeconds(), workerMs())
         log.warn("storage", "accounts write failed; retrying", { retryMs: m.accountsStore.delay })
         return
+    end if
+    if util.isTrue(m.accountsStore.unprotected)
+        m.accountsStore.unprotected = false
+        for each refusal in m.refusals
+            deliver(refusal)
+        end for
+        m.refusals = invalid
     end if
     if not storage.save(m.store, storage.encode(record), workerMs())
         log.warn("storage", "registry write failed; retrying", { retryMs: m.store.delay })

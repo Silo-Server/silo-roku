@@ -719,17 +719,18 @@ of settle from the last command or seek. Constants from
 | --- | --- |
 | Playing, drift ≤ 1 s | Nothing (the server's band is 1 s) |
 | Playing, drift > 1 s and ≤ 5 s (2 s for the host executing a command) | Seek in place to room + lead. Lead starts at 0; after each correction seek settles, lead = clamp(lead + residual, 0, 2 s). A residual over 1 s doubles the wait before the next seek, 1 s up to 16 s; a hit resets it to 1 s. Once this plan's landings fall short by more than 1 s: overshoot, then hold (below) |
-| Playing, drift > 5 s, or an in-place seek is a reload on this plan | Budgeted reload aimed ahead (below); on an in-place plan whose landings fall short by more than 1 s, and within 15 s, overshoot, then hold instead; on a copy remux, a held reload aimed ahead of the room (below): a drift over 1 s, which a held reload lands within the deadband, reloads, no faster than the budget |
-| Command while paused or stopped | Seek first only if drift > 5 s, or > 1 s when an in-place seek is possible. Joining a playing room from behind on an in-place plan: overshoot, then hold (below). Otherwise (a copy remux, or a member ahead of the room), seek once more aimed ahead by the first seek's duration if it left more than 0.4 s |
+| Playing, drift > 5 s, or an in-place seek is a reload on this plan | Budgeted reload aimed ahead (below); on an in-place plan whose landings fall short by more than 1 s, and within 15 s, overshoot, then hold instead; on a copy remux without unrestricted seeking, a held reload aimed ahead of the room (below): a drift over 1 s, which a held reload lands within the deadband, reloads, no faster than the budget |
+| Command while paused or stopped | Seek first only if drift > 5 s, or > 1 s when an in-place seek is possible. Joining a playing room from behind on an in-place plan: overshoot, then hold (below). Otherwise (a remux with limited seeking, or a member ahead of the room), seek once more aimed ahead by the first seek's duration if it left more than 0.4 s |
 | Room `seek` command | Exactly to the target, no lead |
 
-**In place on Roku.** Roku reports no buffered range (spec section 9.6), so
-"reachable in place" is a property of the plan: a `Video.seek` on a direct
-or transcode plan, which the server serves where it is asked. On a copy
-remux, where a seek outside the remuxed window becomes a `seek_reanchor`
-(the lead-in reanchor of spec section 5.7, which lands at the start of the
-target's segment: 0.9 to 1.1 s short on 2 s segments on the Streaming
-Stick, W0-2), a correction counts as a reload. W0-2 confirmed the direct-play case (the
+**In place on Roku.** Roku reports no buffered range (spec section 9.6).
+Direct play, transcodes and copy remuxes with `can_seek_anywhere` use
+`Video.seek` for corrections in place. A growing playlist or a complete
+playlist with a limited window uses the reload budget for corrections.
+The player can reload locally within that window and asks for
+`seek_reanchor` outside it (spec section 5.7).
+
+W0-2 confirmed the direct-play case (the
 seek lands up to one GOP short, section 7.4); transcode plans are not
 measured yet. A correction seek's residual is read after its real landing,
 never from the target the node echoes first (section 7.4), so the lead
@@ -752,8 +753,8 @@ seeks past the room and waits, paused, for the room to reach it:
   landings fall short by more than 1 s (`PAUSED_SEEK_SECONDS`, the drift
   at which an in-place seek starts), including a correction that would
   otherwise be a reload, since a reload of an in-place plan lands on the
-  same keyframes. A room `seek` (the barrier, section 7.4) and a copy
-  remux keep their own rules.
+  same keyframes. A room `seek` (the barrier, section 7.4) and a remux
+  with limited seeking keep their own rules.
 - **How far ahead.** No one knows where the next keyframe is, so the
   member learns how short its seeks land: shortfall = where a seek aimed
   − where it really landed (section 7.4's landing, never the echo), at
@@ -881,9 +882,11 @@ before it, so a party's correction reload on a copy remux
   reload waits for the budget`, `remux reload showed no landing;
   playing`, and `remux hold ended by the player`.
 
-A late joiner on a copy remux and a barrier still seek through the
-lead-in reanchor (sections 7.4 and 7.6), which production opens at the
-origin as well; section 13 keeps them open.
+Late joins and barriers use an ordinary seek (sections 7.4 and 7.6).
+A complete remux seeks locally inside its window and reanchors without
+lead-in outside it. Only a growing remux requests lead-in on a reanchor
+to a positive position. The held correction above skips that lead-in.
+Section 13 records where the growing playlist opened on production.
 
 **Reload budget** (`RoomReloadBudget`): one at a time; the next 10 s after
 the last one played, doubling to 60 s; a reload that never lands is stale
@@ -901,9 +904,9 @@ A member joining a playing room loads paused at the snapshot's anchor and
 attaches; the server's sync command does the rest. On an in-place plan
 that first command overshoots and holds (section 7.5), so the member
 starts playing on the room position instead of a load's or a seek's time
-plus a keyframe gap behind it; on a copy remux it seeks to the room (a `seek_reanchor`, which lands on the
-target on the sandbox, but at the stream's origin, 10 s short, on
-production's slowly grown 4K remux: section 13) and realigns once. The Roku has no
+plus a keyframe gap behind it. On a remux with limited seeking the Roku
+seeks to the room and realigns once. On the growing 4K remux the reanchor
+landed at the stream's origin, 10 s short (section 13). The Roku has no
 background: Home closes the app and the socket with it. Roku's own
 overlays over the player do not pause the room.
 
@@ -971,9 +974,10 @@ reason}`. The room moves every member to a new revision.
   Roku requires a deep link to play at once (criterion 5.2), and the room
   cannot play another title for one member. tvOS has no equivalent to
   compare.
-- **A title played in the app.** Local Play, Resume, Start Over and Shuffle
-  ask before leaving a room. Cancel restores focus. Confirm leaves and
-  starts the requested title if the same room and page are still active.
+- **Playback in the app.** Local Play, Resume, Start Over, Shuffle and TV
+  channels ask before leaving a room. Cancel restores focus. Confirm leaves
+  and starts the requested title or channel if the same viewer, room and
+  page are still active.
   Direct to Play links and the room's own player proceed immediately.
 - **Profile, server, sign-out.** Each leaves the party first. Room
   updates the task published before a leave (another title's, a deep
@@ -1280,7 +1284,8 @@ The player's part:
   AppScene's `navPush` and `navReplace` pass each `nav.route.PLAYER`
   entry to `watchPartyBeforePlay` (a deep link's, a phone's launch, and
   every screen's), and the player calls it for Up Next's next item,
-  which starts in the same entry. `watchparty.app.beforePlay` decides:
+  which starts in the same entry. The guide checks inline live channels
+  through `navLivePlay` before requesting a stream. `watchparty.app.beforePlay` decides:
   `leave` in a party, `guard` (no second leave, but the room's queued
   updates open nothing) while a leave is under way or AppScene's last
   room still names one, and `none` for the room's own player.
@@ -1353,5 +1358,5 @@ OS 16.
 | A member at rest or playing ahead of the room could hold where it is instead of seeking | Not built: it seeks as before | Device runs that show members ahead often |
 | A Roku without `roWebSocket` | No Watch Party | Roku OS 16's release and device list |
 | Children's profiles see suggestions' raw titles and posters, which the server does not filter | Show them, as tvOS does | Server owner's view |
-| The lead-in reanchor (spec section 9.6) opened production's slowly grown 4K remux at the stream's origin, 10.3 to 10.6 s short, and its seek forward fell 4 to 6 s short. A party's correction reload no longer uses it (section 7.5); a late joiner's seek on a copy remux, a barrier there, and every reanchor outside a party still do | Keep the lead-in there until measured: the sandbox's fixtures opened at the target | Device runs on production's remux for a late join, a barrier, and an ordinary seek; whether a held reload suits a barrier, where the room waits at most 10 s |
-| A copy remux of a file with long keyframe gaps converges slowly: FX-021 (10.4 s gaps) took 7 corrections and about 2 minutes to settle, then held a p95 drift of 1.17 s. The 10 s remux lead-in (spec section 5.7) is shorter than the gap | Not changed: its corrections reload as on any copy remux (section 7.5) | Device runs on FX-021 with a change to the lead-in or to how a copy remux corrects |
+| The lead-in reanchor (spec section 9.6) opened production's slowly grown 4K remux at the stream's origin, 10.3 to 10.6 s short, and its seek forward fell 4 to 6 s short. A party's correction reload no longer uses it (section 7.5); a late joiner's seek on a copy remux, a barrier there, and ordinary seeks on that growing playlist still do | Keep the lead-in there until measured: the sandbox's fixtures opened at the target | Device runs on production's remux for a late join, a barrier, and an ordinary seek; whether a held reload suits a barrier, where the room waits at most 10 s |
+| A copy remux of a file with long keyframe gaps converges slowly: FX-021 (10.4 s gaps) took 7 corrections and about 2 minutes to settle, then held a p95 drift of 1.17 s. The 10 s remux lead-in (spec section 5.7) is shorter than the gap | Not changed: its corrections reload as on other growing playlists (section 7.5) | Device runs on FX-021 with a change to the lead-in or to how a copy remux corrects |

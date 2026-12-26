@@ -1,0 +1,180 @@
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/grid.bs"
+import "pkg:/source/tv/live.bs"
+import "pkg:/source/tv/map.bs"
+import "pkg:/source/tv/onNow.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/view.bs"
+import "pkg:/source/util/i18n.bs"
+
+namespace tests
+
+    @suite("Live TV source playback")
+    class TvLiveTests extends rooibos.BaseTestSuite
+        @describe("Live TV navigation and session policy")
+
+        @it("distinguishes a live source from a virtual station on all lineup pages")
+        sub _()
+            body = { items: [{ id: "1", mode: "scheduled" }, { id: "2", mode: "live" }] }
+            page = tv.map.channels(body)
+            m.assertFalse(page.channels[0].live)
+            m.assertTrue(page.channels[1].live)
+            filter = { group: "Long Group", q: "night" }
+            m.assertEqual(tv.api.channels(filter).query, { group: "Long Group", q: "night" })
+            m.assertEqual(tv.api.onNow(filter).query.q, "night")
+            m.assertEqual(tv.view.filterOf(tv.view.filterKey(filter)).group, "Long Group")
+        end sub
+
+        @it("keeps one player and replaces only its old grant")
+        sub _()
+            req = tv.live.start("two", "installation", "player", "attempt", "one")
+            m.assertEqual(req.path, "/api/v2/tv/channels/two/session")
+            m.assertEqual([req.method, req.auth, req.lane, req.secret], ["POST", "profile", "playback", true])
+            m.assertEqual(req.body, { installation_id: "installation", player_instance_id: "player", attempt_id: "attempt", replace_session_id: "one", client_capabilities: {}, max_timeshift_window_seconds: 300 })
+            m.assertInvalid(tv.live.start("one", "i", "p", "a", "").body.replace_session_id)
+            m.assertEqual(tv.live.session("id", "beat", true).body, { is_paused: true })
+            m.assertEqual(tv.live.session("id", "stop").method, "DELETE")
+        end sub
+
+        @it("keeps stall totals within what the server takes")
+        sub _()
+            totals = { times: 0, ms: 0# }
+            m.assertEqual(tv.live.withStall(totals, 249#), totals)
+            m.assertEqual(tv.live.withStall(totals, 250#).times, 1)
+            body = tv.live.session("id", "beat", false, { times: 100001, ms: 90000000# }).body
+            m.assertEqual([body.stall_count, body.stalled_ms], [100000, 86400000])
+        end sub
+
+        @it("only accepts the server live master and restarts only recoverable ends")
+        sub _()
+            origin = "https://media.example.com"
+            path = "/api/v2/tv/live/s/fixture_123/master.m3u8"
+            m.assertEqual(tv.live.master(origin, path), origin + path)
+            for each other in [invalid, "", "/master.m3u8", "//example.com" + path, origin + path]
+                m.assertEqual(tv.live.master(origin, other), "")
+            end for
+            for each reason in ["expired", "ingest_ended", "upstream_lost", "server_stopping"]
+                m.assertTrue(tv.live.ending(reason).retry)
+            end for
+            for each reason in ["replaced", "access_changed", "stopped_by_admin", "repeating_clip", "unsupported_source", "source_changed", "unknown"]
+                m.assertFalse(tv.live.ending(reason).retry)
+            end for
+        end sub
+
+        @it("gives every refusal and every end its own words, and general ones to a code it does not know")
+        sub _()
+            limit = "tv.live.refused.limit."
+            for each code in ["source", "server", "account", "conversion_limit"]
+                message = tv.live.refusal({ status: 409, error: { problemType: "tv_stream_limit_reached", code: code } })
+                m.assertEqual([message.title, message.body, message.retry], [limit + "title", limit + code, false], code)
+            end for
+            message = tv.live.refusal({ status: 409, error: { problemType: "tv_stream_limit_reached", code: "something_new" } })
+            m.assertEqual(message.body, limit + "unknown")
+            ' No stream that comes free would help here.
+            message = tv.live.refusal({ status: 409, error: { problemType: "tv_stream_limit_reached", code: "conversion_off" } })
+            m.assertEqual([message.title, message.body], ["tv.live.refused.unsupported.title", limit + "conversion_off"])
+            ends = { access_changed: "access", replaced: "replaced", signed_out: "signedOut", profile_changed: "signedOut", stopped_by_admin: "stoppedByAdmin", something_new: "stopped" }
+            for each reason in ends
+                message = tv.live.ending(reason)
+                m.assertEqual([message.title, message.body], ["tv.live.ended.title", "tv.live.ended." + ends[reason]], reason)
+            end for
+            strings = i18n.table()
+            for each message in [tv.live.failed(), tv.live.gaveUp("connection"), tv.live.gaveUp("channel"), tv.live.ending("repeating_clip"), tv.live.refusal({ status: 422, error: { problemType: "tv_source_refused" } }), tv.live.refusal({ status: 404, error: invalid })]
+                m.assertNotInvalid(strings[message.title], message.title)
+                m.assertNotInvalid(strings[message.body], message.body)
+            end for
+        end sub
+
+        ' A lineup of the channels named, read whole.
+        function lineupOf(ids as Object) as Object
+            items = []
+            for each id in ids
+                items.Push({ id: id })
+            end for
+            return tv.map.channels({ items: items })
+        end function
+
+        ' The IDs of the channels steps from where walk began.
+        function reached(walk as Object, steps as Object) as Object
+            out = []
+            for each count in steps
+                out.Push(tv.live.channelAt(walk, count).id)
+            end for
+            return out
+        end function
+
+        @it("walks the lineup across its ends, and never takes a page's edge for one")
+        sub _()
+            page = tv.map.channels({ items: [{ id: "a" }, { id: "b" }, { id: "c" }], position: { offset: 0, total: 9 } })
+            walk = tv.live.newWalk(page, "a")
+            m.assertEqual(tv.live.channelAt(walk, 2).id, "c")
+            m.assertInvalid(tv.live.channelAt(walk, 3))
+            m.assertInvalid(tv.live.channelAt(walk, -1))
+            m.assertInvalid(tv.live.newWalk(page, "gone"))
+            whole = tv.live.newWalk(m.lineupOf(["a", "b", "c"]), "c")
+            m.assertEqual(m.reached(whole, [1, -3]), ["a", "c"])
+            m.assertInvalid(tv.live.readAhead(whole, 1, 1))
+        end sub
+
+        @it("walks past the channel that plays as if it were not there")
+        sub _()
+            whole = tv.live.newWalk(m.lineupOf(["a", "b", "c", "d"]), "c")
+            m.assertEqual(m.reached(tv.live.moved(whole, "c", "b"), [-1, -2, -3, 1, 2, 3, 4, 0]), ["a", "d", "c", "d", "a", "c", "d", "c"])
+            m.assertEqual(m.reached(tv.live.moved(whole, "a", "d"), [-1, 3]), ["c", "a"])
+        end sub
+
+        @it("walks from a channel outside the lineup as if it stood between its end and its start")
+        sub _()
+            walk = tv.live.newWalk(m.lineupOf(["a", "b", "c"]), "hidden", true)
+            m.assertEqual(m.reached(walk, [1, 2, 4, -1, -2]), ["a", "b", "a", "c", "b"])
+            m.assertTrue(tv.live.canStep(tv.live.newWalk(m.lineupOf(["a"]), "hidden", true)))
+            m.assertFalse(tv.live.canStep(tv.live.newWalk(m.lineupOf(["a"]), "a")))
+            m.assertFalse(tv.live.canStep(tv.live.newWalk(m.lineupOf([]), "hidden", true)))
+        end sub
+
+        @it("asks for the next page before a walk leaves what is known, in the direction it goes")
+        sub _()
+            items = []
+            for i = 0 to 24
+                items.Push({ id: "c" + (40 + i).ToStr() })
+            end for
+            walk = tv.live.newWalk(tv.map.channels({ items: items, position: { offset: 40, total: 70 } }), "c52")
+            m.assertInvalid(tv.live.readAhead(walk, 1, 1))
+            m.assertEqual([tv.live.readAhead(walk, 5, 1), tv.live.readAhead(walk, -5, -1)], [65, 15])
+            tv.live.learn(walk, tv.map.channels({ items: [{ id: "c65" }, { id: "c66" }, { id: "c67" }, { id: "c68" }, { id: "c69" }], position: { offset: 65, total: 70 } }))
+            m.assertEqual([tv.live.channelAt(walk, 17).id, tv.live.readAhead(walk, 17, 1)], ["c69", 0], "then the lineup's start")
+        end sub
+
+        @it("preserves a visible selection across dock and close")
+        sub _()
+            m.assertEqual(tv.onNow.move(18, "down", 65, 3), 21)
+            m.assertEqual(tv.onNow.topFor(21, 5, 65, 3), 6)
+            m.assertEqual(tv.onNow.topFor(21, 6, 65, 4), 5)
+            m.assertEqual(tv.onNow.move(63, "right", 65, 3), 64)
+            m.assertEqual(tv.onNow.move(64, "down", 65, 3), 64)
+        end sub
+
+        @it("moves across large listings in overlapping windows without changing columns")
+        sub _()
+            m.assertEqual(tv.grid.pageOffset(0, 75, 100, 1800), 0)
+            m.assertEqual(tv.grid.pageOffset(0, 76, 100, 1800), 48)
+            m.assertEqual(tv.grid.pageOffset(48, 23, 100, 1800), 0)
+            m.assertEqual(tv.grid.pageOffset(96, 90, 96, 192), 96)
+            page = { start: 10000, end: 11000, offset: 48 }
+            m.assertEqual(tv.api.guidePage(page).query.offset, 48)
+            page.cursor = "page-two"
+            m.assertInvalid(tv.api.guidePage(page).query.offset)
+        end sub
+
+        @it("keeps seven distinct prior stations and excludes the current one")
+        sub _()
+            history = []
+            for i = 1 to 10
+                history = tv.live.recent(history, { id: i.ToStr() }, (i + 1).ToStr())
+            end for
+            m.assertEqual([history.Count(), history[0].id, history[6].id], [7, "10", "4"])
+            history = tv.live.recent(history, { id: "11" }, "7")
+            m.assertEqual([history[0].id, tv.player.indexOf(history, "7")], ["11", -1])
+        end sub
+    end class
+end namespace

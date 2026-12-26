@@ -1,0 +1,341 @@
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+' The guide's data (docs/spec.md section 5.12), pure: a block of the guide
+' read a page at a time, its rows joined across pages, and what a channel
+' shows at a time. Times are whole epoch seconds; pages are tv.map's.
+'
+' A reader holds one block: every channel's cells from start to end. The
+' server pages a block twice over. A page holds a run of channels in lineup
+' order, continued by its cursor. And when one dense channel alone would
+' pass the response limits, that page and the ones after it stop at an end
+' before the one asked for; the rest of the block is then read by a new
+' request that starts there (a pass), and joined row by row.
+'
+' The screen pages lazily: it asks for the rows the viewer is near
+' (nextQuery's wantRows), not the whole lineup, so each pass keeps its own
+' cursor and place. A later pass never reads past the rows the pass before
+' it has, so every row it brings is one the reader already holds from its
+' start.
+'
+' A cursor belongs to the lineup it was issued under. Once the lineup
+' changes it answers 400 invalid_cursor, and the whole block is read again
+' (failed), at most MAX_CURSOR_RESTARTS times.
+namespace tv.guide
+    ' The longest window one guide request may span.
+    const BLOCK_SECONDS = 21600
+    ' The grid's ruler reads :00 and :30.
+    const STEP_SECONDS = 1800
+    ' The server keeps each channel's timeline from 48 hours back to 14
+    ' days ahead; a window outside that reads as unavailable time.
+    const PAST_LIMIT_SECONDS = 172800
+    const FUTURE_LIMIT_SECONDS = 1209600
+    ' A block cut short by the response limits is read again from where it
+    ' ended. Each pass moves forward by at least one cell, so this only
+    ' bounds a server that keeps answering less than it was asked for.
+    const MAX_PASSES = 12
+    const MAX_CURSOR_RESTARTS = 3
+
+    ' ---- Windows
+
+    ' Where the grid starts for a viewer at currentSeconds: the half hour that
+    ' holds it, so the now-line is in the first column.
+    function viewStart(currentSeconds as Integer) as Integer
+        return tv.time.floorTo(currentSeconds, STEP_SECONDS)
+    end function
+
+    ' The earliest and latest instants the grid may show, { first, last },
+    ' on half hours inside what the server holds.
+    function bounds(currentSeconds as Integer) as Object
+        first = tv.time.floorTo(currentSeconds - PAST_LIMIT_SECONDS, STEP_SECONDS) + STEP_SECONDS
+        last = tv.time.floorTo(currentSeconds + FUTURE_LIMIT_SECONDS, STEP_SECONDS)
+        return { first: first, last: last }
+    end function
+
+    ' The block that holds seconds, counted from anchor (the first block's
+    ' start): 0 for the first, negative before it.
+    function blockIndex(anchor as Integer, seconds as Integer) as Integer
+        return tv.time.floorTo(seconds - anchor, BLOCK_SECONDS) \ BLOCK_SECONDS
+    end function
+
+    function blockStart(anchor as Integer, index as Integer) as Integer
+        return anchor + index * BLOCK_SECONDS
+    end function
+
+    ' ---- A block's reader
+
+    ' filter is { collectionId, favoritesOnly }, as the channel list's.
+    function newReader(startSeconds as Integer, endSeconds as Integer, filter = invalid as Dynamic) as Object
+        reader = { start: startSeconds, end: endSeconds, filter: filter, restarts: 0, failure: "" }
+        reset(reader)
+        return reader
+    end function
+
+    sub reset(reader as Object)
+        ' Channel ID to { channel, cells }, and the IDs in the order read.
+        reader.rows = {}
+        reader.order = []
+        reader.passes = [newPass(reader.start)]
+        ' The pages' utc_offsets lists, one after another (tv.time.mergeOffsets).
+        reader.offsets = []
+        ' The pages' summaries by media_item_id (tv.map), each item once
+        ' however many cells play it; {} for a read without them.
+        reader.summaries = {}
+        reader.filled = false
+    end sub
+
+    ' One pass over the block from start: its cursor, the rows its pages
+    ' brought, and the earliest end a page reported.
+    function newPass(startSeconds as Integer) as Object
+        return { start: startSeconds, cursor: "", began: false, done: false, end: invalid, rows: 0 }
+    end function
+
+    ' The next page to read so the block's first wantRows rows are whole:
+    ' { pass, query }, query being tv.api.guidePage's { start, end, cursor },
+    ' or invalid when they are, or the reader failed. Once it gives invalid
+    ' for a block that has every row (or cannot go on), fill() closes what
+    ' the server never sent.
+    function nextQuery(reader as Object, wantRows as Integer) as Dynamic
+        if reader.failure <> "" then return invalid
+        i = 0
+        while i < reader.passes.Count()
+            found = stepPass(reader, i, wantRows)
+            if found <> invalid then return found
+            pass = reader.passes[i]
+            ' This pass has the rows. Did its pages stop short of the block?
+            if i = reader.passes.Count() - 1 and pass.began and util.isNumber(pass.end) and pass.end < reader.end and pass.end > pass.start and reader.passes.Count() < MAX_PASSES
+                reader.passes.Push(newPass(pass.end))
+            end if
+            i = i + 1
+        end while
+        return invalid
+    end function
+
+    ' The page that moves pass index toward target rows: its own next page,
+    ' or first one of the pass before it, which must lead by a full page so
+    ' every row this pass brings is already held.
+    function stepPass(reader as Object, index as Integer, target as Integer) as Dynamic
+        pass = reader.passes[index]
+        if pass.done or pass.rows >= target then return invalid
+        if index > 0
+            before = reader.passes[index - 1]
+            if not before.done and before.rows < pass.rows + tv.api.PAGE_LIMIT then return stepPass(reader, index - 1, pass.rows + tv.api.PAGE_LIMIT)
+        end if
+        return { pass: index, query: { start: pass.start, end: reader.end, cursor: pass.cursor } }
+    end function
+
+    ' Whether nothing more can be read for the block: every pass ran out of
+    ' channels and none stopped short, or the reader failed.
+    function exhausted(reader as Object) as Boolean
+        if reader.failure <> "" then return true
+        for each pass in reader.passes
+            if not pass.done then return false
+        end for
+        return nextQuery(reader, 1000000) = invalid
+    end function
+
+    ' Joins a page (tv.map's tvGuide body) read for pass index.
+    sub applyPage(reader as Object, index as Integer, page as Object)
+        if index < 0 or index >= reader.passes.Count() then return
+        pass = reader.passes[index]
+        pass.began = true
+        if type(page.offsets) = "roArray" then reader.offsets.Append(page.offsets)
+        if util.isObject(page.summaries) then reader.summaries.Append(page.summaries)
+        if util.isNumber(page.end) and (pass.end = invalid or page.end < pass.end)
+            pass.end = page.end
+            ' A page further down the lineup stopped earlier than the pages
+            ' before it, after the next pass had begun from their end: the
+            ' later passes start over from this one, and the join drops
+            ' what the rows already hold.
+            if index + 1 < reader.passes.Count() and reader.passes[index + 1].start > pass.end
+                while reader.passes.Count() > index + 1
+                    reader.passes.Pop()
+                end while
+            end if
+        end if
+        for each item in page.rows
+            id = item.channel.id
+            row = reader.rows[id]
+            if row = invalid
+                ' Only the first pass starts a row: a later one that named
+                ' a channel the reader does not hold would start it mid-block.
+                if index = 0
+                    row = { channel: item.channel, cells: [] }
+                    reader.rows[id] = row
+                    reader.order.Push(id)
+                end if
+            end if
+            if row <> invalid
+                ' The first usable cell may arrive in a later pass.
+                if row.cells.Count() = 0 and item.cells.Count() > 0 and item.cells[0].s > reader.start
+                    row.cells.Push({ s: reader.start, e: item.cells[0].s })
+                end if
+                for each cell in item.cells
+                    appendCell(row, cell)
+                end for
+            end if
+        end for
+        pass.rows = pass.rows + page.rows.Count()
+        if util.isTrue(page.hasMore) and util.text(page.cursor) <> ""
+            pass.cursor = page.cursor
+        else
+            pass.done = true
+        end if
+    end sub
+
+    ' A page read failed with kind (tv.api.failureOf). Gives "restart" when
+    ' the block starts again from its first page, else "failed": the reader
+    ' keeps what it has and reads no more.
+    function failed(reader as Object, kind as String) as String
+        if kind = "invalid_cursor" and reader.restarts < MAX_CURSOR_RESTARTS
+            reader.restarts = reader.restarts + 1
+            reset(reader)
+            return "restart"
+        end if
+        reader.failure = kind
+        if reader.failure = "" then reader.failure = "error"
+        return "failed"
+    end function
+
+    ' Joins a cell from a later page or pass onto a row. The rows of one
+    ' pass do not all end at the same instant: a page cut short in time
+    ' ends earlier than the pages read before it, so the next pass repeats
+    ' time some rows already have. Only the part of the cell past the row's
+    ' end is new. It extends the row's last cell when both are the same
+    ' program (or both unavailable time), the usual case of one program cut
+    ' in two by a page; otherwise it starts where the row ends, so the row
+    ' has neither an overlap nor a hole. A cell that starts after the row
+    ' ends (a pass that began later than this row was cut) is preceded by
+    ' unavailable time, so the row still tiles.
+    sub appendCell(row as Object, cell as Object)
+        cells = row.cells
+        count = cells.Count()
+        if count = 0
+            cells.Push(cell)
+            return
+        end if
+        last = cells[count - 1]
+        if cell.e <= last.e then return
+        if cell.s <= last.e and sameBroadcast(last, cell)
+            last.e = cell.e
+            return
+        end if
+        if cell.s > last.e
+            if isEmpty(last)
+                last.e = cell.s
+            else
+                cells.Push({ s: last.e, e: cell.s })
+            end if
+            if isEmpty(cell) and isEmpty(cells[cells.Count() - 1])
+                cells[cells.Count() - 1].e = cell.e
+                return
+            end if
+            cells.Push(cell)
+            return
+        end if
+        cells.Push(partOf(cell, last.e, cell.e))
+    end sub
+
+    ' What cell shows, from first to last.
+    function partOf(cell as Object, first as Integer, last as Integer) as Object
+        part = { s: first, e: last }
+        if cell.p <> invalid then part.p = cell.p
+        if cell.run <> invalid then part.run = cell.run
+        return part
+    end function
+
+    ' Whether a cell is unavailable time: no program, and no run of short ones.
+    function isEmpty(cell as Object) as Boolean
+        return cell.p = invalid and cell.run = invalid
+    end function
+
+    function sameBroadcast(a as Object, b as Object) as Boolean
+        if a.p <> invalid and b.p <> invalid then return a.p.id = b.p.id
+        if a.run <> invalid and b.run <> invalid then return a.run.s = b.run.s
+        return isEmpty(a) and isEmpty(b)
+    end function
+
+    ' Closes every row the server stopped sending before the block's end
+    ' (the passes ran out) with unavailable time, so each row tiles the
+    ' block. Called once nothing more will be read.
+    sub fill(reader as Object)
+        for each id in reader.order
+            row = reader.rows[id]
+            covered = reader.start
+            count = row.cells.Count()
+            if count > 0 then covered = row.cells[count - 1].e
+            if covered < reader.end then appendCell(row, { s: covered, e: reader.end })
+        end for
+        reader.filled = true
+    end sub
+
+    ' The row of a channel, or invalid while the block has not read it.
+    function rowOf(reader as Dynamic, channelId as String) as Dynamic
+        if not util.isObject(reader) then return invalid
+        return reader.rows[channelId]
+    end function
+
+    ' ---- Lookups
+
+    ' The cell of a row that holds seconds, or the nearest one when seconds
+    ' is outside the row; -1 for no cells.
+    function cellIndexAt(cells as Object, seconds as Integer) as Integer
+        count = cells.Count()
+        if count = 0 then return -1
+        low = 0
+        high = count - 1
+        while low < high
+            mid = (low + high) \ 2
+            if cells[mid].e <= seconds
+                low = mid + 1
+            else
+                high = mid
+            end if
+        end while
+        return low
+    end function
+
+    ' The cell that holds seconds, or invalid when the row does not reach it.
+    function cellAt(cells as Dynamic, seconds as Integer) as Dynamic
+        if type(cells) <> "roArray" then return invalid
+        index = cellIndexAt(cells, seconds)
+        if index < 0 then return invalid
+        cell = cells[index]
+        if cell.s > seconds or cell.e <= seconds then return invalid
+        return cell
+    end function
+
+    ' The half-open index range [first, last) of the cells that overlap
+    ' fromSeconds to toSeconds.
+    function cellRange(cells as Object, fromSeconds as Integer, toSeconds as Integer) as Object
+        if cells.Count() = 0 then return [0, 0]
+        first = cellIndexAt(cells, fromSeconds)
+        if cells[first].e <= fromSeconds then return [cells.Count(), cells.Count()]
+        last = first
+        while last < cells.Count() and cells[last].s < toSeconds
+            last = last + 1
+        end while
+        return [first, last]
+    end function
+
+    ' What a channel shows at seconds and the program that follows, from a
+    ' row's cells: { now, next }, each a cell or invalid. next is never
+    ' unavailable time, and invalid where a run of short programs comes first.
+    function nowAndNext(cells as Dynamic, seconds as Integer) as Object
+        out = { now: invalid, next: invalid }
+        if type(cells) <> "roArray" then return out
+        index = cellIndexAt(cells, seconds)
+        if index < 0 then return out
+        current = cells[index]
+        if current.s > seconds or current.e <= seconds then return out
+        out.now = current
+        for i = index + 1 to cells.Count() - 1
+            if not isEmpty(cells[i])
+                if cells[i].p <> invalid then out.next = cells[i]
+                exit for
+            end if
+        end for
+        return out
+    end function
+end namespace
