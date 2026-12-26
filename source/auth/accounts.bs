@@ -196,27 +196,45 @@ namespace api.auth.coordinator
         if hasOtherSessions(state) then park(state, storage.activeAccount(state.saved, now))
     end sub
 
+    ' Check the new selection and timestamps as well as the profile. A
+    ' refresh in flight belongs to the account about to be parked.
+    function canUseAccount(state as Object, account as Object, profileId as String, now as Integer) as Boolean
+        if state.saved.syncRaw = invalid and not storage.hasPairedAccount(state.saved) then return true
+        trial = { saved: {} }
+        trial.saved.Append(state.saved)
+        trial.saved.accounts = []
+        trial.saved.accounts.Append(state.saved.accounts)
+        if state.refreshing <> invalid then storage.reserveRefresh(trial.saved)
+        park(trial, storage.activeAccount(trial.saved, now))
+        openSavedAccount(trial, account, profileId, now)
+        return storage.canKeepAll(trial.saved, 2147483647)
+    end function
+
+    sub openSavedAccount(state as Object, account as Object, profileId as String, now as Integer)
+        moveToServer(state, account.origin, now)
+        activate(state, account.id)
+        if profileId <> "" then state.saved.profileId = profileId
+        ' Every Time asks again for PINs when switching accounts.
+        if state.saved.launchBehavior = onboarding.launch.EVERY_TIME then state.saved.profileTokens = []
+    end sub
+
     function useAccount(state as Object, input as Object, now as Integer) as Object
         id = util.text(input.accountId)
         if id <> "" and id = state.saved.accountId then return chooseAgain(state, input)
         index = accountIndex(state, id)
         if index < 0 then return [reply(api.response.failure(input, "invalid_request"))]
-        origin = state.saved.accounts[index].origin
-        changed = origin <> state.saved.origin
+        account = state.saved.accounts[index]
+        profileId = util.text(input.profileId)
+        if not canUseAccount(state, account, profileId, now) then return [reply(api.response.failure(input, "limit_reached"))]
+        changed = account.origin <> state.saved.origin
         ' A withdrawal goes after a change of server cancels every request.
         withdraw = endSignInAttempts(state)
         decisions = deactivate(state, "", now)
-        if changed then moveToServer(state, origin, now)
-        activate(state, id)
-        profileId = util.text(input.profileId)
-        if profileId <> "" then state.saved.profileId = profileId
+        openSavedAccount(state, account, profileId, now)
         state.signInAsked = false
         ' Change Account: the picker waits for the viewer.
         if util.isTrue(input.choose) then state.launchAsks = true
-        ' Every Time forgets the account's PIN proofs, as a change of server
-        ' did: its PIN-locked profiles ask again.
-        if state.saved.launchBehavior = onboarding.launch.EVERY_TIME then state.saved.profileTokens = []
-        if changed then decisions.Append(serverChanged(state, origin))
+        if changed then decisions.Append(serverChanged(state, account.origin))
         decisions.Append([persist(), publish(), reply(succeeded(input, { changed: true }))])
         decisions.Append(withdraw)
         return decisions
@@ -276,17 +294,39 @@ namespace api.auth.coordinator
         return decisions
     end function
 
+    ' Reserve the maximum token pair until refresh answers. Afterwards
+    ' protect the actual pair: a failed flush may still need to retry it.
+    function updateSaved(state as Object, target as Object, changes as Object) as Boolean
+        if state.saved.syncRaw = invalid and not storage.hasPairedAccount(state.saved)
+            target.Append(changes)
+            return true
+        end if
+        previous = {}
+        for each key in changes
+            previous[key] = target[key]
+        end for
+        target.Append(changes)
+        if state.refreshing <> invalid
+            if storage.roomForRefresh(state.saved) then return true
+        else if storage.canKeepAll(state.saved, 2147483647)
+            return true
+        end if
+        target.Append(previous)
+        return false
+    end function
+
     function renameServer(state as Object, input as Object) as Object
         origin = util.text(input.origin)
         label = util.text(input.label).Trim()
         if origin = "" or not storage.fits(label, storage.MAX_NAME_BYTES) then return [reply(api.response.failure(input, "invalid_request"))]
         if origin = state.saved.origin
-            state.saved.serverLabel = label
+            fits = updateSaved(state, state.saved, { serverLabel: label })
         else
             index = savedIndex(state, origin)
             if index < 0 then return [reply(api.response.failure(input, "invalid_request"))]
-            state.saved.servers[index].label = label
+            fits = updateSaved(state, state.saved.servers[index], { label: label })
         end if
+        if not fits then return [reply(api.response.failure(input, "limit_reached"))]
         return [persist(), publish(), reply(succeeded(input, { label: label }))]
     end function
 
@@ -341,35 +381,38 @@ namespace api.auth.coordinator
         path = util.text(request.path)
         saved = state.saved
         if path = api.auth.profiles.LIST_PATH
-            firstList = state.listedOrder = 0
+            publishList = (state.listedOrder = 0 and state.profile <> invalid) or state.liveList <> invalid
             if util.isNumber(request.authOrder)
                 if request.authOrder < state.listedOrder then return []
                 state.listedOrder = request.authOrder
             end if
+            state.liveList = invalid
             list = api.auth.profiles.list(result.body)
             allowed = api.auth.profiles.limit(result.body)
             if allowed = saved.maxProfiles and FormatJson(storage.encodeProfiles(list)) = FormatJson(storage.encodeProfiles(saved.profiles))
                 ' A live answer can confirm an active profile from the cache.
-                if firstList and state.profile <> invalid then return [publish()]
+                if publishList then return [publish()]
                 return []
             end if
-            saved.profiles = list
-            saved.maxProfiles = allowed
+            ' A list too large to cache must still govern the current picker
+            ' and child status until a newer response or a session change.
+            if not updateSaved(state, saved, { profiles: list, maxProfiles: allowed })
+                state.liveList = { profiles: list, maxProfiles: allowed }
+                return [publish()]
+            end if
             return [persist(), publish()]
         end if
         if path <> ME_PATH or not util.isObject(result.body) then return []
-        changed = false
+        changes = {}
         username = util.text(result.body.username)
         if username <> "" and storage.fits(username, storage.MAX_NAME_BYTES) and username <> saved.username
-            saved.username = username
-            changed = true
+            changes.username = username
         end if
         userId = util.text(result.body.id)
         if saved.serverUserId = "" and userId <> "" and storage.fits(userId, storage.MAX_ID_BYTES)
-            saved.serverUserId = userId
-            changed = true
+            changes.serverUserId = userId
         end if
-        if not changed then return []
+        if changes.Count() = 0 or not updateSaved(state, saved, changes) then return []
         return [persist(), publish()]
     end function
 
@@ -380,7 +423,11 @@ namespace api.auth.coordinator
     function accountsView(state as Object) as Object
         out = []
         saved = state.saved
-        if saved.accountId <> "" then out.Push(accountView(storage.activeAccount(saved), true))
+        if saved.accountId <> ""
+            active = storage.activeAccount(saved)
+            if state.liveList <> invalid then active.profiles = state.liveList.profiles
+            out.Push(accountView(active, true))
+        end if
         for each account in saved.accounts
             out.Push(accountView(account, false))
         end for

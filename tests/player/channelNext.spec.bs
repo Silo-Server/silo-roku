@@ -1,0 +1,285 @@
+import "pkg:/source/tests/helpers/channelSession.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tv/events.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/ui.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' The channel's player once a program plays or its start failed: what
+    ' follows it, and what the server says about the channel meanwhile.
+    @suite("player going on with a tv channel")
+    class PlayerChannelNextTests extends tests.ChannelSessionSuite
+
+        @describe("one program after another, with a session playing")
+
+        @it("stops the session playing, then starts the next program, once each and in that order")
+        sub _()
+            node = m.playing()
+            m.assertEqual(m.trail(), ["program prog-1", "start"])
+            ' The slot ended: the tuner asks and names the next program.
+            node.callFunc("probeTuner", { type: "verify" })
+            m.onAir("c1", "prog-2", "4218", 0)
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-2"])
+            view = node.callFunc("probeChannel")
+            m.assertFalse(view.leaving, "the stop is not the viewer leaving")
+            m.assertFalse(view.session, "the session before is cleared before the next read")
+            m.playable("prog-2", "movie-8", ["4218"])
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-2", "start"])
+            started = m.starts()
+            m.assertEqual([started[1].intent.fileId, started[1].intent.origin], ["4218", "tv"])
+            m.assertTrue(started[1].start_position < 60, "the next program starts at the channel's position, not the last one's")
+        end sub
+
+        @it("changes nothing when the old file's end arrives after the next program was named")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeTuner", { type: "verify" })
+            m.onAir("c1", "prog-2", "4218", 0)
+            ' The Video node the stop halted reports its end late.
+            node.callFunc("probeVideo", "finished")
+            view = node.callFunc("probeChannel")
+            m.assertEqual(view.status, "on_air")
+            m.assertFalse(view.card.shown)
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-2"])
+        end sub
+
+        @it("shows nothing playing when the file ends well before its slot, then starts the next program")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeVideo", "finished", 7199)
+            view = node.callFunc("probeChannel")
+            m.assertEqual([view.status, view.card.body], ["unavailable", "The next program starts soon."])
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1"], "the ended session is stopped once")
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c1/tune").Count(), 0, "nothing is asked before the slot ends")
+            ' The slot ends.
+            node.callFunc("probeTuner", { type: "verify" })
+            m.onAir("c1", "prog-2", "4218", 0)
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-2"])
+            m.assertFalse(node.callFunc("probeChannel").card.shown)
+        end sub
+
+        @it("starts the program again at the channel's position when its source stops in the middle, waiting longer each time")
+        sub _()
+            node = m.playing()
+            for each session in ["s-2", "s-3"]
+                node.callFunc("probeVideo", "finished", 900)
+                view = node.callFunc("probeChannel")
+                m.assertEqual([view.status, view.startFailed, view.card.body], ["on_air", "retry", "Trying again shortly."])
+                node.callFunc("probeDue", "retry")
+                m.playable("prog-1", "movie-7", ["4217"])
+                started = m.starts()
+                again = started[started.Count() - 1]
+                m.assertEqual([again.intent.fileId, again.intent.origin], ["4217", "tv"])
+                m.assertTrue(again.start_position >= 600 and again.start_position < 660, FormatJson(again.start_position))
+                m.started(session)
+                node.callFunc("probePlaying")
+                m.assertFalse(node.callFunc("probeChannel").card.shown)
+            end for
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-1", "start", "stop s-2", "program prog-1", "start"])
+            m.assertEqual(node.callFunc("probeChannel").failures, 2, "the third try would wait 30 s")
+        end sub
+
+        @it("holds the picture when the file ends moments before its slot, then starts the next program once")
+        sub _()
+            ' The slot ends in two seconds.
+            node = m.playing(2000)
+            node.callFunc("probeVideo", "finished", 7199)
+            view = node.callFunc("probeChannel")
+            m.assertEqual(view.status, "on_air")
+            m.assertFalse(view.card.shown, "no card for the moment before the next program")
+            node.callFunc("probeTuner", { type: "verify" })
+            m.onAir("c1", "prog-2", "4218", 0)
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-2"])
+        end sub
+
+        @it("tries the same play again after its start failed, stopping nothing twice")
+        sub _()
+            node = m.opened()
+            m.onAir("c1", "prog-1", "4217")
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.startFailed("error")
+            view = node.callFunc("probeChannel")
+            m.assertEqual([view.startFailed, view.card.body], ["retry", "Trying again shortly."])
+            m.assertFalse(view.errorVisible)
+            node.callFunc("probeDue", "retry")
+            m.assertEqual(m.trail(), ["program prog-1", "start", "program prog-1"], "no session was created, so none is stopped")
+            m.assertInvalid(node.callFunc("probeChannel").retryAt)
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.assertEqual(m.starts().Count(), 2)
+            m.assertNotEqual(m.starts()[0].playback_attempt_id, m.starts()[1].playback_attempt_id)
+        end sub
+
+        @it("tries a failed start again as soon as the server is back, and never sooner than 5 s after the last one")
+        sub _()
+            node = m.opened()
+            m.onAir("c1", "prog-1", "4217")
+            ' Three failures: the next wait is 30 s.
+            for i = 1 to 3
+                m.playable("prog-1", "movie-7", ["4217"])
+                m.startFailed("error")
+                if i < 3 then node.callFunc("probeDue", "retry")
+            end for
+            node.callFunc("probeAdvance", 10000)
+            m.assertEqual(m.starts().Count(), 3, "without a sign of the server the wait goes on")
+            back = { kind: tv.events.SNAPSHOT, revision: "rev" }
+            node.callFunc("probeFrame", back)
+            node.callFunc("probeAdvance", 0)
+            m.assertInvalid(node.callFunc("probeChannel").retryAt, "tried at once")
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.assertEqual(m.starts().Count(), 4)
+            ' It fails again, and the connection comes and goes.
+            m.startFailed("error")
+            for i = 1 to 4
+                node.callFunc("probeFrame", back)
+                node.callFunc("probeAdvance", 1000)
+            end for
+            m.assertNotInvalid(node.callFunc("probeChannel").retryAt, "still waiting")
+            node.callFunc("probeAdvance", 1000)
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.assertEqual(m.starts().Count(), 5)
+        end sub
+
+        @it("waits for the next program after a start the server refused for good")
+        sub _()
+            node = m.opened()
+            m.onAir("c1", "prog-1", "4217")
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.startFailed("notFound")
+            view = node.callFunc("probeChannel")
+            m.assertEqual([view.startFailed, view.card.body], ["next", "The channel continues with the next program."])
+            m.assertInvalid(view.retryAt)
+        end sub
+
+        @it("stops the session a start in flight creates when the viewer changed the channel meanwhile")
+        sub _()
+            node = m.opened("c1")
+            m.lineup(3)
+            m.onAir("c1", "prog-1", "4217")
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.assertEqual(m.waitingStarts().Count(), 1)
+            node.callFunc("pressKey", "up")
+            node.callFunc("probeDue", "zap")
+            m.onAir("c2", "prog-9", "5000", 0)
+            m.assertEqual(m.trail(), ["program prog-1", "start"], "the next channel's play waits for the start in flight")
+            ' The start answers with a session nobody wants any more.
+            m.started("s-1")
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1", "program prog-9"])
+            view = node.callFunc("probeChannel")
+            m.assertEqual([view.channelId, view.status], ["c2", "on_air"])
+            m.assertFalse(view.leaving)
+        end sub
+
+        @describe("TV channels turned off while a channel plays")
+
+        @it("stops the channel at once when the read of what follows answers 409")
+        sub _()
+            node = m.opened("c1")
+            m.lineup(3)
+            m.onAir("c1", "prog-1", "4217")
+            m.playable("prog-1", "movie-7", ["4217"])
+            m.started("s-1")
+            node.callFunc("probePlaying")
+            tv.ui.setAvailable("https://media.example.com|p-1", true)
+            ' The administrator turned TV channels off: the frame carries
+            ' the same revision, and the read it owes is refused.
+            m.refuse(m.one("/api/v2/tv/on-now"), 409, "capability_disabled")
+            view = node.callFunc("probeChannel")
+            m.assertEqual(view.status, "disabled")
+            m.assertEqual(view.card.title, "Live isn’t available")
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1"])
+            m.assertFalse(tv.ui.available("https://media.example.com|p-1"))
+            m.assertFalse(view.leaving, "the card stays until the viewer leaves")
+        end sub
+
+        @it("stops the channel when the poll's read answers 409")
+        sub _()
+            node = m.playing()
+            tests.scene.answer(m.one("/api/v2/tv/on-now"), { items: [], lineup_revision: "rev" })
+            node.callFunc("probePoll")
+            m.refuse(m.one("/api/v2/tv/on-now"), 409, "capability_disabled")
+            view = node.callFunc("probeChannel")
+            m.assertEqual([view.status, view.card.title], ["disabled", "Live isn’t available"])
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1"])
+        end sub
+
+        @describe("lineup changes")
+
+        @it("ignores the first subscribe's snapshot, and tunes again on a reconnect's while a program plays")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeFrame", { kind: tv.events.SNAPSHOT, revision: "rev" })
+            node.callFunc("probeDue", "events")
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c1/tune").Count(), 0, "the tune it would repeat was just answered")
+            ' The socket reconnected: same revision, and still a tune.
+            node.callFunc("probeFrame", { kind: tv.events.SNAPSHOT, revision: "rev" })
+            node.callFunc("probeDue", "events")
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c1/tune").Count(), 1)
+            ' The same program is still on: the play is left alone.
+            m.onAir("c1", "prog-1", "4217", 700)
+            m.assertEqual(m.trail(), ["program prog-1", "start"])
+        end sub
+
+        @it("offers no subtitle search on a channel")
+        sub _()
+            node = m.playing()
+            m.assertFalse(node.callFunc("probeChannel").subtitleSearch)
+        end sub
+
+        @describe("this device's last channel")
+
+        @it("writes it five seconds into an on-air channel, and not when it already holds it")
+        sub _()
+            node = m.opened()
+            for each entry in m.waiting("/api/v2/settings/values/effective")
+                if util.contains(entry.request.query.keys, "tv.last_channel") then tests.scene.answer(entry, { items: [{ key: "tv.last_channel", value: "c9", source: "profile_device" }] })
+            end for
+            m.onAir("c1", "prog-1", "4217")
+            m.playable("prog-1", "movie-7", ["4217"])
+            node.callFunc("probeAdvance", 5000)
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 0, "not for a program that has not started")
+            m.assertFalse(node.callFunc("probeChannel").dwelling)
+            m.started("s-1")
+            node.callFunc("probePlaying")
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 0, "not before the dwell")
+            node.callFunc("probeAdvance", 5000)
+            write = m.one("/api/v2/settings/values/tv.last_channel")
+            m.assertEqual([write.request.method, write.request.query.scope, write.request.body.value], ["PUT", "profile_device", "c1"])
+            node.callFunc("probeAdvance", 5000)
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 1, "once")
+            m.refuse(write, 503, "dependency_unavailable")
+            node.callFunc("probeAdvance", 4999)
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 0, "wait before retrying")
+            node.callFunc("probeAdvance", 1)
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 1, "retry at five seconds")
+            tests.scene.answer(m.one("/api/v2/settings/values/tv.last_channel"), {})
+            node.callFunc("probeAdvance", 5000)
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 0, "confirmed")
+        end sub
+
+        @it("does not write it for a channel with nothing on air")
+        sub _()
+            node = m.opened()
+            for each entry in m.waiting("/api/v2/settings/values/effective")
+                if util.contains(entry.request.query.keys, "tv.last_channel") then tests.scene.answer(entry, { items: [] })
+            end for
+            tests.scene.answer(m.one("/api/v2/tv/channels/c1/tune"), tests.tvData.offAir(120, tv.time.wallMs()))
+            node.callFunc("probeAdvance", 5000)
+            m.assertEqual(m.waiting("/api/v2/settings/values/tv.last_channel").Count(), 0)
+        end sub
+
+        @describe("the seek limit")
+
+        @it("keeps a seek at the channel's position for the play showing")
+        sub _()
+            node = m.opened()
+            m.onAir("c1", "prog-1", "4217")
+            m.playable("prog-1", "movie-7", ["4217"])
+            clamped = node.callFunc("probeClamp", 5000)
+            m.assertTrue(clamped >= 600 and clamped < 660, FormatJson(clamped))
+            m.assertEqual(node.callFunc("probeClamp", 120), 120)
+        end sub
+    end class
+end namespace

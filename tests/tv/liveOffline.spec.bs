@@ -1,0 +1,175 @@
+import "pkg:/source/platform/topics.bs"
+import "pkg:/source/tests/helpers/liveScreen.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tv/events.bs"
+
+namespace tests
+    ' The live player while the server cannot be reached, and in the first
+    ' moment that it can again (docs/spec.md section 5.12).
+    @suite("live player without a connection")
+    class TvLiveOfflineTests extends tests.TvLiveSuite
+
+        function starts(id as String) as Integer
+            return m.waiting("/api/v2/tv/channels/" + id + "/session").Count()
+        end function
+
+        sub networkUp()
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.NETWORK, up: true })
+        end sub
+
+        ' c0 played until its buffer ran out, and the server has not answered
+        ' for minutes.
+        function cutOff() as Object
+            node = m.playing()
+            node.callFunc("probeVideo", { state: "error" })
+            for i = 1 to 7
+                node.callFunc("probePass", 16000)
+                tests.scene.fail(m.one("/api/v2/tv/sessions/grant-c0"))
+            end for
+            return node
+        end function
+
+        @describe("a session that is gone")
+
+        @it("is replaced at once when the server says so, not after the wait for a silent one")
+        sub _()
+            for each answer in ["404", "ended"]
+                node = m.cutOff()
+                node.callFunc("probePass", 16000)
+                read = m.one("/api/v2/tv/sessions/grant-c0")
+                if answer = "404" then m.refuse(read, 404, "not_found") else tests.scene.answer(read, m.session("c0", "ended", { end_reason: "expired" }))
+                m.assertEqual(m.starts("c0"), 1, answer)
+                m.ready("c0")
+                m.assertEqual(node.callFunc("probeLive").control, "play", answer)
+            end for
+        end sub
+
+        @it("is asked for with growing waits again when the new ones end too")
+        sub _()
+            node = m.cutOff()
+            node.callFunc("probePass", 16000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0"), 404, "not_found")
+            for each wait in [1000, 2000, 4000]
+                tests.scene.answer(m.startOf("c0"), m.session("c0", "ended", { end_reason: "upstream_lost" }))
+                m.assertEqual(m.starts("c0"), 0, "not at once again")
+                ' Real time passes too, more of it on a busy machine.
+                if wait > 1000 then m.assertEqual(node.callFunc("probePass", wait \ 2).failed, false)
+                if wait > 1000 then m.assertEqual(m.starts("c0"), 0, wait.ToStr())
+                node.callFunc("probePass", wait)
+                m.assertEqual(m.starts("c0"), 1, wait.ToStr())
+            end for
+        end sub
+
+        @it("is replaced at once also after waits the server asked for")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            m.refuseWith(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 503, "dependency_unavailable", invalid, 60)
+            node.callFunc("probePass", 60000)
+            m.refuseWith(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 429, "rate_limited", invalid, 30)
+            node.callFunc("probePass", 30000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 404, "not_found")
+            m.assertEqual(m.starts("c0"), 1)
+        end sub
+
+        @describe("the event connection, once it is back")
+
+        function reads() as Object
+            return m.waiting("/api/v2/tv/sessions/grant-c0")
+        end function
+
+        sub eventsBack()
+            m.guide.callFunc("probeFrame", { kind: tv.events.SNAPSHOT, revision: "rev-1" })
+        end sub
+
+        @it("ends the wait for the next try, once each time, and the waits stay long")
+        sub _()
+            m.cutOff()
+            for i = 1 to 2
+                m.eventsBack()
+                m.assertEqual(m.reads().Count(), 1, "at once")
+                m.eventsBack()
+                m.assertEqual(m.reads().Count(), 1, "one try is out already")
+                tests.scene.fail(m.reads()[0])
+                m.guide.callFunc("probePass", 10000)
+                m.assertEqual(m.reads().Count(), 0, "it goes on waiting 15 s")
+            end for
+            m.guide.callFunc("probePass", 5000)
+            m.assertEqual(m.reads().Count(), 1)
+        end sub
+
+        @it("does not come before the time the server asked for, nor disturb a channel that plays")
+        sub _()
+            node = m.playing()
+            m.eventsBack()
+            beat = "/api/v2/tv/sessions/grant-c0/heartbeat"
+            m.assertEqual(m.waiting(beat).Count(), 0)
+            node.callFunc("probePass", 15000)
+            m.refuseWith(m.one(beat), 503, "dependency_unavailable", invalid, 60)
+            m.eventsBack()
+            node.callFunc("probePass", 50000)
+            m.eventsBack()
+            m.assertEqual(m.waiting(beat).Count(), 0)
+            node.callFunc("probePass", 10000)
+            m.assertEqual(m.waiting(beat).Count(), 1)
+        end sub
+
+        @describe("Up")
+
+        @it("names the next channel at once, says it is reconnecting, and tunes it when the server answers")
+        sub _()
+            node = m.playing()
+            ' Read while the picture plays, before anyone presses Up.
+            read = m.one("/api/v2/tv/channels")
+            m.assertEqual(read.request.query.around, "c0")
+            tests.scene.answer(read, m.liveLineup())
+            node.callFunc("pressKey", "up")
+            m.assertEqual(node.callFunc("probeLive").hud.channel, "2 · Channel c1")
+            node.callFunc("probeSettle")
+            tests.scene.fail(m.startOf("c1"))
+            view = node.callFunc("probeLive")
+            m.assertEqual([view.channel, view.drawer, view.hud.channel, view.hud.cover.title], ["c1", false, "2 · Channel c1", "Reconnecting to the channel"])
+            m.networkUp()
+            m.ready("c1")
+            m.assertEqual(node.callFunc("probeLive").control, "play")
+        end sub
+
+        @it("keeps the change also when no name is known, and asks again every two seconds")
+        sub _()
+            node = m.playing()
+            tests.scene.fail(m.one("/api/v2/tv/channels"))
+            node.callFunc("pressKey", "up")
+            node.callFunc("pressKey", "up")
+            view = node.callFunc("probeSettle")
+            m.assertEqual([view.drawer, view.hud.title], [false, "Reconnecting to the channel"])
+            m.assertEqual(m.waiting("/api/v2/tv/channels").Count(), 0)
+            node.callFunc("probePass", 2000)
+            tests.scene.fail(m.one("/api/v2/tv/channels"))
+            m.assertFalse(node.callFunc("probeLive").drawer)
+            m.networkUp()
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.liveLineup())
+            m.assertEqual([node.callFunc("probeLive").channel, m.starts("c2")], ["c2", 1])
+        end sub
+
+        @it("reads the lineup again after it changed")
+        sub _()
+            node = m.playing()
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.liveLineup())
+            node.callFunc("probeFrame", { kind: tv.events.COLLECTIONS_CHANGED, revision: "rev-2" })
+            node.callFunc("probeEvents")
+            around = 0
+            for each read in m.waiting("/api/v2/tv/channels")
+                if read.request.query.around <> invalid
+                    around = around + 1
+                    m.assertEqual(read.request.query.around, "c0")
+                    lineup = m.liveLineup()
+                    lineup.items[1].name = "Another"
+                    tests.scene.answer(read, lineup)
+                end if
+            end for
+            m.assertEqual(around, 1)
+            node.callFunc("pressKey", "up")
+            m.assertEqual(node.callFunc("probeLive").hud.channel, "2 · Another")
+        end sub
+    end class
+end namespace

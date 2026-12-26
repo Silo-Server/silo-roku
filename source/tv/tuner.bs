@@ -1,0 +1,359 @@
+import "pkg:/source/tv/map.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+' Keeps one channel tuned (docs/spec.md section 5.12): a pure reducer, the
+' Roku form of the web client's channel tuner (silo-server
+' web/src/lib/tv/channelTuner.ts), whose rules and tests it shares. It
+' holds no player and no node. reduce(state, event, nowMs) updates state in
+' place and returns commands in order; nowMs is this device's wall clock in
+' epoch milliseconds (tv.time.wallMs), a Double.
+'
+' One program follows another through one path. The end of a slot and the
+' end of a file both lead to the same tune, asked once: at most one tune is
+' in flight, an answer is applied only by the tuning it was asked for
+' (generation), and a file's end counts only for the play it came from
+' (playKey). So a late end from the program before, or a late answer for
+' the channel before, changes nothing.
+'
+' - The slot ends: tune. A new program gets a new playKey.
+' - The file ends before its slot: nothing plays ("between") until the slot
+'   ends, then the same tune.
+' - The schedule may have changed, the app came back, the network came
+'   back: tune again. An answer that names the program already playing
+'   keeps its playKey, so the player and the viewer's position are left
+'   alone.
+'
+' Events:
+'   {type: "start", channelId}: tune a channel, dropping whatever was tuned.
+'   {type: "stop"}
+'   {type: "verify"}: check the channel again (the player is shown again,
+'     the network is back). Also catches a slot that ended while timers
+'     were not running.
+'   {type: "schedule", lineupChanged}: the schedule may have changed. A
+'     rebuild keeps the slots that already started, the one on air
+'     included, so while a program plays its answer cannot differ and
+'     nothing is asked; a change to the lineup can take the channel itself
+'     away and is always asked about, also for a channel that answered
+'     "not in the lineup", which the change may have brought back. Events
+'     that arrive close together are answered by one tune, and none cuts a
+'     tune in flight short.
+'   {type: "off"}: a TV read answered 409 capability_disabled: TV channels
+'     were turned off. Whatever was tuned stops now, and nothing is asked.
+'   {type: "ended", playKey}: the player reached the end of that play's file.
+'   {type: "answer", generation, body}: a tune's answer (the tune command's
+'     generation, and the response body).
+'   {type: "failure", generation, kind}: a tune failed; kind is
+'     tv.api.failureOf's.
+'   {type: "wake"}: the host's Timer, due at nextWake().
+'
+' Commands:
+'   {type: "tune", channelId, generation}: POST the tune (tv.api.tune).
+'   {type: "state", state}: what the player shows, one of
+'     { status: "tuning", channelId }
+'     { status: "on_air", channelId, tune, playKey }: playKey names one
+'       play of one program. It changes exactly when the player must start
+'       a new play, and the player hands it back with "ended".
+'     { status: "unavailable", channelId, reason, retryAtMs }: reason is
+'       "no_program", or "between" (the file ended before its slot did).
+'     { status: "not_found", channelId }: not in the profile's lineup.
+'     { status: "disabled", channelId }: TV channels were turned off.
+'     { status: "error", channelId, retryAtMs }
+'
+' mediaItemId is the catalog item the file belongs to, "" from a server
+' that does not say (the player then reads the program for it).
+' A tune that answered on_air is { fileId, mediaItemId, startPositionSeconds,
+' slotEndAtMs, program, receivedAtMs, clockOffsetMs }:
+' receivedAtMs is this device's clock when the answer arrived,
+' clockOffsetMs the server's time minus it, and program tv.map.program's.
+namespace tv.tuner
+    ' The tune after a slot ends waits this long past the boundary, so the
+    ' server's clock has crossed it too.
+    const SLOT_END_SLACK_MS = 400
+    ' A tune that still names a slot this device thinks is over (the clocks
+    ' disagree by more than the slack) is asked again no sooner than this.
+    const MIN_RETUNE_MS = 1000
+    const ERROR_RETRY_MS = [2000, 5000, 15000, 30000, 60000]
+    ' A due time is checked against the wall clock at least this often: a
+    ' Timer does not count the time a device sleeps.
+    const TIMER_TICK_MS = 30000
+    ' Schedule events that arrive within this long are answered by one tune.
+    const EVENT_SETTLE_MS = 1500
+    ' A file that ends this close to the end of its slot is the ordinary
+    ' case of a slot as long as its file: the picture holds its last frame
+    ' until the next program, instead of a "nothing playing" card for a
+    ' moment.
+    const BETWEEN_GRACE_MS = 3000
+
+    function create() as Object
+        return {
+            ' The state last given to the player, or invalid when stopped.
+            shown: invalid,
+            ' The play last handed to the player: { programId, fileId,
+            ' playKey, ended }.
+            broadcast: invalid,
+            ' A tune is in flight, and whether to ask once more when it lands.
+            asking: false,
+            askAgain: false,
+            ' When to ask next, and when a settled schedule event asks.
+            dueAt: invalid,
+            eventAt: invalid,
+            errorCount: 0,
+            playCount: 0,
+            ' Bumped by start and stop; an answer from before it is dropped.
+            generation: 0
+        }
+    end function
+
+    function reduce(state as Object, event as Object, nowMs as Double) as Object
+        out = []
+        t = util.text(event.type)
+        if t = "start"
+            clear(state)
+            show(state, { status: "tuning", channelId: util.text(event.channelId) }, out)
+            ask(state, out)
+        else if t = "stop"
+            clear(state)
+            state.shown = invalid
+        else if t = "off"
+            if state.shown <> invalid
+                channelId = state.shown.channelId
+                clear(state)
+                show(state, { status: "disabled", channelId: channelId }, out)
+            end if
+        else if t = "verify"
+            if listening(state) then ask(state, out)
+        else if t = "schedule"
+            onSchedule(state, util.isTrue(event.lineupChanged), nowMs)
+        else if t = "ended"
+            onEnded(state, util.text(event.playKey), nowMs, out)
+        else if t = "answer" or t = "failure"
+            if event.generation = state.generation and state.asking and state.shown <> invalid
+                state.asking = false
+                if t = "answer"
+                    applyAnswer(state, event.body, nowMs, out)
+                else
+                    applyFailure(state, util.text(event.kind), nowMs, out)
+                end if
+                if state.askAgain
+                    state.askAgain = false
+                    ask(state, out)
+                end if
+            end if
+        else if t = "wake"
+            onWake(state, nowMs, out)
+        end if
+        return out
+    end function
+
+    ' When the host's Timer should send {type: "wake"}, in epoch
+    ' milliseconds, or invalid. A due time further away than TIMER_TICK_MS
+    ' is checked at the tick, against the clock.
+    function nextWake(state as Object, nowMs as Double) as Dynamic
+        wake = invalid
+        if state.dueAt <> invalid
+            wake = state.dueAt
+            if wake > nowMs + TIMER_TICK_MS then wake = nowMs + TIMER_TICK_MS
+        end if
+        if state.eventAt <> invalid and (wake = invalid or state.eventAt < wake) then wake = state.eventAt
+        return wake
+    end function
+
+    ' Seconds into the file where the channel is at nowMs on this device's
+    ' clock: the tuned position plus the time since the answer arrived.
+    function livePosition(tuned as Object, nowMs as Double) as Double
+        elapsed = nowMs - tuned.receivedAtMs
+        if elapsed < 0 then elapsed = 0
+        return tuned.startPositionSeconds + elapsed / 1000#
+    end function
+
+    ' The program ends on this device's clock before the rollover tune.
+    function slotBoundaryMs(tuned as Object) as Double
+        return tuned.slotEndAtMs - tuned.clockOffsetMs
+    end function
+
+    ' Wait briefly past the boundary so the server sees the next slot.
+    function slotEndsAt(tuned as Object) as Double
+        return slotBoundaryMs(tuned) + SLOT_END_SLACK_MS
+    end function
+
+    ' ---- Events
+
+    ' Whether a channel is tuned and may still answer.
+    function listening(state as Object) as Boolean
+        shown = state.shown
+        return shown <> invalid and shown.status <> "not_found" and shown.status <> "disabled"
+    end function
+
+    function playing(state as Object) as Boolean
+        return state.shown <> invalid and state.shown.status = "on_air" and state.broadcast <> invalid and not state.broadcast.ended
+    end function
+
+    sub onSchedule(state as Object, lineupChanged as Boolean, nowMs as Double)
+        shown = state.shown
+        if shown = invalid or shown.status = "disabled" then return
+        ' A channel outside the lineup is asked about again only when the
+        ' lineup changed.
+        if shown.status = "not_found" and not lineupChanged then return
+        if playing(state) and not lineupChanged then return
+        if state.eventAt <> invalid then return
+        ' The tune at the end of the slot is about to ask anyway.
+        if state.dueAt <> invalid and state.dueAt - nowMs <= EVENT_SETTLE_MS then return
+        state.eventAt = nowMs + EVENT_SETTLE_MS
+    end sub
+
+    sub onEnded(state as Object, playKey as String, nowMs as Double, out as Object)
+        shown = state.shown
+        broadcast = state.broadcast
+        ' An end that outlived its program says nothing about this one.
+        if shown = invalid or shown.status <> "on_air" or broadcast = invalid or broadcast.playKey <> playKey or broadcast.ended then return
+        broadcast.ended = true
+        ' The tune in flight decides what follows.
+        if state.asking then return
+        endsAt = slotEndsAt(shown.tune)
+        if nowMs >= endsAt
+            ask(state, out)
+            return
+        end if
+        ' The tune already due at the end of the slot is moments away.
+        if endsAt - nowMs <= BETWEEN_GRACE_MS then return
+        ' The file is shorter than its slot. The tune already due at the
+        ' slot's end brings the next program.
+        show(state, { status: "unavailable", channelId: shown.channelId, reason: "between", retryAtMs: endsAt }, out)
+        state.dueAt = endsAt
+    end sub
+
+    sub onWake(state as Object, nowMs as Double, out as Object)
+        if state.shown = invalid then return
+        if state.eventAt <> invalid and nowMs >= state.eventAt
+            state.eventAt = invalid
+            if state.asking
+                state.askAgain = true
+            else
+                ask(state, out)
+            end if
+        end if
+        if state.dueAt <> invalid and nowMs >= state.dueAt
+            if state.asking
+                ' The tune in flight sets the next due time when it lands.
+                state.dueAt = invalid
+            else
+                ask(state, out)
+            end if
+        end if
+    end sub
+
+    ' ---- Tunes
+
+    sub clear(state as Object)
+        state.generation = state.generation + 1
+        state.asking = false
+        state.askAgain = false
+        state.broadcast = invalid
+        state.errorCount = 0
+        state.dueAt = invalid
+        state.eventAt = invalid
+    end sub
+
+    sub show(state as Object, shown as Object, out as Object)
+        state.shown = shown
+        out.Push({ type: "state", state: shown })
+    end sub
+
+    ' Sends one tune, unless one is already on its way.
+    sub ask(state as Object, out as Object)
+        if state.shown = invalid or state.asking then return
+        state.asking = true
+        state.dueAt = invalid
+        out.Push({ type: "tune", channelId: state.shown.channelId, generation: state.generation })
+    end sub
+
+    sub applyFailure(state as Object, kind as String, nowMs as Double, out as Object)
+        channelId = state.shown.channelId
+        if kind = "not_found" or kind = "disabled"
+            state.broadcast = invalid
+            ' Nothing deferred asks a channel that is gone or off again: a
+            ' tune that then failed for another reason would put an error
+            ' card and its retries over the final one.
+            state.askAgain = false
+            state.eventAt = invalid
+            state.dueAt = invalid
+            show(state, { status: kind, channelId: channelId }, out)
+            return
+        end if
+        index = state.errorCount
+        if index > ERROR_RETRY_MS.Count() - 1 then index = ERROR_RETRY_MS.Count() - 1
+        state.errorCount = state.errorCount + 1
+        retryAt = nowMs + ERROR_RETRY_MS[index]
+        ' A failed re-tune leaves a program that is still playing alone:
+        ' the stream carries its own authorization and the next tune
+        ' decides.
+        if not playing(state) then show(state, { status: "error", channelId: channelId, retryAtMs: retryAt }, out)
+        state.dueAt = retryAt
+    end sub
+
+    sub applyAnswer(state as Object, body as Dynamic, nowMs as Double, out as Object)
+        state.errorCount = 0
+        channelId = state.shown.channelId
+        tuned = onAirFrom(body, nowMs)
+        if tuned = invalid
+            seconds = 300
+            reason = "no_program"
+            if util.isObject(body)
+                if util.isNumber(body.retry_after_seconds) then seconds = body.retry_after_seconds
+                if util.text(body.reason) <> "" then reason = body.reason
+            end if
+            if seconds > 300 then seconds = 300
+            if seconds < 1 then seconds = 1
+            retryAt = nowMs + seconds * 1000#
+            state.broadcast = invalid
+            show(state, { status: "unavailable", channelId: channelId, reason: reason, retryAtMs: retryAt }, out)
+            state.dueAt = retryAt
+            return
+        end if
+        rollover = slotEndsAt(tuned)
+        nextAsk = rollover
+        if nextAsk < nowMs + MIN_RETUNE_MS then nextAsk = nowMs + MIN_RETUNE_MS
+        broadcast = state.broadcast
+        same = broadcast <> invalid and broadcast.programId = tuned.program.id and broadcast.fileId = tuned.fileId
+        if same and broadcast.ended
+            ' A verification can finish while the last frame is held.
+            ' Only a future rollover can extend that hold.
+            if state.shown.status = "on_air" and nowMs < rollover and rollover - nowMs <= BETWEEN_GRACE_MS
+                state.dueAt = rollover
+                return
+            end if
+            show(state, { status: "unavailable", channelId: channelId, reason: "between", retryAtMs: nextAsk }, out)
+            state.dueAt = nextAsk
+            return
+        end if
+        if not same
+            state.playCount = state.playCount + 1
+            broadcast = { programId: tuned.program.id, fileId: tuned.fileId, playKey: "tv:" + channelId + ":" + tuned.program.id + ":" + state.playCount.ToStr(), ended: false }
+            state.broadcast = broadcast
+        end if
+        show(state, { status: "on_air", channelId: channelId, tune: tuned, playKey: broadcast.playKey }, out)
+        state.dueAt = nextAsk
+    end sub
+
+    ' The tune of an on_air answer that arrived at nowMs, or invalid for
+    ' any other answer, and for one without a file, a program, or a slot end.
+    function onAirFrom(body as Dynamic, nowMs as Double) as Dynamic
+        if not util.isObject(body) or util.text(body.status) <> "on_air" then return invalid
+        fileId = util.text(body.file_id)
+        slotEnd = tv.time.parseMs(body.slot_end_at)
+        if fileId = "" or slotEnd = invalid or not util.isObject(body.program) or util.text(body.program.id) = "" then return invalid
+        position = 0#
+        if util.isNumber(body.start_position_seconds) and body.start_position_seconds > 0 then position = body.start_position_seconds + 0#
+        endSeconds = tv.time.secondsOf(slotEnd)
+        return {
+            fileId: fileId,
+            mediaItemId: util.text(body.media_item_id),
+            startPositionSeconds: position,
+            slotEndAtMs: slotEnd,
+            program: tv.map.program(body.program, endSeconds, endSeconds),
+            receivedAtMs: nowMs,
+            clockOffsetMs: tv.time.offsetMs(body.server_time, nowMs)
+        }
+    end function
+end namespace

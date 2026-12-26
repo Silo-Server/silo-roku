@@ -1,0 +1,301 @@
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tv.live
+    function start(channelId as String, installation as String, player as String, attempt as String, previous as String) as Object
+        body = { installation_id: installation, player_instance_id: player, attempt_id: attempt, client_capabilities: {}, max_timeshift_window_seconds: 300 }
+        if previous <> "" then body.replace_session_id = previous
+        return { path: tv.api.BASE + "/channels/" + api.request.escape(channelId) + "/session", method: "POST", lane: "playback", auth: "profile", secret: true, tvStart: true, body: body }
+    end function
+
+    ' stalls is { times, ms } since the session began, and invalid for a
+    ' server that did not say it takes them: it refuses the whole heartbeat.
+    function session(id as String, operation as String, paused = false as Boolean, stalls = invalid as Dynamic) as Object
+        request = { path: tv.api.BASE + "/sessions/" + api.request.escape(id), auth: "profile", lane: "playback", secret: true }
+        if operation = "beat"
+            request.path = request.path + "/heartbeat"
+            request.method = "POST"
+            request.body = { is_paused: paused }
+            if stalls <> invalid
+                request.body.stall_count = atMost(stalls.times, MAX_STALLS)
+                request.body.stalled_ms = atMost(stalls.ms, MAX_STALLED_MS)
+            end if
+        else if operation = "stop"
+            request.method = "DELETE"
+        end if
+        return request
+    end function
+
+    function master(baseUrl as String, path as Dynamic) as String
+        if not util.isString(path) then return ""
+        if not CreateObject("roRegex", "^/api/v2/tv/live/s/[a-zA-Z0-9._~-]+/master[.]m3u8$", "").IsMatch(path) then return ""
+        if baseUrl = "" then return ""
+        return api.request.url(baseUrl, { path: path, query: {} })
+    end function
+
+    ' ---- Stalls: Roku ran out of video by itself (docs/spec.md section 5.12)
+
+    ' A shorter stall is not reported, and what the server takes at most.
+    const MIN_STALL_MS = 250
+    const MAX_STALLS = 100000
+    const MAX_STALLED_MS = 86400000
+
+    ' totals ({ times, ms }) with a stall of ms added.
+    function withStall(totals as Object, ms as Double) as Object
+        if ms < MIN_STALL_MS then return totals
+        return { times: totals.times + 1, ms: totals.ms + ms }
+    end function
+
+    function atMost(value as Dynamic, most as Integer) as Integer
+        if value > most then return most
+        return Int(value)
+    end function
+
+    ' ---- Trouble, refusals and endings (docs/spec.md section 5.12)
+    '
+    ' A message is { kind, title, body, retry, waitSeconds } with locale keys
+    ' (body "" for none). retry says the player goes on trying by itself;
+    ' waitSeconds is the least it waits because the server said so.
+
+    ' The server or the network did not answer.
+    const KIND_CONNECTION = "connection"
+    ' The channel's source did not answer, or the channel did not start.
+    const KIND_CHANNEL = "channel"
+    ' Roku could not go on with the stream.
+    const KIND_PLAYER = "player"
+    const KIND_LIMIT = "limit"
+    const KIND_FINAL = "final"
+
+    ' Between tries: 1, 2, 4, 8, then every 15 s.
+    const RETRY_MS = [1000, 2000, 4000, 8000, 15000]
+    ' Without a picture this long, the player stops trying by itself.
+    const GIVE_UP_MS = 600000
+    ' A start the server never finishes (its own limit is 30 s, and about
+    ' 5 s more to fill a larger buffer), and a stream that Roku buffers
+    ' without showing anything.
+    const START_LIMIT_MS = 50000
+    const STALL_MS = 30000
+
+    function retryDelayMs(tries as Integer) as Integer
+        if tries < RETRY_MS.Count() then return RETRY_MS[tries]
+        return RETRY_MS[RETRY_MS.Count() - 1]
+    end function
+
+    function message(kind as String, title as String, body as String, retry = false as Boolean, waitSeconds = 0 as Integer) as Object
+        return { kind: kind, title: title, body: body, retry: retry, waitSeconds: waitSeconds }
+    end function
+
+    ' What a failed start, read or heartbeat means (api.resultOf's envelope).
+    ' The server's own text is for logs and never shown.
+    function refusal(result as Object) as Object
+        problem = ""
+        code = ""
+        waitSeconds = 0
+        if util.isObject(result.error)
+            problem = util.text(result.error.problemType)
+            code = util.text(result.error.code)
+            if util.isNumber(result.error.retryAfterSeconds) then waitSeconds = result.error.retryAfterSeconds
+        end if
+        if problem = "tv_stream_limit_reached" then return streamLimit(code)
+        if problem = "tv_unsupported_source" then return unsupported("tv.live.refused.unsupported.body")
+        if problem = "tv_source_refused" then return unsupported("error.tv_source_refused")
+        if problem = "tv_stream_stopped" then return ending("stopped_by_admin")
+        if problem = "dependency_unavailable"
+            if code = "repeating_clip" then return ending(code)
+            return message(KIND_CHANNEL, "tv.live.refused.unavailable.title", "tv.live.refused.unavailable.body", true, waitSeconds)
+        end if
+        if problem = "capability_unsupported" or result.status = 501 then return message(KIND_FINAL, "tv.unavailable.title", "tv.unavailable.body")
+        if result.status = 404 then return message(KIND_FINAL, "tv.player.channelGone.title", "tv.player.channelGone.body")
+        ' No answer, a server restarting behind its proxy, a rate limit, or
+        ' an installation the server wants read again.
+        if result.status = 0 or result.status >= 500 or result.status = 429 or problem = "installation_changed" then return message(KIND_CONNECTION, "tv.live.reconnecting", "", true, waitSeconds)
+        return failed()
+    end function
+
+    function streamLimit(code as String) as Object
+        if code = "conversion_off" then return unsupported("tv.live.refused.limit.conversion_off")
+        if not util.contains(["source", "server", "account", "conversion_limit"], code) then code = "unknown"
+        return message(KIND_LIMIT, "tv.live.refused.limit.title", "tv.live.refused.limit." + code)
+    end function
+
+    function unsupported(body as String) as Object
+        return message(KIND_FINAL, "tv.live.refused.unsupported.title", body)
+    end function
+
+    function failed() as Object
+        return message(KIND_FINAL, "tv.live.refused.error.title", "tv.live.refused.error.body")
+    end function
+
+    ' What follows a session that ended for reason (end_reason). Only an
+    ' interruption starts again by itself; a reason this client does not
+    ' know never does.
+    function ending(reason as String) as Object
+        if util.contains(["expired", "ingest_ended", "upstream_lost", "server_stopping"], reason) then return message(KIND_CHANNEL, "tv.live.refused.unavailable.title", "tv.live.refused.unavailable.body", true)
+        if reason = "unsupported_source" then return unsupported("tv.live.refused.unsupported.body")
+        if reason = "repeating_clip" then return message(KIND_FINAL, "tv.live.refused.repeatingClip.title", "tv.live.ended.repeatingClip")
+        if reason = "refused" then return failed()
+        body = "tv.live.ended.stopped"
+        if reason = "stopped_by_admin"
+            body = "tv.live.ended.stoppedByAdmin"
+        else if reason = "access_changed"
+            body = "tv.live.ended.access"
+        else if reason = "replaced"
+            body = "tv.live.ended.replaced"
+        else if reason = "signed_out" or reason = "profile_changed"
+            body = "tv.live.ended.signedOut"
+        end if
+        return message(KIND_FINAL, "tv.live.ended.title", body)
+    end function
+
+    ' After GIVE_UP_MS of trouble of a kind.
+    function gaveUp(kind as String) as Object
+        if kind = KIND_CONNECTION then return message(KIND_FINAL, "tv.live.refused.unreachable.title", "tv.live.refused.unreachable.gaveUp")
+        return message(KIND_FINAL, "tv.live.refused.unavailable.title", "tv.live.refused.unavailable.gaveUp")
+    end function
+
+    ' ---- Rewind
+
+    ' Room kept from the oldest moment, which the channel drops first.
+    const WINDOW_MARGIN_SECONDS = 5
+
+    ' Where Roku may seek in a rolling playlist: { first, last } in its
+    ' positions. duration is the playlist's end; edgeDelay how far behind it
+    ' Roku plays live, once known; window the session's rewind in seconds.
+    function seekWindow(duration as Double, window as Integer, edgeDelay as Dynamic) as Object
+        last = duration
+        if util.isNumber(edgeDelay) then last = last - edgeDelay
+        first = duration - window + WINDOW_MARGIN_SECONDS
+        if first < 0 then first = 0
+        if last < first then last = first
+        return { first: first, last: last }
+    end function
+
+    function clampSeek(target as Double, limits as Object) as Double
+        if target > limits.last then return limits.last
+        if target < limits.first then return limits.first
+        return target
+    end function
+
+    ' "-0:40": how far behind live a chosen moment is, "" at live.
+    function behindText(seconds as Double) as String
+        whole = Int(seconds + 0.5)
+        if whole <= 0 then return ""
+        rest = (whole mod 60).ToStr()
+        if Len(rest) = 1 then rest = "0" + rest
+        return "-" + (whole \ 60).ToStr() + ":" + rest
+    end function
+
+    ' ---- Up and Down
+
+    ' Channels read at a time around a walk, and how close to the end of what
+    ' is known the next page is asked for: about a second of a held key.
+    const WALK_PAGE = 25
+    const WALK_AHEAD = 10
+
+    ' A walk through the lineup from channelId, begun with a page of it (tv.map's
+    ' tvChannels body): { from, base, total, known, revision, without, gap }.
+    ' base is the place of the channel from, and known the channels by place,
+    ' as text, of the lineup at revision, which is total channels long. The
+    ' walk leaves out the channel without ("" for none), whose place is gap
+    ' once it is known. Invalid when the page does not have channelId, unless
+    ' it is outside the lineup, as one the profile hid: base is then -1.
+    function newWalk(page as Object, channelId as String, outside = false as Boolean) as Dynamic
+        walk = { from: channelId, base: -1, total: 0, known: {}, revision: page.revision, without: "", gap: -1 }
+        learn(walk, page)
+        if walk.base < 0 and not outside then return invalid
+        return walk
+    end function
+
+    ' The same lineup walked from another channel. Invalid when channelId is
+    ' not among the channels known, unless it is outside the lineup.
+    function moved(walk as Dynamic, channelId as String, without = "" as String, outside = false as Boolean) as Dynamic
+        if not util.isObject(walk) then return invalid
+        if walk.from = channelId and walk.without = without then return walk
+        out = { from: channelId, base: -1, total: walk.total, known: walk.known, revision: walk.revision, without: without, gap: -1 }
+        for each at in walk.known
+            id = walk.known[at].id
+            if id = channelId then out.base = at.ToInt()
+            if id = without then out.gap = at.ToInt()
+        end for
+        if out.base < 0 and not outside then return invalid
+        return out
+    end function
+
+    ' Adds a page. False when it says nothing new.
+    function learn(walk as Object, page as Object) as Boolean
+        total = walk.total
+        count = walk.known.Count()
+        ' The lineup can get shorter or longer meanwhile.
+        walk.total = page.position.total
+        for i = 0 to page.channels.Count() - 1
+            id = page.channels[i].id
+            at = page.position.offset + i
+            walk.known[at.ToStr()] = page.channels[i]
+            if id = walk.from then walk.base = at
+            if id = walk.without then walk.gap = at
+        end for
+        return walk.known.Count() > count or walk.total <> total
+    end function
+
+    ' The channel channelId, or invalid when it is not among those known.
+    function channelOf(walk as Object, channelId as String) as Dynamic
+        for each at in walk.known
+            if walk.known[at].id = channelId then return walk.known[at]
+        end for
+        return invalid
+    end function
+
+    ' Whether the lineup has a channel other than the one walked from.
+    function canStep(walk as Object) as Boolean
+        return walk.total > 1 or (walk.total = 1 and walk.base < 0)
+    end function
+
+    ' The place steps from where the walk began. Both ends of the lineup join.
+    ' A channel outside it is between them.
+    function place(walk as Object, steps as Integer) as Integer
+        at = walk.base
+        total = walk.total
+        if walk.gap >= 0
+            ' Counted as if the lineup did not have that channel.
+            if at > walk.gap then at = at - 1
+            if total > 1 then total = total - 1
+        end if
+        if at < 0 and steps <= 0 then at = 0
+        at = at + steps
+        if total > 0
+            at = at mod total
+            if at < 0 then at = at + total
+        end if
+        if walk.gap >= 0 and at >= walk.gap then at = at + 1
+        return at
+    end function
+
+    ' The channel there, or invalid while its page has not been read.
+    function channelAt(walk as Object, steps as Integer) as Dynamic
+        return walk.known[place(walk, steps).ToStr()]
+    end function
+
+    ' Where to read next so that the names keep up with a walk that goes on
+    ' in direction (1 or -1): an offset, or invalid when enough is known.
+    function readAhead(walk as Object, steps as Integer, direction as Integer) as Dynamic
+        if walk.total < 1 then return invalid
+        for i = 0 to WALK_AHEAD
+            missing = place(walk, steps + i * direction)
+            if not walk.known.DoesExist(missing.ToStr())
+                if direction > 0 then return missing
+                if missing < WALK_PAGE then return 0
+                return missing - WALK_PAGE + 1
+            end if
+        end for
+        return invalid
+    end function
+
+    function recent(list as Object, previous as Object, current as String) as Object
+        out = []
+        if previous.id <> current then out.Push(previous)
+        for each channel in list
+            if channel.id <> previous.id and channel.id <> current and out.Count() < 7 then out.Push(channel)
+        end for
+        return out
+    end function
+end namespace

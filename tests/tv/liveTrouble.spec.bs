@@ -1,0 +1,294 @@
+import "pkg:/source/platform/topics.bs"
+import "pkg:/source/tests/helpers/liveScreen.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/util/i18n.bs"
+
+namespace tests
+    ' What the viewer sees, and what is asked of the server, when the server,
+    ' the source or Roku fails a live channel (docs/spec.md section 5.12).
+    @suite("live player trouble")
+    class TvLiveTroubleTests extends tests.TvLiveSuite
+        @describe("trouble")
+
+        @it("plays what is buffered while the server is away, says it is reconnecting once the picture stops, and goes on")
+        sub _()
+            node = m.playing()
+            beat = "/api/v2/tv/sessions/grant-c0/heartbeat"
+            node.callFunc("probePass", 15000)
+            for i = 1 to 4
+                tests.scene.fail(m.one(beat))
+                view = node.callFunc("probePass", 15000)
+                m.assertEqual([view.playing, view.failed, view.control], [true, false, "play"])
+                m.assertInvalid(view.hud.cover)
+            end for
+            node.callFunc("probeVideo", { state: "buffering" })
+            view = node.callFunc("probePass", 3000)
+            m.assertEqual(view.hud.cover.title, "Reconnecting to the channel")
+            m.assertFalse(view.failed)
+            tests.scene.answer(m.one(beat), m.session("c0", "ready"))
+            node.callFunc("probePass", 2000)
+            view = node.callFunc("probeVideo", { state: "playing" })
+            m.assertInvalid(view.hud.cover)
+        end sub
+
+        @it("tries again after 1, 2, 4, 8 and then every 15 seconds, and at once when the network is back")
+        sub _()
+            node = m.playing()
+            beat = "/api/v2/tv/sessions/grant-c0/heartbeat"
+            ' A picture that has long been there does not shorten the waits.
+            node.callFunc("probePass", 90000)
+            for each wait in [1000, 2000, 4000, 8000, 15000, 15000]
+                tests.scene.fail(m.one(beat))
+                node.callFunc("probePass", wait - 500)
+                m.assertEqual(m.waiting(beat).Count(), 0, "not before " + wait.ToStr() + " ms")
+                node.callFunc("probePass", 500)
+            end for
+            tests.scene.fail(m.one(beat))
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.NETWORK, up: true })
+            m.assertEqual(m.waiting(beat).Count(), 1)
+        end sub
+
+        @it("stops after ten minutes without a picture, blames the connection, and starts again on Try again")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeVideo", { state: "error" })
+            for i = 1 to 3
+                node.callFunc("probePass", 180000)
+                tests.scene.fail(m.one("/api/v2/tv/sessions/grant-c0"))
+            end for
+            m.assertFalse(node.callFunc("probeLive").failed)
+            view = node.callFunc("probePass", 61000)
+            m.assertTrue(view.failed)
+            m.assertEqual(view.hud.cover.title, "The server cannot be reached")
+            m.assertEqual([view.hud.buttons[0].text, view.hud.selected], ["Try again", "retry"])
+            sent = tests.scene.sent().Count()
+            node.callFunc("probePass", 60000)
+            m.assertEqual(tests.scene.sent().Count(), sent)
+            node.callFunc("pressKey", "OK")
+            m.assertInvalid(m.startOf("c0").request.body.replace_session_id)
+        end sub
+
+        @it("starts a new session by itself when the old one is gone, over the picture still buffered")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "server_stopping" }))
+            view = node.callFunc("probePass", 1000)
+            m.assertEqual([view.playing, view.control], [true, "play"])
+            fresh = m.session("c0", "ready", { id: "grant-new", master_url: "/api/v2/tv/live/s/new/master.m3u8" })
+            tests.scene.answer(m.startOf("c0"), fresh)
+            view = node.callFunc("probeLive")
+            m.assertEqual(view.control, "stop", "the old content stops before the new one is given")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-new"), fresh)
+            m.assertEqual(node.callFunc("probeLive").content.url, "https://media.example.com/api/v2/tv/live/s/new/master.m3u8")
+        end sub
+
+        @it("does not start again after an end that is final, and says why")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "stopped_by_admin" }))
+            view = node.callFunc("probePass", 60000)
+            m.assertEqual([view.failed, view.hud.cover.title, view.hud.cover.body], [true, "The channel stopped", "An administrator stopped this stream. You can tune in again."])
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session").Count(), 0)
+        end sub
+
+        @it("waits as long as a first start is told to, and says the channel is not answering")
+        sub _()
+            node = m.chosen()
+            m.refuseWith(m.startOf("c0"), 503, "dependency_unavailable", invalid, 20)
+            view = node.callFunc("probePass", 19000)
+            m.assertEqual([view.failed, view.hud.cover.title, view.hud.cover.body], [false, "The channel is not answering", "Trying again by itself in a moment."])
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session").Count(), 0)
+            node.callFunc("probePass", 1000)
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session").Count(), 1)
+        end sub
+
+        @it("asks again for a lost answer with the same attempt, and with a new one after a refusal")
+        sub _()
+            node = m.chosen()
+            first = m.startOf("c0")
+            tests.scene.fail(first)
+            node.callFunc("probePass", 1000)
+            second = m.startOf("c0")
+            m.assertEqual(second.request.body.attempt_id, first.request.body.attempt_id)
+            m.refuseWith(second, 503, "dependency_unavailable", invalid, 1)
+            node.callFunc("probePass", 2000)
+            m.assertNotEqual(m.startOf("c0").request.body.attempt_id, first.request.body.attempt_id)
+        end sub
+
+        @it("loads the stream again when Roku fails or only buffers, after asking the server")
+        sub _()
+            node = m.playing()
+            view = node.callFunc("probeVideo", { state: "error" })
+            m.assertEqual(view.hud.cover.title, "Reconnecting to the channel")
+            node.callFunc("probePass", 1000)
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ready"))
+            m.assertEqual(node.callFunc("probeLive").control, "play")
+            node.callFunc("probeVideo", { state: "buffering" })
+            m.assertEqual(node.callFunc("probePass", 31000).control, "stop")
+            node.callFunc("probePass", 2000)
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 1)
+        end sub
+
+        @it("stops a picture that only buffers before the session that replaces it loads")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeVideo", { state: "buffering" })
+            node.callFunc("probePass", 15000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "upstream_lost" }))
+            m.assertEqual(node.callFunc("probeLive").control, "stop")
+        end sub
+
+        @it("keeps to the wait the server asked for when Roku fails or the network returns meanwhile")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            m.refuseWith(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 503, "dependency_unavailable", invalid, 60)
+            node.callFunc("probeVideo", { state: "error" })
+            node.callFunc("probePass", 20000)
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.NETWORK, up: true })
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 0)
+            node.callFunc("probePass", 40000)
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 1)
+        end sub
+
+        ' c0 paused for so long that the server ended its session.
+        function asleep() as Object
+            node = m.playing()
+            node.callFunc("pressKey", "play")
+            node.callFunc("probeVideo", { state: "paused" })
+            node.callFunc("probePass", 15000)
+            beat = m.one("/api/v2/tv/sessions/grant-c0/heartbeat")
+            m.assertTrue(beat.request.body.is_paused)
+            m.refuse(beat, 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "expired" }))
+            return node
+        end function
+
+        @it("keeps the paused picture and asks for nothing until Play, which starts the channel at live and says so")
+        sub _()
+            node = m.asleep()
+            sent = tests.scene.sent().Count()
+            for i = 1 to 60
+                node.callFunc("probePass", 60000)
+            end for
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.NETWORK, up: true })
+            view = node.callFunc("probeLive")
+            m.assertEqual(tests.scene.sent().Count(), sent, "an hour of pause takes no stream")
+            m.assertEqual([view.control, view.failed, view.hud.buttons[0].icon], ["pause", false, "play"])
+            m.assertInvalid(view.hud.cover)
+            node.callFunc("pressKey", "play")
+            m.ready("c0")
+            m.assertEqual(node.callFunc("probeLive").hud.banner.title, "You were paused for longer than this channel keeps. Playing live again.")
+        end sub
+
+        @it("keeps the paused picture however the session ended, and says why only when Play is refused")
+        sub _()
+            for each reason in ["stopped_by_admin", "replaced", "unsupported_source"]
+                node = m.playing()
+                node.callFunc("pressKey", "play")
+                node.callFunc("probeVideo", { state: "paused" })
+                node.callFunc("probePass", 61000)
+                m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+                tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: reason }))
+                sent = tests.scene.sent().Count()
+                view = node.callFunc("probePass", 700000)
+                m.assertEqual([view.failed, view.control, view.hud.buttons[0].icon], [false, "pause", "play"], reason)
+                m.assertInvalid(view.hud.cover)
+                m.assertEqual(tests.scene.sent().Count(), sent)
+                node.callFunc("pressKey", "play")
+                m.refuseWith(m.startOf("c0"), 422, "tv_unsupported_source")
+                m.assertTrue(node.callFunc("probeLive").failed)
+            end for
+        end sub
+
+        @it("does not blame the length of a pause for a server that restarted")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeVideo", { state: "paused" })
+            node.callFunc("probePass", 15000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "server_stopping" }))
+            node.callFunc("pressKey", "play")
+            m.assertEqual(node.callFunc("probeLive").hud.banner.title, "The channel’s stream restarted, so it picks up at live.")
+            m.ready("c0")
+            m.assertEqual(node.callFunc("probeLive").control, "play")
+        end sub
+
+        @it("plays out what is buffered before it shows why the channel cannot come back")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "ingest_ended" }))
+            node.callFunc("probePass", 1000)
+            m.refuseWith(m.startOf("c0"), 409, "tv_stream_limit_reached", "conversion_limit")
+            view = node.callFunc("probePass", 20000)
+            m.assertEqual([view.playing, view.failed, view.control], [true, false, "play"])
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session").Count(), 0)
+            view = node.callFunc("probeVideo", { state: "buffering" })
+            m.assertEqual([view.failed, view.hud.cover.title], [true, "No stream is free"])
+        end sub
+
+        @it("stops Video when the buffer of a lost session ends in an error, before new content")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            m.refuse(m.one("/api/v2/tv/sessions/grant-c0/heartbeat"), 410, "tv_session_ended")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "upstream_lost" }))
+            view = node.callFunc("probeVideo", { state: "error" })
+            m.assertEqual([view.control, view.failed], ["stop", false])
+        end sub
+
+        @it("tries a slow start again although a read of it is still out")
+        sub _()
+            node = m.chosen()
+            tests.scene.answer(m.startOf("c0"), m.session("c0", "starting"))
+            node.callFunc("probePass", 1000)
+            read = m.one("/api/v2/tv/sessions/grant-c0")
+            node.callFunc("probePass", 46000)
+            m.assertEqual(m.released(), [], "the server may take 35 s")
+            node.callFunc("probePass", 4000)
+            tests.scene.answer(read, m.session("c0", "ended", { end_reason: "stopped" }))
+            m.assertFalse(node.callFunc("probePass", 2000).failed)
+            m.assertNotInvalid(m.startOf("c0"))
+        end sub
+
+        @it("asks for a start again, with the same attempt, when the network returns while it is out")
+        sub _()
+            node = m.chosen()
+            first = m.startOf("c0")
+            tests.scene.fail(first)
+            node.callFunc("probePass", 1000)
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.NETWORK, up: true })
+            starts = m.waiting("/api/v2/tv/channels/c0/session")
+            m.assertEqual([starts.Count(), starts[1].request.body.attempt_id], [2, first.request.body.attempt_id])
+            tests.scene.answer(starts[1], m.session("c0", "ready"))
+            tests.scene.answer(starts[0], m.session("c0", "ready"))
+            m.assertEqual(node.callFunc("probeLive").control, "play")
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 0, "the same session is not released")
+        end sub
+
+        @it("plays live again with Go to live after such a pause")
+        sub _()
+            node = m.asleep()
+            node.callFunc("probePress", "live")
+            m.ready("c0")
+            m.assertEqual(node.callFunc("probeLive").control, "play")
+        end sub
+
+        @it("starts as far behind live as the session says, else at Roku's own live point")
+        sub _()
+            node = m.chosen()
+            tests.scene.answer(m.startOf("c0"), m.session("c0", "ready", { live_offset_seconds: 24 }))
+            m.assertEqual(node.callFunc("probeLive").content.playStart, -24)
+            node = m.chosen()
+            m.ready("c0")
+            m.assertEqual(node.callFunc("probeLive").content.playStart, 86400)
+        end sub
+    end class
+end namespace

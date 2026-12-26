@@ -1,0 +1,212 @@
+import "pkg:/source/api/request.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+' The server's TV channel routes (/api/v2/tv, the server's docs/tv-api.md)
+' as requests for api.send, and what their answers mean. Pure. Every route
+' acts as the profile. The lists and the guide are compacted in ApiTask
+' (source/tv/map.bs), so the render thread never walks a raw page.
+namespace tv.api
+    const BASE = "/api/v2/tv"
+    ' The profile's time zone for the guide, and the channel this device
+    ' watched last (settings contract, manifest revision 39).
+    const TIMEZONE_KEY = "tv.timezone"
+    const LAST_CHANNEL_KEY = "tv.last_channel"
+    ' Channels per guide page. The server allows 50; 25 keeps a page's
+    ' parse and its hand-over to the render thread short on a low-end Roku.
+    const PAGE_LIMIT = 25
+
+    ' GET /tv/capabilities: the one TV route that answers while TV channels
+    ' are off. No map: the document is five members.
+    function capabilities() as Object
+        return { path: BASE + "/capabilities", auth: "profile" }
+    end function
+
+    ' Whether a capability document shows the Live TV entry: turned on, and
+    ' allowed for the acting profile.
+    function entryShown(body as Dynamic) as Boolean
+        return util.isObject(body) and util.text(body.state) = "available" and util.isTrue(body.allowed)
+    end function
+
+    ' GET /tv/channels: the profile's lineup in lineup order, with filter
+    ' { collectionId, favoritesOnly } (either may be left out).
+    function channels(filter = invalid as Dynamic) as Object
+        return { path: BASE + "/channels", query: filterQuery(filter), auth: "profile", map: { kind: "tvChannels" } }
+    end function
+
+    ' Read one station under the acting profile, including its current mode.
+    function station(channelId as String) as Object
+        return { path: BASE + "/channels/" + api.request.escape(channelId), auth: "profile" }
+    end function
+
+    ' GET /tv/collections; includeHidden adds the ones the profile hid
+    ' itself, for the Collections sheet.
+    function collections(includeHidden = false as Boolean) as Object
+        query = {}
+        if includeHidden then query.include_hidden = true
+        return { path: BASE + "/collections", query: query, auth: "profile", map: { kind: "tvCollections" } }
+    end function
+
+    ' GET /tv/groups: the groups the listed channels are in, by name, from
+    ' cursor ("" for the first page of at most 1000).
+    function groups(cursor = "" as String) as Object
+        query = {}
+        if cursor <> "" then query.cursor = cursor
+        return { path: BASE + "/groups", query: query, auth: "profile", map: { kind: "tvGroups" } }
+    end function
+
+    ' GET /tv/guide for one page: query is { start, end, cursor } in epoch
+    ' seconds with the cursor of the page before, or "" for the first.
+    ' With query.channelId it reads that one channel's row, listed or not;
+    ' the server refuses it together with a filter, so none is sent.
+    ' With query.summaries it asks for the programs' catalog summaries
+    ' (include=summary) with backdrops artWidth wide, for the hero; a
+    ' cursor belongs to the query, these members included, so every page of
+    ' one read is asked the same way.
+    function guidePage(query as Object, filter = invalid as Dynamic, lane = "interactive" as String) as Object
+        params = filterQuery(filter)
+        if util.text(query.channelId) <> "" then params = { channel_id: query.channelId }
+        if util.isNumber(query.offset) and query.offset > 0 and util.text(query.cursor) = "" then params.offset = query.offset
+        params.start = tv.time.formatSeconds(query.start)
+        params.end = tv.time.formatSeconds(query.end)
+        params.limit = PAGE_LIMIT
+        if util.text(query.cursor) <> "" then params.cursor = query.cursor
+        if util.isTrue(query.summaries)
+            params.include = "summary"
+            params.backdrop_width = artWidth(util.isTrue(query.lowTier))
+        end if
+        return { path: BASE + "/guide", query: params, auth: "profile", lane: lane, map: { kind: "tvGuide" } }
+    end function
+
+    ' ---- On now
+
+    ' Channels per window of the lineup or of On Now: the most the server
+    ' gives. The map step keeps about 600 bytes an item.
+    const ON_NOW_LIMIT = 100
+    ' The widths asked for a card's and the hero's 16:9 picture. The server
+    ' stores backdrops 300, 1280, 1920 and 2560 wide and serves the
+    ' narrowest at least as wide as asked (source/catalog/art.bs): a card
+    ' is 412 px, so 412 picks the 1280 px file, which a Poster decodes at
+    ' the card's size; the low tier asks for the 300 px file, a third of
+    ' the bytes, and stretches it.
+    const ART_WIDTH = 412
+    const ART_LOW_WIDTH = 300
+
+    function artWidth(lowTier as Boolean) as Integer
+        if lowTier then return ART_LOW_WIDTH
+        return ART_WIDTH
+    end function
+
+    ' GET /tv/on-now for a window of the listed channels: what each shows now
+    ' and next, under filter.
+    function onNow(filter = invalid as Dynamic, lowTier = false as Boolean) as Object
+        params = filterQuery(filter)
+        params.limit = ON_NOW_LIMIT
+        params.backdrop_width = artWidth(lowTier)
+        return { path: BASE + "/on-now", query: params, auth: "profile", map: { kind: "tvOnNow" } }
+    end function
+
+    ' The same for one channel, listed or not: what it shows now and next.
+    function onNowChannel(channelId as String) as Object
+        return { path: BASE + "/on-now", query: { channel_id: channelId }, auth: "profile", lane: "prefetch", map: { kind: "tvOnNow" } }
+    end function
+
+    ' GET /tv/programs/{id}: a program with media_item_id, the catalog item
+    ' its slot plays.
+    function program(programId as String) as Object
+        return { path: BASE + "/programs/" + api.request.escape(programId), auth: "profile" }
+    end function
+
+    ' POST /tv/channels/{id}/tune: what the profile gets on the channel now.
+    ' It takes no body and changes nothing, so asking twice is safe.
+    function tune(channelId as String) as Object
+        return { method: "POST", path: BASE + "/channels/" + api.request.escape(channelId) + "/tune", auth: "profile" }
+    end function
+
+    ' PUT or DELETE /tv/favorites/{id}. A channel's writes go one at a
+    ' time, a waiting one giving way to a newer one.
+    function favorite(channelId as String, on as Boolean) as Object
+        return { method: writeMethod(on), path: BASE + "/favorites/" + api.request.escape(channelId), auth: "profile", orderKey: "tv.favorite." + channelId }
+    end function
+
+    ' PUT or DELETE /tv/hidden-collections/{id}.
+    function hideCollection(collectionId as String, hidden as Boolean) as Object
+        return { method: writeMethod(hidden), path: BASE + "/hidden-collections/" + api.request.escape(collectionId), auth: "profile", orderKey: "tv.hidden." + collectionId }
+    end function
+
+    function writeMethod(on as Boolean) as String
+        if on then return "PUT"
+        return "DELETE"
+    end function
+
+    function filterQuery(filter as Dynamic) as Object
+        query = {}
+        if not util.isObject(filter) then return query
+        if util.text(filter.collectionId) <> "" then query.collection_id = filter.collectionId
+        if util.isTrue(filter.favoritesOnly) then query.favorites_only = true
+        if util.text(filter.group) <> "" then query.group = filter.group
+        if util.text(filter.q) <> "" then query.q = filter.q
+        return query
+    end function
+
+    ' ---- Settings
+
+    ' GET settings/values/effective for the two TV keys.
+    function settingsRequest() as Object
+        return { path: "/api/v2/settings/values/effective", query: { keys: [TIMEZONE_KEY, LAST_CHANNEL_KEY] }, auth: "profile" }
+    end function
+
+    ' { timezone: { value, source }, lastChannel } from that answer:
+    ' lastChannel is the stored channel ID, or "" for none. A failed answer
+    ' gives no time zone setting and no channel.
+    function settingsOf(body as Dynamic) as Object
+        out = { timezone: invalid, lastChannel: "" }
+        if not util.isObject(body) or type(body.items) <> "roArray" then return out
+        for each item in body.items
+            if util.isObject(item)
+                key = util.text(item.key)
+                if key = TIMEZONE_KEY and util.isString(item.value)
+                    out.timezone = { value: item.value, source: util.text(item.source) }
+                else if key = LAST_CHANNEL_KEY and util.isString(item.value)
+                    out.lastChannel = item.value
+                end if
+            end if
+        end for
+        return out
+    end function
+
+    ' PUT settings/values/tv.last_channel for this device.
+    function lastChannelWrite(channelId as String) as Object
+        return { method: "PUT", path: "/api/v2/settings/values/" + LAST_CHANNEL_KEY, query: { scope: "profile_device" }, body: { value: channelId }, auth: "profile", orderKey: "settings." + LAST_CHANNEL_KEY }
+    end function
+
+    ' ---- Answers
+
+    ' What a failed TV read or write means (api.resultOf's envelope):
+    '   "disabled"        409 capability_disabled: TV channels were turned off
+    '   "not_found"       404: the channel, collection, or program is not in
+    '                     the profile's lineup; withheld and missing are not
+    '                     told apart, and both mean "refresh the lineup"
+    '   "invalid_cursor"  400 invalid_cursor: the lineup changed under a
+    '                     guide read, which starts again
+    '   "cancelled"       the request was withdrawn; nothing to show
+    '   "error"           anything else: the server or the network
+    ' "" for a result that succeeded.
+    function failureOf(result as Dynamic) as String
+        if not util.isObject(result) then return "error"
+        if util.isTrue(result.ok) then return ""
+        problem = ""
+        kind = ""
+        if util.isObject(result.error)
+            problem = util.text(result.error.problemType)
+            kind = util.text(result.error.kind)
+        end if
+        if kind = "cancelled" then return "cancelled"
+        status = 0
+        if util.isNumber(result.status) then status = result.status
+        if status = 409 and problem = "capability_disabled" then return "disabled"
+        if status = 404 then return "not_found"
+        if status = 400 and problem = "invalid_cursor" then return "invalid_cursor"
+        return "error"
+    end function
+end namespace

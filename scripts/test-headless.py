@@ -57,16 +57,27 @@ SHARDS = [
     ("catalog", ["catalog", "views/detailPersonalBack.spec.bs", "views/detailExtras.spec.bs", "views/detailBoxSet.spec.bs"]),
     ("playback", ["playback"]),
     ("player-captions", ["player/captions.spec.bs"]),
+    # One process for both halves of the caption specs sat at its heap limit.
+    ("player-caption-selection", ["player/captionSelection.spec.bs"]),
     ("detail-personal", ["views/detailPersonal.spec.bs"]),
     # The sidecar specs outgrew a shard shared with api and dev once the
     # sidecar lanes and retries arrived.
     ("player-sidecars", ["player/captionSidecars.spec.bs"]),
     ("player-caption-switching", ["player/captionSwitching.spec.bs"]),
     ("core", ["api", "deeplink", "dev", "memory", "nav", "platform"]),
-    ("detail", ["views/detailScreen.spec.bs", "onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
-    ("detail-tracks", ["views/detailTracks.spec.bs", "auth"]),
-    # The remote receiver probes and player prompts share their own heap.
-    ("control", ["control", "player/remote.spec.bs"]),
+    ("detail", ["views/detailScreen.spec.bs"]),
+    # The small specs ran out of heap after the detail page's, with Live TV's
+    # texts and the settings pages in one package.
+    ("basics", ["onboarding", "storage", "theme", "util", "diagnostics", "smoke.spec.bs"]),
+    # Keeping the detail views alive through the account tests exceeds the heap.
+    ("detail-tracks", ["views/detailTracks.spec.bs"]),
+    ("auth", ["auth"]),
+    # Socket and pairing probes need a separate heap with the TV catalog, and
+    # so do the player's phone and device specs.
+    ("control", ["control"]),
+    ("player-phone", ["player/remote.spec.bs"]),
+    # The combined catalog puts the views shard over its heap limit.
+    ("view-components", ["views/components.spec.bs"]),
     # The pairing screens and dialogs push the views shard over its heap limit.
     ("views-accounts", ["views/accountsScreen.spec.bs", "views/firstRun.spec.bs",
                         "views/serversScreen.spec.bs", "views/signInNearbyHint.spec.bs"]),
@@ -95,7 +106,18 @@ SHARDS = [
     # The audio track spec builds a player too, so it joins this shard rather
     # than the player shard at its heap limit.
     ("player-remote", ["player/shuffle.spec.bs", "player/voice.spec.bs", "player/audioTrack.spec.bs"]),
+    # The Live TV strings tipped the sidecar and player shards over their
+    # heap, so the sidecar switches and the server-ended specs run on their
+    # own; the channel player's specs build players of their own too.
+    ("player-ended", ["player/serverEnded.spec.bs"]),
+    ("player-channel", ["player/channel.spec.bs"]),
+    ("player-channel-next", ["player/channelNext.spec.bs"]),
+    # The headless runner retains each channel player until the shard exits.
+    ("player-lineup", ["player/channelLineup.spec.bs"]),
+    ("player-steps", ["player/channelSteps.spec.bs"]),
+    ("player-programs", ["player/channelProgramChange.spec.bs", "player/filmBack.spec.bs"]),
     ("screens", ["library", "people", "personal", "search", "calendar"]),
+    # With the screens above, the settings specs sat at the heap limit.
     ("settings", ["settings"]),
     # Home's screens and the row page outgrew the screens shard's heap on CI.
     ("home", ["home"]),
@@ -103,6 +125,28 @@ SHARDS = [
     ("requests", ["requests"]),
     # Watch Party's room logic (source/watchparty/) and its room Task.
     ("watchparty", ["watchparty"]),
+    # TV channels' pure logic (source/tv/).
+    ("tv", ["tv"]),
+    # The runner retains the Live TV screens until the process exits.
+    # Keep initial loads and paging apart from actions and refreshes.
+    ("tv-guide", ["tv/guideScreen.spec.bs"]),
+    ("tv-guide-actions", ["tv/guideActions.spec.bs"]),
+    ("tv-on-now", ["tv/onNowScreen.spec.bs"]),
+    ("tv-on-now-refresh", ["tv/onNowRefresh.spec.bs"]),
+    # The live player, held keys and what the lists show open a page per case.
+    ("tv-live", ["tv/liveSession.spec.bs"]),
+    ("tv-live-trouble", ["tv/liveTrouble.spec.bs"]),
+    ("tv-live-pause", ["tv/livePause.spec.bs"]),
+    ("tv-live-offline", ["tv/liveOffline.spec.bs"]),
+    ("tv-live-controls", ["tv/liveControls.spec.bs"]),
+    ("tv-opening", ["tv/opening.spec.bs"]),
+    ("tv-marks", ["tv/marks.spec.bs"]),
+    ("tv-search", ["tv/searchPartial.spec.bs"]),
+    ("tv-live-changes", ["tv/liveChanges.spec.bs"]),
+    ("tv-live-uneven", ["tv/liveUneven.spec.bs"]),
+    ("tv-live-stall", ["tv/liveStall.spec.bs"]),
+    ("tv-live-steps", ["tv/liveSteps.spec.bs"]),
+    ("tv-lists", ["tv/keyRepeat.spec.bs", "tv/listing.spec.bs"]),
 ]
 
 

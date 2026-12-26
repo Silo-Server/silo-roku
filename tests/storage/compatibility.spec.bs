@@ -162,6 +162,184 @@ namespace tests
             end for
         end sub
 
+        @it("advertises the installation to SiloControl while requests use the paired device")
+        sub _()
+            loop = tests.sessions.create(storage.decode(storage.encode(tests.sessions.signedIn()), m.fixture()))
+            request = { requestId: "read", auth: "account", path: "/api/v2/profiles" }
+            headers = api.auth.coordinator.credentials(loop.session, request, loop.baseUrl + request.path).headers
+            m.assertEqual(headers["X-Silo-Device-Id"], "paired-device")
+            m.assertEqual(api.auth.coordinator.view(loop.session).deviceId, "device-1")
+        end sub
+
+        ' Leave only 32 bytes after the largest replacement fits.
+        function pendingRefresh() as Object
+            saved = storage.decode({}, m.fixture())
+            saved.accessToken = string(storage.MAX_TOKEN_BYTES, "a")
+            saved.refreshToken = string(storage.MAX_TOKEN_BYTES, "r")
+            saved.expiresAt = 2147483647
+            saved.refreshAt = 2147483647
+            spare = storage.ACCOUNTS_BUDGET_BYTES - storage.bytes(storage.encodeAccounts(saved, 2147483647))
+            saved.syncRaw = saved.syncRaw + string(spare - 32, " ")
+            saved.accessToken = "acc"
+            saved.refreshToken = "ref"
+            saved.refreshAt = 0
+            loop = tests.sessions.create(saved)
+            tests.sessions.send(loop, { requestId: "list", path: "/api/v2/profiles", auth: "account" })
+            tests.sessions.send(loop, { requestId: "media", session: "mediaHeaders", url: saved.origin + "/stream", generation: 0, refresh: true })
+            return loop
+        end function
+
+        sub checkRotation(loop as Object)
+            refresh = tests.sessions.runningId(loop, "/api/v2/auth/refresh")
+            tokens = { access_token: string(storage.MAX_TOKEN_BYTES, "b"), refresh_token: string(storage.MAX_TOKEN_BYTES, "s"), expires_in: 3600 }
+            tests.sessions.respond(loop, refresh, 200, tokens)
+            m.assertFalse(loop.accountsStore.dirty)
+            restored = storage.decode(loop.registry.durable, loop.accountsRegistry.durable)
+            m.assertTrue(restored.refreshToken = tokens.refresh_token and restored.accessToken = tokens.access_token)
+            m.assertTrue(restored.syncRaw = loop.session.saved.syncRaw)
+            m.assertEqual(restored.paired.device, "paired-device")
+        end sub
+
+        function crowdedAccounts(id as String) as Object
+            saved = storage.decode({}, m.fixture())
+            other = storage.newAccount(id, saved.origin, tests.sessions.NOW)
+            other.accessToken = "second"
+            other.refreshToken = "second-refresh"
+            other.profileId = "old"
+            saved.accounts.Push(other)
+            spare = storage.ACCOUNTS_BUDGET_BYTES - storage.bytes(storage.encodeAccounts(saved, 2147483647))
+            saved.syncRaw = saved.syncRaw + string(spare - 16, " ")
+            return tests.sessions.create(saved)
+        end function
+
+        @it("refuses a profile that would displace a saved session before switching accounts")
+        sub _()
+            loop = m.crowdedAccounts("2")
+            writes = loop.persisted.Count()
+            tests.sessions.send(loop, { requestId: "large", session: "useAccount", accountId: "2", profileId: string(storage.MAX_ID_BYTES, "p") })
+            m.assertFalse(loop.delivered.large.ok)
+            m.assertEqual(loop.delivered.large.error.kind, "limit_reached")
+            m.assertEqual(loop.session.saved.accountId, "1")
+            m.assertEqual(loop.session.saved.accounts[0].profileId, "old")
+            m.assertEqual(loop.persisted.Count(), writes)
+
+            tests.sessions.send(loop, { requestId: "small", session: "useAccount", accountId: "2", profileId: "new" })
+            m.assertTrue(loop.delivered.small.ok)
+            restored = storage.load(loop.registry, loop.accountsRegistry)
+            m.assertEqual([restored.accountId, restored.profileId], ["2", "new"])
+            m.assertEqual(restored.accounts[0].refreshToken, "ref")
+            m.assertTrue(restored.syncRaw = loop.session.saved.syncRaw)
+        end sub
+
+        @it("counts the new selection when a longer account ID uses the remaining space")
+        sub _()
+            id = string(36, "b")
+            loop = m.crowdedAccounts(id)
+            tests.sessions.send(loop, { requestId: "switch", session: "useAccount", accountId: id })
+            m.assertFalse(loop.delivered.switch.ok)
+            m.assertEqual(loop.delivered.switch.error.kind, "limit_reached")
+            m.assertEqual(loop.session.saved.accountId, "1")
+        end sub
+
+        @it("keeps room for rotation when a larger profile list arrives")
+        sub _()
+            loop = m.pendingRefresh()
+            loop.session.profile = { id: "kid", name: "Child", hasPin: true }
+            tests.sessions.respond(loop, "list", 200, { items: [{ id: "kid", name: string(120, "n"), sync_id: "shared", is_child: true }] })
+            m.assertTrue(loop.delivered.list.ok)
+            m.checkRotation(loop)
+            m.assertEqual(loop.session.saved.profiles[0].syncId, "shared")
+            view = api.auth.coordinator.view(loop.session)
+            m.assertTrue(view.profile.isChild)
+            m.assertEqual(view.accounts[0].profiles[0].name, string(120, "n"))
+        end sub
+
+        @it("keeps room for rotation during server renames and accepts a rename that fits")
+        sub _()
+            loop = m.pendingRefresh()
+            tests.sessions.send(loop, { requestId: "small", session: "renameServer", origin: loop.baseUrl, label: "TV" })
+            m.assertTrue(loop.delivered.small.ok)
+            tests.sessions.send(loop, { requestId: "large", session: "renameServer", origin: loop.baseUrl, label: string(120, "L") })
+            m.checkRotation(loop)
+            m.assertFalse(loop.delivered.large.ok)
+            m.assertEqual(loop.delivered.large.error.kind, "limit_reached")
+            m.assertEqual(loop.session.saved.serverLabel, "TV")
+        end sub
+
+        @it("keeps rotated tokens writable after a failed flush until the retry succeeds")
+        sub _()
+            loop = m.pendingRefresh()
+            tests.sessions.send(loop, { requestId: "small", session: "renameServer", origin: loop.baseUrl, label: "TV" })
+            loop.accountsRegistry.flushResult = false
+            refresh = tests.sessions.runningId(loop, "/api/v2/auth/refresh")
+            tokens = { access_token: string(storage.MAX_TOKEN_BYTES, "b"), refresh_token: string(storage.MAX_TOKEN_BYTES, "s"), expires_in: 3600 }
+            tests.sessions.respond(loop, refresh, 200, tokens)
+            m.assertInvalid(loop.session.refreshing)
+            m.assertTrue(loop.accountsStore.dirty)
+            m.assertEqual(storage.decode(loop.registry.durable, loop.accountsRegistry.durable).refreshToken, "ref")
+
+            tests.sessions.send(loop, { requestId: "large", session: "renameServer", origin: loop.baseUrl, label: string(120, "L") })
+            loop.accountsRegistry.flushResult = true
+            tests.sessions.tick(loop, loop.accountsStore.delay)
+            m.assertFalse(loop.accountsStore.dirty)
+            m.assertFalse(loop.delivered.large.ok)
+            m.assertEqual(loop.delivered.large.error.kind, "limit_reached")
+            restored = storage.decode(loop.registry.durable, loop.accountsRegistry.durable)
+            m.assertTrue(restored.accessToken = tokens.access_token and restored.refreshToken = tokens.refresh_token)
+            m.assertEqual(restored.serverLabel, "TV")
+            m.assertTrue(restored.syncRaw = loop.session.saved.syncRaw)
+            m.assertEqual(restored.paired.device, "paired-device")
+
+            tests.sessions.send(loop, { requestId: "clear", session: "renameServer", origin: loop.baseUrl, label: "" })
+            m.assertTrue(loop.delivered.clear.ok)
+            m.assertEqual(storage.decode(loop.registry.durable, loop.accountsRegistry.durable).serverLabel, "")
+        end sub
+
+        @it("keeps room for rotation when branding names a server")
+        sub _()
+            loop = m.pendingRefresh()
+            tests.sessions.send(loop, { requestId: "brand", session: "nameServer", origin: loop.baseUrl, name: string(120, "N") })
+            m.checkRotation(loop)
+            m.assertFalse(loop.delivered.brand.ok)
+        end sub
+
+        @it("refuses an approval before changing rows if its recovery data would exceed the budget")
+        sub _()
+            before = m.fixture()
+            before.sync = before.sync + string(storage.ACCOUNTS_BUDGET_BYTES - storage.bytes(before) - 16, " ")
+            section = tests.registry.section(before)
+            after = {}
+            after.Append(before)
+            row = ParseJson(before["a.1"])
+            row.access_token = "new"
+            after["a.1"] = FormatJson(row)
+            m.assertTrue(storage.bytes(after) <= storage.ACCOUNTS_BUDGET_BYTES)
+            m.assertFalse(storage.saveApproval(storage.writer(section, storage.ALL_KEYS), after, 0))
+            m.assertEqual(section.writes, 0)
+            m.assertEqual(section.data, before)
+        end sub
+
+        @it("restores the whole cache before a platform flush and retries cleanly")
+        sub _()
+            for each failure in ["write", "delete", "flush"]
+                before = { first: "old", last: "keep", obsolete: "remove" }
+                after = { first: "new", last: "changed", added: "create" }
+                section = tests.registry.section(before)
+                store = storage.writer(section, storage.ALL_KEYS)
+                if failure = "write" then section.failKey = "last"
+                section.deleteResult = failure <> "delete"
+                section.flushResult = failure <> "flush"
+                m.assertFalse(storage.save(store, after, 0))
+                section.flushResult = true
+                section.Flush()
+                m.assertEqual(section.durable, before, failure)
+                section.failKey = invalid
+                section.deleteResult = true
+                m.assertTrue(storage.save(store, after, storage.RETRY_MS))
+                m.assertEqual(section.durable, after)
+            end for
+        end sub
+
         @it("declines a login that would push a saved pairing out of the registry")
         sub _()
             saved = storage.decode({}, m.fixture())

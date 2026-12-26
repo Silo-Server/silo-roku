@@ -1,0 +1,327 @@
+import "pkg:/source/tests/helpers/liveScreen.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+
+namespace tests
+    ' Changing channel in the live player, and its remote (docs/spec.md
+    ' section 5.12).
+    @suite("live player channels and remote")
+    class TvLiveSessionTests extends tests.TvLiveSuite
+        @describe("changing channel")
+
+        @it("sends a new pick at once, keeps the playing session alive for it, and releases a start that comes late")
+        sub _()
+            node = m.playing()
+            m.switchTo("c1")
+            first = m.startOf("c1")
+            m.assertEqual(first.request.body.replace_session_id, "grant-c0")
+            m.switchTo("c2")
+            second = m.startOf("c2")
+            m.assertEqual(second.request.body.replace_session_id, "grant-c0")
+            tests.scene.answer(second, m.session("c2", "starting"))
+            node.callFunc("probePass", 15000)
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0/heartbeat").Count(), 1)
+            tests.scene.answer(first, m.session("c1", "starting"))
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant-c1").request.method, "DELETE")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c2"), m.session("c2", "ready"))
+            view = node.callFunc("probeVideo", { state: "playing" })
+            m.assertEqual([view.channel, view.playing], ["c2", true])
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 0, "the server ends the one replaced")
+        end sub
+
+        @it("goes back to the channel that was playing when a change is refused, and says why")
+        sub _()
+            node = m.playing()
+            m.switchTo("c1")
+            m.refuseWith(m.startOf("c1"), 409, "tv_stream_limit_reached", "conversion_limit")
+            view = node.callFunc("probeLive")
+            m.assertEqual([view.channel, view.failed, view.hud.banner.title], ["c0", false, "Couldn’t switch to Channel c1"])
+            m.assertEqual(view.hud.banner.body, "This channel must be converted to play here, and your account or the server is at its limit. Stop a stream on another device, or try again later.")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ready"))
+            m.assertEqual(node.callFunc("probeLive").control, "play")
+        end sub
+
+        @it("treats a start refused after it began as one refused at once, and starts the old channel again if it had to close")
+        sub _()
+            node = m.playing()
+            m.switchTo("c1")
+            tests.scene.answer(m.startOf("c1"), m.session("c1", "starting"))
+            node.callFunc("probePass", 1000)
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c1"), m.session("c1", "ended", { end_reason: "upstream_lost", refusal: { type: "dependency_unavailable", retry_after_seconds: 5 } }))
+            view = node.callFunc("probeLive")
+            m.assertEqual([view.channel, view.hud.banner.body], ["c0", "The channel is not answering"])
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "replaced" }))
+            m.assertInvalid(m.startOf("c0").request.body.replace_session_id)
+            m.assertFalse(node.callFunc("probeLive").failed)
+        end sub
+
+        @it("shows a refusal in place of a picture when no other channel was playing")
+        sub _()
+            node = m.chosen()
+            m.refuseWith(m.startOf("c0"), 422, "tv_unsupported_source")
+            view = node.callFunc("probePass", 60000)
+            m.assertEqual([view.failed, view.hud.cover.title], [true, "This channel cannot be played"])
+            node = m.chosen()
+            m.refuseWith(m.startOf("c0"), 503, "dependency_unavailable", "repeating_clip", 300)
+            view = node.callFunc("probePass", 400000)
+            m.assertEqual([view.failed, view.hud.cover.title], [true, "The source isn’t sending this channel"])
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session").Count(), 0)
+        end sub
+
+        @it("counts quick presses of Up and tunes only the channel they reach, also while tuning")
+        sub _()
+            node = m.playing()
+            for i = 1 to 3
+                node.callFunc("pressKey", "up")
+            end for
+            page = m.one("/api/v2/tv/channels")
+            m.assertEqual(page.request.query.around, "c0")
+            tests.scene.answer(page, m.liveLineup())
+            m.assertEqual(node.callFunc("probeLive").hud.channel, "4 · Channel c3", "the target shows before it is tuned")
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c3/session").Count(), 0)
+            node.callFunc("probeSettle")
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c3/session").Count(), 1)
+            ' c3 is still opening: Up goes on from it.
+            node.callFunc("pressKey", "up")
+            m.assertEqual(m.waiting("/api/v2/tv/channels").Count(), 0, "its neighbours are known")
+            node.callFunc("probeSettle")
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c4/session").Count(), 1)
+        end sub
+
+        ' Up or Down, and the lineup read it needs.
+        function stepped(key as String) as Object
+            m.guide.callFunc("pressKey", key)
+            m.lineupRead()
+            return m.guide.callFunc("probeSettle")
+        end function
+
+        ' c0 plays again after c1 refused to.
+        function refusedOnce() as Object
+            node = m.playing()
+            m.stepped("up")
+            m.refuseWith(m.startOf("c1"), 422, "tv_unsupported_source")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ready"))
+            node.callFunc("probeVideo", { state: "playing" })
+            return node
+        end function
+
+        function starts(id as String) as Integer
+            return m.waiting("/api/v2/tv/channels/" + id + "/session").Count()
+        end function
+
+        @it("steps on past channels that refuse to play, in either direction")
+        sub _()
+            node = m.refusedOnce()
+            m.assertEqual(node.callFunc("probeLive").channel, "c0")
+            m.stepped("up")
+            m.refuseWith(m.startOf("c2"), 422, "tv_unsupported_source")
+            m.stepped("up")
+            m.assertEqual([m.starts("c1"), m.starts("c2"), m.starts("c3")], [0, 0, 1])
+            ' Down from the refused channel would land on the one that plays,
+            ' where nothing would happen: it goes one further.
+            m.refusedOnce()
+            m.stepped("channeldown")
+            m.assertEqual([m.starts("c0"), m.starts("c5")], [0, 1])
+            m.refusedOnce()
+            m.guide.callFunc("pressKey", "channeldown")
+            m.stepped("channeldown")
+            m.assertEqual([m.starts("c5"), m.starts("c4")], [0, 1])
+        end sub
+
+        @it("counts from the playing channel again after a minute, and after any other pick")
+        sub _()
+            node = m.refusedOnce()
+            ' Well short of the minute: the test's own seconds count too.
+            node.callFunc("probePass", 30000)
+            m.assertEqual(m.stepped("up").channel, "c2")
+            node = m.refusedOnce()
+            node.callFunc("probePass", 61000)
+            m.assertEqual(m.stepped("up").channel, "c1")
+            m.refusedOnce()
+            m.switchTo("c0")
+            m.assertEqual(m.stepped("up").channel, "c1")
+        end sub
+
+        @it("tunes nothing while Up is held, then the one channel it reached past the refused one")
+        sub _()
+            node = m.refusedOnce()
+            node.callFunc("probeHold", { key: "up", ticks: 0, released: false })
+            m.assertEqual(node.callFunc("probeSettle").channel, "c0", "still held")
+            node.callFunc("probeRepeat")
+            node.callFunc("probeRepeat")
+            node.callFunc("probeSettle")
+            m.assertEqual(node.callFunc("probeLive").hud.channel, "5 · Channel c4")
+            node.callFunc("probeRelease", "up")
+            m.assertEqual(node.callFunc("probeSettle").channel, "c4")
+            m.assertEqual([m.starts("c1"), m.starts("c2"), m.starts("c3"), m.starts("c4")], [0, 0, 0, 1])
+        end sub
+
+        @it("holds automatic speed tests off from the first start until the player closes")
+        sub _()
+            node = m.chosen()
+            m.assertEqual(m.top.callFunc("sceneLog").media, [true], "while it starts")
+            m.ready("c0")
+            m.switchTo("c1")
+            m.assertEqual(m.top.callFunc("sceneLog").media, [true], "a change of channel is no end")
+            node.callFunc("onHide")
+            node.callFunc("onRelease")
+            m.assertEqual(m.top.callFunc("sceneLog").media, [true, false])
+        end sub
+
+        @it("releases both sessions when the player closes during a change")
+        sub _()
+            node = m.playing()
+            m.switchTo("c1")
+            tests.scene.answer(m.startOf("c1"), m.session("c1", "starting"))
+            node.callFunc("onHide")
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant-c0").request.method, "DELETE")
+            m.assertEqual(m.one("/api/v2/tv/sessions/grant-c1").request.method, "DELETE")
+        end sub
+
+        @describe("the remote")
+
+        @it("shrinks to the preview on Back once a channel has played, also while it buffers")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeVideo", { state: "buffering" })
+            node.callFunc("pressKey", "back")
+            view = node.callFunc("probeLive")
+            m.assertEqual([view.open, view.docked], [true, true])
+            ' Before any picture there is nothing to shrink.
+            node = m.chosen()
+            node.callFunc("pressKey", "back")
+            m.assertFalse(node.callFunc("probeLive").open)
+        end sub
+
+        @it("comes back to the guide on the channel last chosen when the player closes")
+        sub _()
+            node = m.playing()
+            m.switchTo("c3")
+            m.ready("c3")
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c0")
+            node.callFunc("probePress", "close")
+            m.assertFalse(node.callFunc("probeLive").open)
+            m.assertEqual(node.callFunc("probeView").focusChannel, "c3")
+        end sub
+
+        @it("adds quick rewinds up into one seek and keeps it inside the window")
+        sub _()
+            node = m.playing()
+            for i = 1 to 3
+                node.callFunc("pressKey", "rewind")
+            end for
+            m.assertEqual(node.callFunc("probeLive").hud.offset, "-0:30")
+            m.assertEqual(node.callFunc("probeSettle").seek, 270#)
+            ' More presses while Roku still buffers go on from there.
+            node.callFunc("probeVideo", { state: "buffering" })
+            node.callFunc("pressKey", "replay")
+            m.assertEqual(node.callFunc("probeSettle").seek, 260#)
+            for i = 1 to 40
+                node.callFunc("pressKey", "rewind")
+            end for
+            m.assertEqual(node.callFunc("probeSettle").seek, 5#)
+            for i = 1 to 40
+                node.callFunc("pressKey", "fastforward")
+            end for
+            m.assertEqual(node.callFunc("probeSettle").seek, 300#)
+        end sub
+
+        @it("counts an uneven channel as live at the distance the server gave, through its bursts")
+        sub _()
+            node = m.chosen()
+            tests.scene.answer(m.startOf("c0"), m.session("c0", "ready", { live_offset_seconds: 32 }))
+            for each at in [[300, 268], [300, 286], [320, 287], [300, 262]]
+                view = node.callFunc("probeVideo", { state: "playing", duration: at[0], position: at[1] })
+                view = node.callFunc("probePass", 0)
+                m.assertTrue(view.hud.atEdge, FormatJson(at))
+            end for
+            ' Fast Forward has nowhere to go; after a rewind it stops where the
+            ' channel is played live, not at the end of the playlist.
+            node.callFunc("pressKey", "fastforward")
+            m.assertNotEqual(node.callFunc("probeSettle").seek, 300#)
+            node.callFunc("pressKey", "rewind")
+            m.assertEqual(node.callFunc("probeSettle").seek, 252#)
+            for i = 1 to 9
+                node.callFunc("pressKey", "fastforward")
+            end for
+            m.assertEqual(node.callFunc("probeSettle").seek, 268#)
+            ' Falling far behind it is still noticed.
+            node.callFunc("probeVideo", { state: "playing", duration: 400, position: 340 })
+            m.assertFalse(node.callFunc("probePass", 0).hud.atEdge)
+        end sub
+
+        @it("chooses nothing when a held key ends by its limit alone")
+        sub _()
+            node = m.playing()
+            before = node.callFunc("probeLive").seek
+            node.callFunc("probeHold", { key: "rewind", ticks: 5, released: false })
+            m.assertFalse(node.callFunc("probeHeldFor", 20000))
+            view = node.callFunc("probeSettle")
+            m.assertEqual([view.seek, view.hud.offset], [before, ""])
+            node.callFunc("probeHold", { key: "up", ticks: 1, released: false })
+            m.lineupRead()
+            m.assertEqual(node.callFunc("probeLive").hud.channel, "3 · Channel c2")
+            m.assertFalse(node.callFunc("probeHeldFor", 20000))
+            view = node.callFunc("probeSettle")
+            m.assertEqual([view.channel, view.hud.channel], ["c0", "1 · Channel c0"], "back where the viewer was")
+            node.callFunc("pressKey", "rewind")
+            m.assertEqual(node.callFunc("probeSettle").seek, 290#)
+        end sub
+
+        @it("sends one seek for a held Rewind, once it is released")
+        sub _()
+            node = m.playing()
+            node.callFunc("probeHold", { key: "rewind", ticks: 2, released: false })
+            before = node.callFunc("probeLive").seek
+            m.assertEqual(node.callFunc("probeSettle").seek, before)
+            node.callFunc("probeRelease", "rewind")
+            m.assertEqual(node.callFunc("probeSettle").seek, 270#)
+        end sub
+
+        @it("saves a channel as the last one five seconds into its picture, and not one left before that")
+        sub _()
+            node = m.playing()
+            m.settled()
+            path = "/api/v2/settings/values/tv.last_channel"
+            node.callFunc("probePass", 4000)
+            m.switchTo("c1")
+            node.callFunc("probePass", 4000)
+            m.assertEqual(m.waiting(path).Count(), 0, "c1 has shown nothing yet")
+            m.ready("c1")
+            node.callFunc("probeVideo", { state: "playing", duration: 300, position: 300 })
+            node.callFunc("probePass", 4000)
+            m.assertEqual(m.waiting(path).Count(), 0)
+            node.callFunc("probePass", 1500)
+            m.assertEqual(m.one(path).request.body.value, "c1")
+        end sub
+
+        @it("does not seek forward from live")
+        sub _()
+            node = m.playing()
+            before = node.callFunc("probeLive").seek
+            node.callFunc("pressKey", "fastforward")
+            m.assertEqual(node.callFunc("probeSettle").seek, before)
+        end sub
+
+        @it("offers Roku's caption modes on * and writes the one chosen")
+        sub _()
+            node = m.playing()
+            node.callFunc("pressKey", "options")
+            sheet = node.callFunc("probeView").sheet
+            m.assertEqual([sheet.title, sheet.selected, sheet.rows[1].key], ["Captions", "captions:Off", "captions:On"])
+            ' The guide behind the player would speak if it had focus even once.
+            port = CreateObject("roMessagePort")
+            node.findNode("grid").observeField("active", port)
+            node.callFunc("probeChoose", "captions:On")
+            m.assertInvalid(port.GetMessage())
+            m.assertEqual(node.callFunc("probeLive").captions, "On")
+            m.assertInvalid(node.callFunc("probeView").sheet)
+            ' A page that covered the guide closed the player under the sheet.
+            node.callFunc("pressKey", "options")
+            node.callFunc("onHide")
+            node.callFunc("onShow", { first: false, restore: invalid, refresh: false })
+            m.assertInvalid(node.callFunc("probeView").sheet)
+            node.callFunc("pressKey", "down")
+            m.assertEqual(node.callFunc("probeView").focusRow, 1)
+        end sub
+    end class
+end namespace

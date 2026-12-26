@@ -1,0 +1,373 @@
+import "pkg:/components/tv/channelWalk.bs"
+import "pkg:/source/platform/client.bs"
+import "pkg:/source/playback/captionModes.bs"
+import "pkg:/source/tv/live.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/repeat.bs"
+
+' The remote in the full-screen live player (docs/spec.md section 5.12),
+' with the meanings a scheduled channel gives the same keys: Up is the next
+' channel, Down and Left the channel list, Replay an instant replay, and *
+' the captions. Up works at any time, also while a channel opens or after
+' one failed.
+
+' How far one press of Rewind, Fast Forward or Replay moves, and how long
+' presses are collected before Video seeks once to where they add up to.
+const SKIP_SECONDS = 10
+const SEEK_SETTLE_SECONDS = 0.4
+
+function surfKey(key as String, press as Boolean) as Boolean
+    if not press or m.drawer <> invalid then return true
+    s = m.stream
+    s.hideAt = tv.time.wallMs() + 4000
+    if surfRepeated(key)
+        keyRepeatArm(key, m.hud)
+    else if key = "down" or (key = "left" and not s.show)
+        openLiveDrawer()
+        return true
+    else if key = "back"
+        if s.failed or not s.played
+            closeLive()
+        else
+            dockLive(false)
+        end if
+        return true
+    else if key = "options"
+        openCaptions()
+        return true
+    else if key = "play"
+        if s.failed then surfWatch(s.channel) else livePause()
+    else if not s.show
+        s.selected = "guide"
+        s.show = true
+    else if key = "left" or key = "right"
+        moveLiveButton(key)
+    else if key = "OK"
+        if pressLiveButton() then return true
+    end if
+    showLiveHud()
+    return true
+end function
+
+' The keys that go on while they are held. True when key is one of them.
+function surfRepeated(key as String) as Boolean
+    if key = "up" or key = "channelup"
+        liveStep(1)
+    else if key = "channeldown"
+        liveStep(-1)
+    else if key = "rewind" or key = "replay"
+        liveSkip(-SKIP_SECONDS)
+    else if key = "fastforward"
+        liveSkip(SKIP_SECONDS)
+    else
+        return false
+    end if
+    return true
+end function
+
+sub moveLiveButton(key as String)
+    s = m.stream
+    for i = 0 to s.buttons.Count() - 1
+        if s.buttons[i].key = s.selected
+            if key = "left" and i > 0 then s.selected = s.buttons[i - 1].key
+            if key = "right" and i + 1 < s.buttons.Count() then s.selected = s.buttons[i + 1].key
+            exit for
+        end if
+    end for
+end sub
+
+' OK on the selected button. True when something else took the screen.
+function pressLiveButton() as Boolean
+    s = m.stream
+    button = s.selected
+    if button = "guide"
+        dockLive(true)
+    else if button = "channels"
+        openLiveDrawer()
+    else if button = "retry"
+        surfWatch(s.channel)
+    else if button = "recent"
+        rows = []
+        for each channel in m.recent
+            rows.Push({ key: "recent:" + channel.id, title: tv.player.channelLabel(channel) })
+        end for
+        openSheet("recent", { right: true, title: i18n.text("menu.history"), rows: rows })
+    else if button = "close"
+        closeLive()
+    else
+        if button = "channelDown" then liveStep(-1)
+        if button = "channelUp" then liveStep(1)
+        if button = "pause" then livePause()
+        if button = "live" then goLive()
+        return false
+    end if
+    return true
+end function
+
+' The list comes back on the channel last chosen here (dockLive).
+sub closeLive()
+    if m.stream.changed then dockLive(false)
+    surfStop()
+    drawAll()
+    shellFocusContent()
+end sub
+
+' Pause and Play. A press counts at once, whatever Video has yet to report.
+sub livePause()
+    s = m.stream
+    s.show = true
+    if s.asleep
+        wakeLive()
+        return
+    end if
+    if not s.shift or not s.seen then return
+    s.selected = "pause"
+    if s.paused
+        s.paused = false
+        s.resumePaused = false
+        s.resumed = true
+        if s.playing then m.liveVideo.control = "resume"
+        return
+    end if
+    if bringingBack()
+        if s.loaded or s.tail then m.liveVideo.control = "pause"
+        sleepLive("")
+        return
+    end if
+    endStall()
+    s.paused = true
+    ' A rewind can still buffer: its picture stops as soon as it is there.
+    s.resumePaused = not s.playing
+    if s.playing then m.liveVideo.control = "pause"
+end sub
+
+' Play after a pause without a session behind it: the channel starts again,
+' at live, and says why.
+sub wakeLive()
+    s = m.stream
+    key = "tv.live.restarted"
+    if s.sleptFor = "expired" then key = "tv.live.pausedTooLong"
+    s.banner = { title: i18n.text(key), body: "", until: tv.time.wallMs() + BANNER_MS }
+    reloadLive()
+end sub
+
+sub goLive()
+    m.stream.selected = "pause"
+    reloadLive()
+end sub
+
+' Stops Video and loads the session's playlist again after a read. The
+' short gap is planned, so it is no trouble to report.
+sub reloadLive()
+    s = m.stream
+    endStall()
+    s.asleep = false
+    s.final = invalid
+    s.loaded = false
+    s.tail = false
+    s.playing = false
+    s.paused = false
+    s.resumePaused = false
+    s.behind = false
+    s.wentBack = false
+    s.moving = true
+    s.darkAt = tv.time.wallMs()
+    s.due = 0#
+    m.liveVideo.control = "stop"
+    onLiveTimer()
+end sub
+
+' ---- Rewind
+
+' Presses add up into one seek, kept inside what the channel holds. While it
+' plays from its buffer Roku reads no playlist, and its end stays behind
+' (liveAhead). Roku can seek only to the end it knows (reach), so a step past
+' that goes to live, which loads the channel again, and in a pause stops there.
+sub liveSkip(seconds as Integer)
+    s = m.stream
+    s.show = true
+    if not s.shift or not s.seen or not s.loaded or (seconds > 0 and not s.behind and s.seek = invalid) then return
+    limits = tv.live.seekWindow(m.liveVideo.duration, s.window, liveDistance())
+    ahead = liveAhead()
+    from = m.liveVideo.position
+    ' The playlist of an uneven source can be short of its next burst. Fast
+    ' Forward never goes back from where the picture is.
+    if from > limits.last then limits.last = from
+    reach = limits.last
+    limits.first = limits.first + ahead
+    if limits.first > reach then limits.first = reach
+    limits.last = reach + ahead
+    if s.seek <> invalid
+        from = s.seek.target
+        if s.seek.last > limits.last then limits.last = s.seek.last
+    end if
+    target = tv.live.clampSeek(from + seconds, limits)
+    if ahead > 0 and target > reach
+        target = reach
+        if seconds > 0 and not s.paused then target = limits.last
+    end if
+    endStall()
+    s.seek = { target: target, last: limits.last, toLive: ahead > 0 and target > reach, sent: false }
+    m.seekTimer.control = "stop"
+    m.seekTimer.control = "start"
+end sub
+
+sub onLiveSeek()
+    s = m.stream
+    if s = invalid or s.seek = invalid or s.seek.sent or not s.loaded then return
+    if stillHeld(m.seekTimer) then return
+    if m.keyRepeat.lost
+        s.seek = invalid
+        showLiveHud()
+        return
+    end if
+    if s.seek.toLive
+        s.seek = invalid
+        reloadLive()
+        return
+    end if
+    s.seek.sent = true
+    s.moving = true
+    s.rewindFrom = m.liveVideo.position
+    if s.seek.target < s.rewindFrom
+        s.behind = true
+        s.wentBack = true
+    else if s.seek.target >= s.seek.last and not s.paused
+        ' To live. The next position tells whether it got there, as after a
+        ' load (followEdge), and how near that is: once a playlist holds more,
+        ' Roku stays further from its end than at a fresh start.
+        s.wentBack = false
+        s.nearest = invalid
+    end if
+    m.liveVideo.seek = s.seek.target
+    showLiveHud()
+end sub
+
+' While the key is still held, nothing is chosen yet: timer runs again.
+function stillHeld(timer as Object) as Boolean
+    if m.keyRepeat.key = "" then return false
+    timer.control = "start"
+    return true
+end function
+
+function seekText() as String
+    seek = m.stream.seek
+    if seek = invalid then return ""
+    return tv.live.behindText(seek.last - seek.target)
+end function
+
+' ---- Up and Down
+
+' Counts the presses, and tunes the channel they add up to once they stop
+' (components/tv/channelWalk.bs). m.stream.zap is there meanwhile; settled
+' says that the presses have stopped.
+sub liveStep(delta as Integer)
+    s = m.stream
+    s.show = true
+    if s.zap = invalid
+        s.zap = {}
+        if s.refused <> invalid and tv.time.wallMs() < s.refused.until
+            ' On from a channel that just refused to play: from the one
+            ' playing again, Up would only ever reach the refused one. A step
+            ' onto the one playing would do nothing, so it is left out.
+            playing = s.channel.id
+            if s.failed then playing = ""
+            walkBegin(s.refused.channel, playing)
+        else
+            walkBegin(s.channel)
+        end if
+    end if
+    s.zap.settled = false
+    walkMove(delta)
+    m.stepTimer.control = "stop"
+    m.stepTimer.control = "start"
+end sub
+
+sub onStepSettled()
+    if m.stream = invalid or m.stream.zap = invalid or stillHeld(m.stepTimer) then return
+    if m.keyRepeat.lost
+        cancelStep()
+        showLiveHud()
+        return
+    end if
+    m.stream.zap.settled = true
+    walkAim()
+    takeStep()
+end sub
+
+sub onLiveStep(event as Object)
+    answer = walkAnswer(event)
+    s = m.stream
+    if s = invalid or not tvIdentityCurrent(m.liveFence) then return
+    if answer = "disabled"
+        turnedOff()
+    else if answer <> "" and s.zap <> invalid
+        if answer = "outside"
+            if m.walk.start.id <> s.channel.id
+                ' The refused channel has left the lineup.
+                s.refused = invalid
+                m.walk.start = s.channel
+                m.walk.without = ""
+            end if
+            walkAim()
+        end if
+        if s.zap.settled then takeStep() else showLiveHud()
+    end if
+end sub
+
+' Without a connection the step waits for the channel's name (onLiveTimer),
+' or for the channel itself, as any start does.
+sub takeStep()
+    s = m.stream
+    target = m.walk.target
+    if target = invalid
+        ' Its page is on the way, or did not have it.
+        if m.walk.read = invalid and not m.walk.failed then openLiveDrawer() else showLiveHud()
+        return
+    end if
+    cancelStep()
+    if target.id = s.channel.id and not s.failed
+        showLiveHud()
+    else
+        watchChannel(target, tv.player.buttonStep(s.selected))
+    end if
+end sub
+
+sub cancelStep()
+    m.stepTimer.control = "stop"
+    walkEnd()
+    if m.stream <> invalid then m.stream.zap = invalid
+end sub
+
+' ---- Captions
+
+' Roku's caption modes, which are the TV's own setting: a choice here shows
+' in every app, as it does from the library player's Subtitles menu.
+sub openCaptions()
+    rows = []
+    for each mode in playback.captionModes.offered(CreateObject("roDeviceInfo").GetModelType())
+        rows.Push({ key: "captions:" + mode, title: i18n.text(playback.captionModes.labelKey(mode)) })
+    end for
+    current = "captions:" + util.text(platform.current().captionMode)
+    openSheet("captions", { right: true, title: i18n.text("options.captions"), rows: rows, selected: current, focus: current })
+end sub
+
+' A choice in the history or captions sheet, opened over the player.
+sub onLiveSheet(kind as String, choice as String)
+    closeSheet()
+    s = m.stream
+    if s = invalid then return
+    if kind = "captions" and Left(choice, 9) = "captions:"
+        m.liveVideo.globalCaptionMode = Mid(choice, 10)
+    else if kind = "recent"
+        for each channel in m.recent
+            if choice = "recent:" + channel.id
+                surfWatch(channel)
+                return
+            end if
+        end for
+    end if
+    s.show = true
+    s.hideAt = tv.time.wallMs() + 4000
+    showLiveHud()
+end sub

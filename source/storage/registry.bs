@@ -61,6 +61,7 @@ namespace storage
     const ACCOUNTS_SECTION = "silo.accounts"
     const SERVERS_KEY = "servers"
     const ACCOUNT_PREFIX = "a."
+    const APPROVAL_UNDO = "approval_undo"
     ' ACCOUNTS_SECTION's managed keys: every key in it (write).
     const ALL_KEYS = "*"
     ' Past ACCOUNTS_BUDGET_BYTES the least recently used accounts lose their
@@ -191,6 +192,7 @@ namespace storage
     ' are dropped one by one; tokens survive only as a pair, with their
     ' account. accountsRaw is ACCOUNTS_SECTION's.
     function decode(raw as Object, accountsRaw = {} as Object) as Object
+        if accountsRaw.DoesExist(APPROVAL_UNDO) then accountsRaw = beforeApproval(accountsRaw)
         record = empty()
         ' Keep the inbox and outstanding logouts byte for byte for the next Sync build.
         if util.isString(accountsRaw.sync) then record.syncRaw = accountsRaw.sync
@@ -351,12 +353,16 @@ namespace storage
         if record.syncRaw = invalid and not hasPairedAccount(record) then return true
         trial = {}
         trial.Append(record)
+        reserveRefresh(trial)
+        return canKeepAll(trial, 2147483647)
+    end function
+
+    sub reserveRefresh(trial as Object)
         trial.accessToken = string(MAX_TOKEN_BYTES, "a")
         trial.refreshToken = string(MAX_TOKEN_BYTES, "r")
         trial.expiresAt = 2147483647
         trial.refreshAt = 2147483647
-        return canKeepAll(trial, 2147483647)
-    end function
+    end sub
 
     ' Refuse a partial save if a new login or token rotation would evict a
     ' saved pairing or another session alongside the inbox.
@@ -459,19 +465,56 @@ namespace storage
         return true
     end function
 
-    ' Writes the raw section's changed keys, deletes the managed keys it lacks,
-    ' and flushes. Gives whether every write, delete, and the flush succeeded;
-    ' after a failure the section may hold part of raw, and the next write
-    ' compares again, so it retries just the keys that still differ.
+    ' Keep only changed keys in the undo record. An automatic flush can
+    ' persist partial writes even if both undo and reconciliation fail.
+    ' The reader applies these old values until the commit removes the key.
+    function beforeApproval(raw as Object) as Object
+        undo = ParseJson(raw[APPROVAL_UNDO])
+        if not util.isObject(undo) or not util.isObject(undo.old) or type(undo.added) <> "roArray" then return {}
+        previous = {}
+        previous.Append(raw)
+        previous.Delete(APPROVAL_UNDO)
+        for each key in undo.added
+            if util.isString(key) then previous.Delete(key)
+        end for
+        previous.Append(undo.old)
+        return previous
+    end function
+
+    function saveApproval(store as Object, raw as Object, ms as Integer) as Boolean
+        section = store.section
+        if section.Exists(APPROVAL_UNDO) then return false
+        previous = read(section)
+        undo = { old: {}, added: [] }
+        for each key in previous
+            if previous[key] <> raw[key] then undo.old[key] = previous[key]
+        end for
+        for each key in raw
+            if not previous.DoesExist(key) then undo.added.Push(key)
+        end for
+        journal = FormatJson(undo)
+        extra = byteLength(APPROVAL_UNDO) + byteLength(journal)
+        if bytes(previous) + extra > ACCOUNTS_BUDGET_BYTES or bytes(raw) + extra > ACCOUNTS_BUDGET_BYTES then return false
+        if not section.Write(APPROVAL_UNDO, journal) then return false
+        if save(store, raw, ms) then return true
+        ' The final flush and re-installing the guard can both fail. The
+        ' caller must reconcile before reporting a refusal in that case.
+        store.unprotected = not section.Exists(APPROVAL_UNDO)
+        return false
+    end function
+
+    ' A failed save must leave the previous viewer in the registry cache:
+    ' Roku may flush it before the writer retries. Undo successful changes
+    ' in reverse order, including after a refused Flush. The writer remains
+    ' dirty so it reconciles again even if the device refuses an undo.
     ' managed lists the keys it manages, "|"-separated (KEYS), or ALL_KEYS
     ' for every key in the section (ACCOUNTS_SECTION).
     function write(section as Object, raw as Object, managed = KEYS as String) as Boolean
-        ok = true
         names = []
         if managed = ALL_KEYS
             ' GetKeyList gives an roList, which Append does not take.
             for each key in section.GetKeyList()
-                names.Push(key)
+                if key <> APPROVAL_UNDO then names.Push(key)
             end for
             for each key in raw
                 if not section.Exists(key) then names.Push(key)
@@ -479,19 +522,49 @@ namespace storage
         else
             names = managed.Split("|")
         end if
+        undo = []
+        ' Release space first. A refused deletion cannot strand new keys.
         for each key in names
-            if raw.DoesExist(key)
-                if not section.Exists(key) or section.Read(key) <> raw[key]
-                    if not section.Write(key, raw[key]) then ok = false
-                end if
-            else if section.Exists(key)
-                if not section.Delete(key) then ok = false
+            if not raw.DoesExist(key) and section.Exists(key)
+                previous = section.Read(key)
+                if not section.Delete(key) then return restoreCache(section, undo)
+                undo.Push({ key: key, value: previous })
             end if
         end for
-        ' A refused key must never flush a partial account change.
-        ' A retry reconciles every key before attempting another flush.
-        if not ok then return false
-        return section.Flush()
+        for each key in names
+            if raw.DoesExist(key)
+                previous = invalid
+                if section.Exists(key) then previous = section.Read(key)
+                if previous <> raw[key]
+                    if not section.Write(key, raw[key]) then return restoreCache(section, undo)
+                    undo.Push({ key: key, value: previous })
+                end if
+            end if
+        end for
+        if not section.Flush() then return restoreCache(section, undo)
+        ' The complete section is now durable behind the guard. A retry
+        ' restoring the previous viewer follows the same order.
+        if managed = ALL_KEYS and section.Exists(APPROVAL_UNDO)
+            journal = section.Read(APPROVAL_UNDO)
+            if not section.Delete(APPROVAL_UNDO) then return false
+            if not section.Flush()
+                section.Write(APPROVAL_UNDO, journal)
+                return false
+            end if
+        end if
+        return true
+    end function
+
+    function restoreCache(section as Object, undo as Object) as Boolean
+        while undo.Count() > 0
+            change = undo.Pop()
+            if change.value = invalid
+                section.Delete(change.key)
+            else
+                section.Write(change.key, change.value)
+            end if
+        end while
+        return false
     end function
 
     ' The only writer's hold on the section (ApiTask). A failed save leaves

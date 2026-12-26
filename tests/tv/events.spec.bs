@@ -1,0 +1,199 @@
+import "pkg:/source/tv/events.bs"
+
+namespace tests
+
+    @suite("tv events")
+    class TvEventsTests extends rooibos.BaseTestSuite
+
+        ' A holder that read its lists at revision "rev-1".
+        function holding() as Object
+            state = tv.events.create()
+            tv.events.note(state, "rev-1")
+            return state
+        end function
+
+        @describe("the revision held")
+
+        @it("takes the first revision as it is, and a different one as a lineup change")
+        sub _()
+            state = tv.events.create()
+            m.assertFalse(tv.events.note(state, "rev-1"))
+            m.assertFalse(tv.events.note(state, "rev-1"))
+            m.assertTrue(tv.events.note(state, "rev-2"))
+            m.assertEqual(state.revision, "rev-2")
+            m.assertFalse(tv.events.note(state, ""))
+            m.assertFalse(tv.events.note(state, invalid))
+            m.assertEqual(state.revision, "rev-2")
+        end sub
+
+        @describe("frames")
+
+        @it("reloads the guide and asks the tuner for a schedule change with the same revision")
+        sub _()
+            state = m.holding()
+            out = tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-1", 1000#)
+            ' The tuner asks only if nothing is playing.
+            m.assertEqual(out.tune, { lineupChanged: false })
+            m.assertTrue(out.reload)
+            m.assertEqual(tv.events.due(state, 1000# + tv.events.SETTLE_MS, false), { lists: false, guide: true })
+        end sub
+
+        @it("reloads the lists too when the revision differs, or is null")
+        sub _()
+            for each revision in ["rev-2", invalid]
+                state = m.holding()
+                out = tv.events.signal(state, tv.events.GUIDE_CHANGED, revision, 1000#)
+                m.assertEqual(out.tune, { lineupChanged: true })
+                m.assertEqual(tv.events.due(state, 3000#, false), { lists: true, guide: true })
+            end for
+        end sub
+
+        @it("answers a collections change only when the revision differs")
+        sub _()
+            state = m.holding()
+            out = tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-1", 1000#)
+            m.assertInvalid(out.tune)
+            m.assertFalse(out.reload)
+            m.assertInvalid(tv.events.nextWake(state))
+            out = tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-2", 1000#)
+            m.assertEqual(out.tune, { lineupChanged: true })
+            m.assertEqual(tv.events.due(state, 3000#, false), { lists: true, guide: true })
+        end sub
+
+        @it("drops guide pages and asks the tuner on every snapshot, whatever the revision")
+        sub _()
+            state = m.holding()
+            out = tv.events.signal(state, tv.events.SNAPSHOT, "rev-1", 1000#)
+            ' The tuner asks also while a program plays: the revision does
+            ' not cover everything that can change while unsubscribed.
+            m.assertEqual(out.tune, { lineupChanged: true })
+            m.assertEqual(tv.events.due(state, 3000#, false), { lists: false, guide: true })
+            out = tv.events.signal(state, tv.events.SNAPSHOT, invalid, 5000#)
+            m.assertEqual(out.tune, { lineupChanged: true })
+            m.assertEqual(tv.events.due(state, 7000#, false), { lists: true, guide: true })
+        end sub
+
+        @it("treats the first snapshot of a holder without lists as a change")
+        sub _()
+            state = tv.events.create()
+            out = tv.events.signal(state, tv.events.SNAPSHOT, "rev-1", 1000#)
+            m.assertEqual(out.tune, { lineupChanged: true })
+            m.assertEqual(state.revision, "rev-1")
+        end sub
+
+        @it("ignores a frame it does not know")
+        sub _()
+            state = m.holding()
+            out = tv.events.signal(state, "tv.other", "rev-2", 1000#)
+            m.assertFalse(out.reload)
+            m.assertEqual(state.revision, "rev-1")
+        end sub
+
+        @describe("one reload for a burst")
+
+        @it("reads once for frames that arrive close together")
+        sub _()
+            state = m.holding()
+            tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-1", 1000#)
+            tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-2", 1400#)
+            tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-2", 1900#)
+            ' Due once, a settle after the first frame, with everything owed.
+            m.assertEqual(tv.events.nextWake(state), 1000# + tv.events.SETTLE_MS)
+            m.assertInvalid(tv.events.due(state, 2400#, false))
+            m.assertEqual(tv.events.due(state, 2500#, false), { lists: true, guide: true })
+            m.assertInvalid(tv.events.due(state, 9000#, false))
+            m.assertInvalid(tv.events.nextWake(state))
+        end sub
+
+        @it("never cuts a guide read in flight short, and reads once more after it")
+        sub _()
+            state = m.holding()
+            tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-1", 1000#)
+            m.assertInvalid(tv.events.due(state, 5000#, true))
+            m.assertEqual(tv.events.due(state, 5000#, false), { lists: false, guide: true })
+            ' A changed lineup made the pages being read stale: it does not wait.
+            tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-2", 6000#)
+            m.assertEqual(tv.events.due(state, 8000#, true), { lists: true, guide: true })
+        end sub
+
+        @it("holds the revision the lists' reload brings, without reloading again")
+        sub _()
+            state = m.holding()
+            tv.events.signal(state, tv.events.GUIDE_CHANGED, invalid, 1000#)
+            tv.events.due(state, 3000#, false)
+            ' The reload's answer carries the revision the null frame could not.
+            m.assertFalse(tv.events.note(state, "rev-9"))
+            m.assertTrue(tv.events.note(state, "rev-10"))
+        end sub
+
+        @describe("the profile's own write")
+
+        @it("does not answer the echo of its own favorite or hide write")
+        sub _()
+            state = m.holding()
+            tv.events.ownWrite(state, 1000#)
+            m.assertFalse(tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-2", 1200#).reload)
+            ' The reload after the write brings the new revision.
+            m.assertFalse(tv.events.note(state, "rev-2"))
+            out = tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-2", 2000#)
+            m.assertFalse(out.reload)
+            ' Another revision after the reload is a separate change.
+            out = tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-3", 3900#)
+            m.assertTrue(out.reload)
+        end sub
+
+        @it("still answers a schedule change during the echo window")
+        sub _()
+            state = m.holding()
+            tv.events.ownWrite(state, 1000#)
+            out = tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-1", 1500#)
+            m.assertTrue(out.reload)
+        end sub
+
+        ' The server can fold a schedule rebuild into the tv.guide_changed
+        ' that follows a favorite write, with the revision the write's own
+        ' reload already brought. Only tv.collections_changed is the echo.
+        @it("answers a schedule change with the same revision right after its own write's reload")
+        sub _()
+            state = m.holding()
+            tv.events.ownWrite(state, 1000#)
+            m.assertFalse(tv.events.note(state, "rev-2"))
+            out = tv.events.signal(state, tv.events.GUIDE_CHANGED, "rev-2", 1500#)
+            m.assertTrue(out.reload, "the guide is read again")
+            m.assertEqual(out.tune, { lineupChanged: false })
+            owed = tv.events.due(state, 1500# + tv.events.SETTLE_MS, false)
+            m.assertEqual(owed, { lists: false, guide: true })
+            ' The echo itself is still not answered.
+            m.assertFalse(tv.events.signal(state, tv.events.COLLECTIONS_CHANGED, "rev-2", 1600#).reload)
+        end sub
+
+        @describe("polling without the socket")
+
+        @it("takes a polled revision other than the one held as a lineup change")
+        sub _()
+            state = m.holding()
+            m.assertFalse(tv.events.poll(state, "rev-1", 1000#).reload)
+            out = tv.events.poll(state, "rev-2", 2000#)
+            m.assertEqual(out.tune, { lineupChanged: true })
+            m.assertEqual(tv.events.due(state, 4000#, false), { lists: true, guide: true })
+            ' A poll before any list was read says nothing.
+            m.assertFalse(tv.events.poll(tv.events.create(), "rev-1", 1000#).reload)
+            m.assertFalse(tv.events.poll(state, invalid, 5000#).reload)
+        end sub
+
+        @describe("socket frames")
+
+        @it("reads the tv channel's snapshot and events, and nothing else")
+        sub _()
+            m.assertEqual(tv.events.frameOf({ type: "snapshot", channel: "tv", data: { lineup_revision: "rev-1" } }), { kind: tv.events.SNAPSHOT, revision: "rev-1" })
+            m.assertEqual(tv.events.frameOf({ type: "event", channel: "tv", event: "tv.guide_changed", data: { lineup_revision: "rev-2" } }), { kind: tv.events.GUIDE_CHANGED, revision: "rev-2" })
+            m.assertEqual(tv.events.frameOf({ type: "event", channel: "tv", event: "tv.collections_changed", data: { lineup_revision: "rev-2" } }).kind, tv.events.COLLECTIONS_CHANGED)
+            ' null data is a revision other than the holder's.
+            m.assertInvalid(tv.events.frameOf({ type: "snapshot", channel: "tv", data: invalid }).revision)
+            m.assertInvalid(tv.events.frameOf({ type: "event", channel: "tv", event: "tv.guide_changed" }).revision)
+            for each other in [invalid, "text", { type: "event", channel: "user_state", event: "user_state.changed" }, { type: "event", channel: "tv", event: "tv.unknown" }, { type: "subscribed", channels: ["tv"] }, { type: "hello" }]
+                m.assertInvalid(tv.events.frameOf(other), FormatJson(other))
+            end for
+        end sub
+    end class
+end namespace

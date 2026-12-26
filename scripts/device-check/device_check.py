@@ -303,13 +303,20 @@ def chanperf(root):
 def r2d2(root):
     if root is None:
         return None
-    texture = root.find(".//texture-memory")
-    return {
-        "status": root.findtext("status"),
-        "used": number(texture.findtext("used")) if texture is not None else None,
-        "max": number(texture.findtext("max")) if texture is not None else None,
-        "bitmaps": len(root.findall(".//bitmap")),
-    }
+    # Roku can list an empty instance first and repeat shared bitmaps.
+    # Use the busiest instance's own count and budget together.
+    instances = root.findall(".//rographics") or [root]
+    peak = {"status": root.findtext("status"), "used": None, "max": None, "bitmaps": 0}
+    share = -1
+    for instance in instances:
+        used = number(instance.findtext("texture-memory/used"))
+        limit = number(instance.findtext("texture-memory/max"))
+        if used is None or used < 0 or limit is None or limit <= 0:
+            continue
+        if used / limit > share:
+            share = used / limit
+            peak.update(used=used, max=limit, bitmaps=len(instance.findall(".//bitmap")))
+    return peak
 
 
 def sgnodes(root):
@@ -521,7 +528,11 @@ def perf_row(out, meta, steps):
     bitmaps = r2d2(read_root(os.path.join(out, "r2d2-bitmaps.xml")))
     if status("r2d2-bitmaps") == "200" and bitmaps and bitmaps["used"] is not None and bitmaps["max"]:
         share = bitmaps["used"] / bitmaps["max"]
-        notes.append("`r2d2-bitmaps`: texture memory %s of %s (%.0f%%), %s." % (mib(bitmaps["used"]), mib(bitmaps["max"]), share * 100, plural(bitmaps["bitmaps"], "bitmap")))
+        notes.append(
+            "`r2d2-bitmaps`: peak instance texture memory %s of %s (%.0f%%), %s. "
+            "This can include cached and system images."
+            % (mib(bitmaps["used"]), mib(bitmaps["max"]), share * 100, plural(bitmaps["bitmaps"], "bitmap"))
+        )
         failed = failed or share >= TEXTURE_LIMIT
     else:
         notes.append("`r2d2-bitmaps`: HTTP %s, no texture figures." % status("r2d2-bitmaps"))

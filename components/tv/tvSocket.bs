@@ -1,0 +1,150 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/api/session.bs"
+import "pkg:/source/tv/events.bs"
+import "pkg:/source/util/values.bs"
+import "pkg:/source/watchparty/wire.bs"
+
+' The events socket's `tv` channel for a component that shows TV channels:
+' the guide and the player's channel mode (spec section 5.12). The
+' component has Timers "tvSocketRetry" and "tvSocketPoll", calls
+' tvSocketInit() from init, tvSocketOpen() when shown and tvSocketClose()
+' when hidden or released, and defines
+'
+'     tvSocketFrame(kind, revision)   a snapshot or event (tv.events' kinds;
+'                                     revision invalid for null)
+'     tvSocketPolled()                the socket is not available and a poll
+'                                     is due: read a list, and give its
+'                                     revision to tv.events.poll
+'
+' Each connection needs a ticket minted for the profile; one that closes
+' (the server ends them after five minutes) is opened again, first after
+' 1 s and then doubling to 30 s. On a Roku without roWebSocket, or while
+' the socket is down, the component is asked to poll every
+' tv.events.POLL_SECONDS instead. A session that changed profile opens
+' nothing: AppScene replaces the screen.
+const TV_SOCKET_RECONNECT_MAX_SECONDS = 30
+
+sub tvSocketInit()
+    m.tvSocketRetry = m.top.findNode("tvSocketRetry")
+    m.tvSocketRetry.observeField("fire", "tvSocketOpen")
+    m.tvSocketPoll = m.top.findNode("tvSocketPoll")
+    m.tvSocketPoll.duration = tv.events.POLL_SECONDS
+    m.tvSocketPoll.repeat = true
+    m.tvSocketPoll.observeField("fire", "onTvSocketPoll")
+    m.tvSocketSupported = true
+    m.tvSocketBackoff = 1
+    m.tvSocketLive = false
+    m.tvSocketWanted = false
+    m.tvSocketMint = invalid
+    m.tvSocketTask = invalid
+    m.tvSocketOwner = invalid
+end sub
+
+sub tvSocketOpen()
+    m.tvSocketWanted = true
+    m.tvSocketPoll.control = "start"
+    if not m.tvSocketSupported or m.tvSocketMint <> invalid or m.tvSocketTask <> invalid then return
+    owner = tvSocketIdentity()
+    if owner = invalid then return
+    m.tvSocketOwner = owner
+    m.tvSocketMint = api.newHandle(m.top.owner)
+    m.tvSocketMint.observeField("status", "onTvSocketTicket")
+    api.send({ method: "POST", path: "/api/v2/events/ws-ticket", auth: "profile", secret: true, fence: owner }, m.tvSocketMint)
+end sub
+
+sub tvSocketClose()
+    m.tvSocketWanted = false
+    m.tvSocketPoll.control = "stop"
+    m.tvSocketRetry.control = "stop"
+    if m.tvSocketMint <> invalid
+        api.cancel(m.tvSocketMint)
+        m.tvSocketMint = invalid
+    end if
+    if m.tvSocketTask <> invalid
+        m.tvSocketTask.unobserveField("signal")
+        m.tvSocketTask.unobserveField("frame")
+        m.tvSocketTask.cancelled = true
+        m.tvSocketTask = invalid
+    end if
+    m.tvSocketLive = false
+    m.tvSocketBackoff = 1
+end sub
+
+' The identity the socket is for, or invalid without a profile, and for a
+' phone's borrowed identity, which the server offers no `tv` channel.
+function tvSocketIdentity() as Dynamic
+    session = api.session.current()
+    if session = invalid or session.status <> "signed_in" or not util.isObject(session.profile) then return invalid
+    if util.isObject(session.borrowed) then return invalid
+    return { server: session.origin, account: session.accountId, profile: session.profile.id }
+end function
+
+function tvSocketCurrent() as Boolean
+    return tvIdentityCurrent(m.tvSocketOwner)
+end function
+
+function tvIdentityCurrent(held as Dynamic) as Boolean
+    owner = tvSocketIdentity()
+    return owner <> invalid and held <> invalid and owner.server = held.server and owner.account = held.account and owner.profile = held.profile
+end function
+
+sub onTvSocketTicket(event as Object)
+    handle = event.getRoSGNode()
+    if m.tvSocketMint = invalid or not m.tvSocketMint.isSameNode(handle) then return
+    m.tvSocketMint = invalid
+    if not m.tvSocketWanted or not tvSocketCurrent() then return
+    result = api.resultOf(handle)
+    ticket = ""
+    if result.ok then ticket = watchparty.wire.ticket(result.body, "silo.events.v2")
+    base = m.tvSocketOwner.server
+    if Left(base, 8) = "https://"
+        base = "wss://" + Mid(base, 9)
+    else if Left(base, 7) = "http://"
+        base = "ws://" + Mid(base, 8)
+    else
+        ticket = ""
+    end if
+    if ticket = ""
+        tvSocketRetryLater()
+        return
+    end if
+    m.tvSocketTask = CreateObject("roSGNode", "TvEventsTask")
+    m.tvSocketTask.observeField("signal", "onTvSocketSignal")
+    m.tvSocketTask.observeField("frame", "onTvSocketFrame")
+    m.tvSocketTask.binding = { url: base + "/api/v2/events/ws?channels=tv", ticket: ticket, lifetime: result.body.max_connection_seconds }
+    m.tvSocketTask.control = "run"
+end sub
+
+sub onTvSocketSignal(event as Object)
+    if m.tvSocketTask = invalid or not m.tvSocketTask.isSameNode(event.getRoSGNode()) then return
+    signal = event.getData()
+    if signal = "subscribed"
+        m.tvSocketLive = true
+        m.tvSocketBackoff = 1
+        return
+    end if
+    m.tvSocketTask = invalid
+    m.tvSocketLive = false
+    if signal = "unsupported" then m.tvSocketSupported = false
+    tvSocketRetryLater()
+end sub
+
+sub onTvSocketFrame(event as Object)
+    if m.tvSocketTask = invalid or not m.tvSocketTask.isSameNode(event.getRoSGNode()) then return
+    frame = event.getData()
+    if not m.tvSocketWanted or not tvSocketCurrent() or not util.isObject(frame) then return
+    tvSocketFrame(util.text(frame.kind), frame.revision)
+end sub
+
+sub tvSocketRetryLater()
+    if not m.tvSocketWanted or not m.tvSocketSupported then return
+    m.tvSocketRetry.duration = m.tvSocketBackoff
+    m.tvSocketRetry.control = "start"
+    m.tvSocketBackoff = m.tvSocketBackoff * 2
+    if m.tvSocketBackoff > TV_SOCKET_RECONNECT_MAX_SECONDS then m.tvSocketBackoff = TV_SOCKET_RECONNECT_MAX_SECONDS
+end sub
+
+' While no socket delivers frames, the component polls the revision.
+sub onTvSocketPoll()
+    if m.tvSocketWanted and not m.tvSocketLive and tvSocketIdentity() <> invalid then tvSocketPolled()
+end sub

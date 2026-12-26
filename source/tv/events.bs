@@ -1,0 +1,150 @@
+import "pkg:/source/util/values.bs"
+
+' What the guide and the player do about TV change notifications
+' (docs/spec.md section 5.12; the server's docs/realtime-api.md, "TV
+' channel changes"), pure. The events socket's `tv` channel carries
+' tv.guide_changed and tv.collections_changed, each with the receiving
+' profile's lineup_revision or null, and a snapshot on every subscribe. A
+' Roku without roWebSocket polls the revision instead (poll).
+'
+' The holder keeps the lineup revision of the lists it shows (note): every
+' list, guide page, and tune answer carries it, and a different one from
+' any of them means reload the lists and the guide.
+'
+' signal() says what a frame asks for:
+'   tune    invalid, or { lineupChanged } for the tuner's "schedule" event:
+'           it asks only when nothing is playing or the lineup changed. A
+'           snapshot always says changed, so a reconnect always tunes.
+'   reload  whether lists or guide pages are now owed. They are read once
+'           for a burst of frames: due() gives them SETTLE_MS after the
+'           first. A reload of the guide alone waits while the holder
+'           says a guide read is in flight, which it lets finish and then
+'           reads once more; a changed lineup does not wait.
+'
+' After the profile's own favorite or hidden-collection write the holder
+' reloads at once and calls ownWrite(): the server's echo of that write,
+' a tv.collections_changed within ECHO_MS, is not answered again.
+namespace tv.events
+    const SETTLE_MS = 1500
+    const ECHO_MS = 3000
+    ' Without the socket the revision is polled this often while the guide
+    ' is open.
+    const POLL_SECONDS = 60
+    ' How long the first read can confirm a matching subscribe snapshot.
+    const FIRST_SNAPSHOT_MS = 10000
+    const SNAPSHOT = "snapshot"
+    const GUIDE_CHANGED = "tv.guide_changed"
+    const COLLECTIONS_CHANGED = "tv.collections_changed"
+
+    function create() as Object
+        return { revision: "", known: false, lists: false, guide: false, dueAt: invalid, echoUntil: invalid }
+    end function
+
+    ' An outstanding first read may predate the subscribe snapshot.
+    function confirmedSnapshot(state as Object, revision as Dynamic, ageMs as Double) as Boolean
+        return ageMs >= 0 and ageMs < FIRST_SNAPSHOT_MS and state.known and util.isString(revision) and revision = state.revision
+    end function
+
+    ' Keeps the revision an answer carried. Gives whether it differs from
+    ' the one held, which the holder treats as a lineup change; the first
+    ' one noted is not a change.
+    function note(state as Object, revision as Dynamic) as Boolean
+        if not util.isString(revision) or revision = "" then return false
+        changed = state.known and state.revision <> revision
+        state.revision = revision
+        state.known = true
+        return changed
+    end function
+
+    ' A frame: kind is SNAPSHOT, GUIDE_CHANGED, or COLLECTIONS_CHANGED,
+    ' revision the frame's lineup_revision, or invalid for null. Gives
+    ' { tune, reload }.
+    function signal(state as Object, kind as String, revision as Dynamic, nowMs as Double) as Object
+        out = { tune: invalid, reload: false }
+        differs = not util.isString(revision) or revision = "" or not state.known or revision <> state.revision
+        if kind = COLLECTIONS_CHANGED
+            if state.echoUntil <> invalid and nowMs < state.echoUntil and (not state.known or not util.isString(revision) or revision = "") then return out
+            if not differs then return out
+            owe(state, true, true, nowMs)
+            out.tune = { lineupChanged: true }
+        else if kind = GUIDE_CHANGED
+            ' A schedule change does not move the revision: the guide's
+            ' pages are dropped even when it is the same.
+            owe(state, differs, true, nowMs)
+            out.tune = { lineupChanged: differs }
+        else if kind = SNAPSHOT
+            ' The snapshot does not say whether a schedule changed while
+            ' this device was not subscribed: the guide is read again, and
+            ' the tuner asks whatever the revision, also while a program
+            ' plays.
+            owe(state, differs, true, nowMs)
+            out.tune = { lineupChanged: true }
+        else
+            return out
+        end if
+        if util.isString(revision) and revision <> "" then note(state, revision)
+        out.reload = true
+        return out
+    end function
+
+    ' A poll's answer (a list read) in place of the socket: a revision
+    ' other than the one held is a lineup change. Gives signal's result.
+    function poll(state as Object, revision as Dynamic, nowMs as Double) as Object
+        if not util.isString(revision) or revision = "" or not state.known or revision = state.revision then return { tune: invalid, reload: false }
+        return signal(state, GUIDE_CHANGED, revision, nowMs)
+    end function
+
+    sub owe(state as Object, lists as Boolean, guide as Boolean, nowMs as Double)
+        state.lists = state.lists or lists
+        state.guide = state.guide or guide
+        if state.dueAt = invalid then state.dueAt = nowMs + SETTLE_MS
+    end sub
+
+    ' The profile's own write just landed and the holder reloads for it:
+    ' the revision its reload brings is the one to hold, not a change.
+    sub ownWrite(state as Object, nowMs as Double)
+        state.echoUntil = nowMs + ECHO_MS
+        state.known = false
+    end sub
+
+    ' What is owed now: { lists, guide }, or invalid before it is due, and,
+    ' when only the guide is owed, while reading (a guide read in flight is
+    ' never cut short, and the guide is read once more after it). Taking
+    ' it clears it.
+    function due(state as Object, nowMs as Double, reading as Boolean) as Dynamic
+        if state.dueAt = invalid or nowMs < state.dueAt then return invalid
+        ' A changed lineup makes the pages being read stale already: only a
+        ' guide-only reload waits for a read in flight.
+        if reading and not state.lists then return invalid
+        owed = { lists: state.lists, guide: state.guide }
+        ' The lists' reload brings the revision to hold.
+        if state.lists then state.known = false
+        state.lists = false
+        state.guide = false
+        state.dueAt = invalid
+        return owed
+    end function
+
+    ' When due() may have something, in epoch milliseconds, or invalid.
+    function nextWake(state as Object) as Dynamic
+        return state.dueAt
+    end function
+
+    ' The frame of a socket text message as { kind, revision }, or invalid
+    ' for one that is not about TV channels. A snapshot or event whose data
+    ' is null, or has no revision, gives revision invalid.
+    function frameOf(frame as Dynamic) as Dynamic
+        if not util.isObject(frame) or util.text(frame.channel) <> "tv" then return invalid
+        kind = ""
+        if util.text(frame.type) = "snapshot"
+            kind = SNAPSHOT
+        else if util.text(frame.type) = "event" and (util.text(frame.event) = GUIDE_CHANGED or util.text(frame.event) = COLLECTIONS_CHANGED)
+            kind = frame.event
+        else
+            return invalid
+        end if
+        revision = invalid
+        if util.isObject(frame.data) and util.text(frame.data.lineup_revision) <> "" then revision = frame.data.lineup_revision
+        return { kind: kind, revision: revision }
+    end function
+end namespace

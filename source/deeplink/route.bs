@@ -3,6 +3,8 @@ import "pkg:/source/auth/profiles.bs"
 import "pkg:/source/nav/phase.bs"
 import "pkg:/source/nav/player.bs"
 import "pkg:/source/nav/routes.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/map.bs"
 import "pkg:/source/util/values.bs"
 
 ' Where the reducer is with its link (deeplink.route).
@@ -17,6 +19,8 @@ namespace deeplink.stage
     const SELECTING = "selecting"
     ' The catalog item is loading under the open profile.
     const RESOLVING = "resolving"
+    const TV_GATE = "tvGate"
+    const STATION = "station"
 end namespace
 
 ' The kinds of decision deeplink.route returns.
@@ -32,6 +36,9 @@ namespace deeplink.step
     const SELECT = "select"
     ' { contentId }: GET itemPath(contentId), answered through onResolved.
     const RESOLVE = "resolve"
+    const TV_GATE = "tvGate"
+    const STATION = "station"
+    const OPEN_TV = "openTv"
     ' Drop the request in flight.
     const CANCEL = "cancel"
     ' Close the open keyboard or dialog.
@@ -107,6 +114,10 @@ namespace deeplink.route
     function onPhase(state as Object, ctx as Object) as Object
         current = state.stage
         if current = deeplink.stage.IDLE then return []
+        ' Never carry a pending station lookup across a profile or server reset.
+        if current = deeplink.stage.TV_GATE or current = deeplink.stage.STATION
+            return cancelStation(state, ctx)
+        end if
         if ctx.phase <> nav.phase.PROFILE and ctx.phase <> nav.phase.MAIN
             ' The session ended or the server changed: wait for the next one.
             decisions = []
@@ -147,6 +158,46 @@ namespace deeplink.route
         end if
         if result.error <> invalid and util.text(result.error.kind) = "pin_required" then return selectNext(state, ctx, "no_profile")
         return giveUp(state, ctx, "select_failed")
+    end function
+
+    function cancelStation(state as Object, ctx as Object) as Object
+        ' A newly selected profile owns the screen. Never restore the old one.
+        clear(state)
+        decisions = [{ kind: deeplink.step.CANCEL }]
+        if ctx.phase = nav.phase.PROFILE then decisions.Push({ kind: deeplink.step.PICKER, deepLink: false })
+        decisions.Push({ kind: deeplink.step.DROP, reason: "identity_changed" })
+        return decisions
+    end function
+
+    function onTvGate(state as Object, result as Object, ctx as Object) as Object
+        if state.stage <> deeplink.stage.TV_GATE then return []
+        if ctx.profileId <> state.profileId or ctx.phase <> nav.phase.MAIN then return cancelStation(state, ctx)
+        if not result.ok or not tv.api.entryShown(result.body)
+            if result.ok or result.status = 403 then return selectNext(state, ctx, "inaccessible")
+            return giveUp(state, ctx, "unavailable")
+        end if
+        state.stage = deeplink.stage.STATION
+        state.live = util.contains(result.body.supported_modes, "live")
+        return [{ kind: deeplink.step.STATION, contentId: state.link.contentId }]
+    end function
+
+    function onStation(state as Object, result as Object, ctx as Object) as Object
+        if state.stage <> deeplink.stage.STATION then return []
+        if ctx.profileId <> state.profileId or ctx.phase <> nav.phase.MAIN then return cancelStation(state, ctx)
+        if tv.api.failureOf(result) = "disabled" then return giveUp(state, ctx, "unavailable")
+        station = invalid
+        if result.ok then station = tv.map.station(result.body, state.link.contentId)
+        if station <> invalid and station.live and not state.live then station = invalid
+        if station = invalid
+            if (result.status = 403 or result.status = 404) and state.candidates.Count() > 0 then return selectNext(state, ctx, "inaccessible")
+            ' Leave an existing player alone. Otherwise recover at the guide.
+            if ctx.topRoute = nav.route.PLAYER or ctx.topRoute = nav.route.LIVE_TV or state.first <> invalid then return giveUp(state, ctx, "inaccessible")
+        end if
+        decisions = []
+        if ctx.overlay then decisions.Push({ kind: deeplink.step.CLOSE })
+        decisions.Push({ kind: deeplink.step.OPEN_TV, station: station, replace: ctx.topRoute = nav.route.PLAYER or ctx.topRoute = nav.route.LIVE_TV })
+        clear(state)
+        return decisions
     end function
 
     ' The GET /api/v2/catalog/items/{id} answer. When the profile rule opened
@@ -202,6 +253,12 @@ namespace deeplink.route
     ' The next step for the link from the app's phase.
     function advance(state as Object, ctx as Object) as Object
         if ctx.phase = nav.phase.MAIN
+            if state.link.mediaType = "live"
+                if ctx.profileId = "" then return giveUp(state, ctx, "no_profile")
+                state.profileId = ctx.profileId
+                state.stage = deeplink.stage.TV_GATE
+                return [{ kind: deeplink.step.TV_GATE }]
+            end if
             state.stage = deeplink.stage.RESOLVING
             return [{ kind: deeplink.step.RESOLVE, contentId: state.link.contentId }]
         end if
@@ -248,5 +305,7 @@ namespace deeplink.route
         state.candidates = []
         state.trying = invalid
         state.first = invalid
+        state.profileId = ""
+        state.live = false
     end sub
 end namespace

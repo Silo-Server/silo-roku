@@ -34,6 +34,11 @@
   chapters.png, info_row.png, stats.png, search.png
                           the menu rows' rectangle.stack, info.circle, chart.bar,
                           and magnifyingglass outlines, 36 px
+  channels.png, guide.png, star.png, on_now.png, collections.png
+                          Live TV's 36 px station list, schedule grid, favorite,
+                          On Now tiles and stacked cards (rectangle.stack.fill)
+  expand.png, waveform.png, channel_up.png, channel_down.png
+                          dock, playing station and station change controls
   seek_back.png, seek_forward.png
                           the rate chips' double triangles (backward.fill,
                           forward.fill), 40x28
@@ -164,6 +169,56 @@ def skip_arrow(mirror):
         return in_polygon(x, y, [(cx + 1, top - 7), (cx + 1, top + 7), (cx - 8, top)])
 
     return glyph(36, ring, head)
+
+
+def stack():
+    """rectangle.stack.fill: a filled card with two narrower edges behind it."""
+    return glyph(36, lambda x, y: in_rounded_rect(x, y, 6, 19, 42, 42, 4),
+                 lambda x, y: in_rounded_rect(x, y, 10, 12.5, 38, 16, 1.6),
+                 lambda x, y: in_rounded_rect(x, y, 14, 6, 34, 9.5, 1.6))
+
+
+def channel_list():
+    shapes = []
+    for y in (10, 24, 38):
+        shapes.append(lambda x, py, y=y: math.hypot(x - 7, py - y) <= 3.5)
+        shapes.append(lambda x, py, y=y: near_segment(x, py, (17, y), (42, y), 2.5))
+    return glyph(36, *shapes)
+
+
+def on_now():
+    return glyph(36, *(lambda x, y, l=l, t=t: in_rounded_rect(x, y, l, t, l + 17, t + 17, 4)
+                       for l in (4, 27) for t in (4, 27)))
+
+
+def schedule():
+    return glyph(36, lambda x, y: in_rounded_rect(x, y, 3, 5, 45, 43, 5),
+                 cut=tuple(lambda x, y, l=l, r=r, top=top:
+                           in_rounded_rect(x, y, l, top, r, top + 10, 1)
+                           for l, r in ((7, 17), (21, 41)) for top in (15, 29)))
+
+
+def expand():
+    corners = ((7, 41), (41, 7))
+    return glyph(36, lambda x, y: near_segment(x, y, *corners, 2.4),
+                 lambda x, y: near_polyline(x, y, [(7, 26), (7, 41), (22, 41)], 2.4),
+                 lambda x, y: near_polyline(x, y, [(26, 7), (41, 7), (41, 22)], 2.4))
+
+
+def waveform():
+    return glyph(36, *(lambda x, y, cx=cx, h=h: near_segment(x, y, (cx, 24 - h), (cx, 24 + h), 2.6)
+                       for cx, h in ((6, 5), (15, 12), (24, 19), (33, 10), (42, 4))))
+
+
+def channel_arrow(up):
+    edge, middle = (31, 15) if up else (17, 33)
+    return glyph(36, lambda x, y: near_polyline(x, y, [(7, edge), (24, middle), (41, edge)], 3.2))
+
+
+def favorite():
+    points = [(24 + radius * math.sin(i * math.pi / 5), 25 - radius * math.cos(i * math.pi / 5))
+              for i, radius in enumerate((23, 11) * 5)]
+    return glyph(36, lambda x, y: in_polygon(x, y, points))
 
 
 def sliders():
@@ -363,6 +418,15 @@ def images():
     yield "subtitles.png", captions()
     yield "stats.png", chart()
     yield "search.png", magnifier()
+    yield "channels.png", channel_list()
+    yield "guide.png", schedule()
+    yield "on_now.png", on_now()
+    yield "collections.png", stack()
+    yield "expand.png", expand()
+    yield "waveform.png", waveform()
+    yield "channel_up.png", channel_arrow(True)
+    yield "channel_down.png", channel_arrow(False)
+    yield "star.png", favorite()
     yield "close.png", cross()
     yield "seek_back.png", seek(True)
     yield "seek_forward.png", seek(False)

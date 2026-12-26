@@ -296,6 +296,14 @@ class EcpTests(unittest.TestCase):
     def test_r2d2(self):
         self.assertEqual(dc.r2d2(root(R2D2)), {"status": "OK", "used": 26841088, "max": 120000000, "bitmaps": 2})
 
+    def test_texture_pressure_uses_one_instance_even_with_an_empty_first_instance(self):
+        xml = "<r2d2-bitmaps><graphics-instances>"
+        for used, limit, count in [(0, 120, 0), (110, 120, 5), (49, 50, 2), (30, 0, 1)]:
+            xml += ("<rographics><texture-memory><used>%d</used><max>%d</max></texture-memory>"
+                    "%s</rographics>" % (used, limit, "<bitmap/>" * count))
+        xml += "</graphics-instances><status>OK</status></r2d2-bitmaps>"
+        self.assertEqual(dc.r2d2(root(xml)), {"status": "OK", "used": 49, "max": 50, "bitmaps": 2})
+
     def test_sgnodes(self):
         self.assertEqual(dc.sgnodes(root(SGNODES_COUNT)), {"count": "214", "status": "OK"})
         self.assertEqual(dc.sgnodes(root(SGNODES_TREE)), {"nodes": "2", "status": "OK"})
@@ -431,7 +439,9 @@ class SummaryTests(unittest.TestCase):
 
     def test_texture_over_the_limit_fails(self):
         self.prepare()
-        self.write("r2d2-bitmaps.xml", R2D2.replace("<used>26841088</used>", "<used>90000000</used>"))
+        empty = "<rographics><texture-memory><used>0</used><max>120000000</max></texture-memory></rographics>"
+        busy = R2D2.replace("<used>26841088</used>", "<used>90000000</used>")
+        self.write("r2d2-bitmaps.xml", busy.replace("<rographics>", empty + "<rographics>"))
         self.assertIn("| FAIL |", self.rows(dc.summarize(self.out))[1])
 
 

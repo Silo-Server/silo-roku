@@ -1,0 +1,282 @@
+import "pkg:/source/catalog/art.bs"
+import "pkg:/source/tv/brand.bs"
+import "pkg:/source/tv/mark.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/speech.bs"
+import "pkg:/source/util/values.bs"
+
+' The Live TV landing view, "On Now" (docs/spec.md section 5.12; the
+' server's docs/tv-api.md, "On now"), pure: when what the listed channels
+' show is read again, the cards on screen, and where focus goes for a key. Items are tv.map's on-now items; instants are whole
+' epoch seconds of the server's clock.
+'
+' The screen reads a window of the lineup (tv.api.ON_NOW_LIMIT channels) and
+' draws a fixed pool of POOL cards of it; a picture is fetched only for a card
+' on screen.
+'
+' Reading again. Beside the change notifications (tv.events), the view is
+' read again when the earliest program a card on screen names has ended,
+' or, on a channel with nothing on, when what follows has started; at most
+' every REFRESH_FLOOR_MS, so a channel of clips a few seconds long costs a
+' read every twenty seconds and not one a clip. Cards that name no instant
+' are read again every IDLE_REFRESH_MS.
+namespace tv.onNow
+    ' Cards across, rows on screen, and the cards the screen keeps: the
+    ' rows in view and the one that peeks in under them.
+    const COLUMNS = 4
+    const VISIBLE_ROWS = 2
+    const POOL = 12
+    const REFRESH_FLOOR_MS = 20000
+    const IDLE_REFRESH_MS = 300000
+
+    ' ---- Reading again
+
+    ' The instant after which what items first to last show is out of
+    ' date, or invalid when none of them names one.
+    function changeAt(items as Object, first as Integer, last as Integer) as Dynamic
+        earliest = invalid
+        if last > items.Count() - 1 then last = items.Count() - 1
+        for i = first to last
+            item = items[i]
+            at = invalid
+            if item.on <> invalid
+                at = item.on.p.e
+            else if item.next <> invalid
+                at = item.next.s
+            end if
+            if at <> invalid and (earliest = invalid or at < earliest) then earliest = at
+        end for
+        return earliest
+    end function
+
+    ' Whether the view is read again now: change is changeAt's answer,
+    ' nowSeconds the server's time, readMs when the last read was sent and
+    ' nowMs this device's clock.
+    function refreshDue(change as Dynamic, currentSeconds as Integer, readMs as Double, nowMs as Double) as Boolean
+        waited = nowMs - readMs
+        if change = invalid then return waited >= IDLE_REFRESH_MS
+        return currentSeconds >= change and waited >= REFRESH_FLOOR_MS
+    end function
+
+    ' ---- Focus
+
+    ' Where focus goes from index for a key among count cards. Down from a
+    ' row whose column the last row lacks goes to the last card.
+    function move(index as Integer, key as String, count as Integer, across = COLUMNS as Integer) as Integer
+        target = index
+        if key = "left"
+            if index mod across > 0 then target = index - 1
+        else if key = "right"
+            if index mod across < across - 1 and index < count - 1 then target = index + 1
+        else if key = "up"
+            if index >= across then target = index - across
+        else if key = "down"
+            target = index + across
+            if target > count - 1
+                ' Only when a row lies below this one.
+                target = index
+                if (count - 1) \ across > index \ across then target = count - 1
+            end if
+        end if
+        return target
+    end function
+
+    ' The first row on screen so that index's row shows, moving top as
+    ' little as that takes.
+    function topFor(index as Integer, top as Integer, count as Integer, across = COLUMNS as Integer) as Integer
+        rows = (count + across - 1) \ across
+        row = index \ across
+        if row < top then top = row
+        if row > top + VISIBLE_ROWS - 1 then top = row - VISIBLE_ROWS + 1
+        if top > rows - VISIBLE_ROWS then top = rows - VISIBLE_ROWS
+        if top < 0 then top = 0
+        return top
+    end function
+
+    ' The index of the channel's item, or -1.
+    function indexOf(items as Object, channelId as String) as Integer
+        if channelId = "" then return -1
+        for i = 0 to items.Count() - 1
+            if items[i].channel.id = channelId then return i
+        end for
+        return -1
+    end function
+
+    ' ---- Cards
+
+    ' TvOnNowGrid's model: the cards of the rows from top, POOL at most.
+    ' clock is { shown, clock24, now }; baseUrl the server's address, which
+    ' a root-relative artwork reference resolves against.
+    function gridModel(items as Object, top as Integer, clock as Object, strings as Object, baseUrl as String, across = COLUMNS as Integer) as Object
+        cards = []
+        first = top * across
+        last = first + across * 3 - 1
+        if last > items.Count() - 1 then last = items.Count() - 1
+        for i = first to last
+            cards.Push(card(items[i], clock, strings, baseUrl))
+        end for
+        return { cards: cards, across: across }
+    end function
+
+    ' One card: { key, tile, channel, favorite, art, accent, title, line,
+    ' chips, range, left, progress, next, inactive, unplayable, muted }.
+    ' progress is 0 to 1, or -1 for a card with no bar; an inactive card
+    ' (nothing to play) keeps its place with the reason as its title; an
+    ' unplayable one is dimmed, with the words in place of the time left;
+    ' muted dims the title alone ("No listings"). mark is the program's
+    ' (tv.mark), or not there.
+    function card(item as Object, clock as Object, strings as Object, baseUrl as String) as Object
+        channel = item.channel
+        out = {
+            key: channel.id,
+            tile: tv.brand.tile(channel, baseUrl),
+            channel: tv.player.channelLabel(channel),
+            favorite: util.isTrue(channel.favorite),
+            art: "",
+            accent: tv.brand.accent(channel),
+            title: "",
+            line: "",
+            chips: "",
+            range: "",
+            left: "",
+            progress: -1,
+            next: "",
+            inactive: item.on = invalid,
+            unplayable: util.isTrue(channel.unplayable),
+            muted: false
+        }
+        if out.unplayable then out.left = i18n.lookup(strings, "tv.live.unplayable")
+        if item.next <> invalid then out.next = i18n.format(i18n.lookup(strings, "tv.onNow.next"), { time: tv.time.clockText(clock.shown, item.next.s, clock.clock24, strings), title: item.next.title })
+        if item.on = invalid
+            out.title = i18n.lookup(strings, "tv.onNow.offAir")
+            out.line = i18n.lookup(strings, "tv.onNow.reason.noProgram")
+            return out
+        end if
+        program = item.on.p
+        if util.isTrue(program.unlisted)
+            ' The slot is only the gap between two listings, so its times,
+            ' its bar and what follows say nothing.
+            out.title = i18n.lookup(strings, "tv.guide.noListings")
+            out.muted = true
+            out.next = ""
+            return out
+        end if
+        about = programText(program, item.on.sum, strings)
+        out.title = about.title
+        out.line = about.line
+        out.chips = about.chips
+        out.Append(artwork(program, item.on.sum, baseUrl))
+        named = out.title <> channel.name
+        if not named then out.title = i18n.lookup(strings, "tv.player.live")
+        mark = tv.mark.besideName(tv.mark.at(program, clock.now, strings), named)
+        if mark <> invalid then out.mark = mark
+        if item.next <> invalid and item.next.title = program.title then out.next = ""
+        out.range = tv.time.rangeText(clock.shown, program.s, program.e, clock.clock24, strings)
+        updateProgress(out, program.s, program.e, clock.now, strings)
+        return out
+    end function
+
+    ' When the slot expires, withhold its countdown until the next read. A
+    ' broadcast is over then, too.
+    sub updateProgress(drawn as Object, first as Integer, last as Integer, now as Integer, strings as Object)
+        if util.isTrue(drawn.unplayable) or util.isTrue(drawn.muted) then return
+        if now >= last
+            drawn.progress = -1
+            drawn.left = ""
+            if drawn.mark <> invalid and drawn.mark.kind = tv.mark.LIVE then drawn.mark = invalid
+        else
+            drawn.progress = through(first, last, now)
+            drawn.left = i18n.format(i18n.lookup(strings, "home.timeLeft"), { time: i18n.durationIn(strings, minutesLeft(last, now)) })
+        end if
+    end sub
+
+    ' A program's picture, { art, portrait }: its summary's backdrop, else its
+    ' poster (portrait), else the schedule's own image; art is "" without one.
+    function artwork(program as Object, sum as Dynamic, baseUrl as String) as Object
+        art = ""
+        portrait = false
+        if sum <> invalid
+            art = util.text(sum.art)
+            if art = "" and util.text(sum.poster) <> ""
+                art = sum.poster
+                portrait = true
+            end if
+        end if
+        if art = "" then art = util.text(program.image)
+        return { art: catalog.art.uri(art, baseUrl), portrait: portrait }
+    end function
+
+    ' A program's text for a card or the hero, from its summary where the
+    ' catalog gave one and from the schedule's own text otherwise:
+    ' { title, line, chips }. line is "S1 · E3 · Episode title" for an
+    ' episode and "Genre · Genre · Year" for a movie; chips the rating and
+    ' the runtime.
+    function programText(program as Object, sum as Dynamic, strings as Object) as Object
+        if util.isTrue(program.unlisted) then return { title: i18n.lookup(strings, "tv.guide.noListings"), line: "", chips: "" }
+        title = util.text(program.title)
+        line = tv.player.programDetail(program, i18n.lookup(strings, "catalog.episodeCaption"))
+        chips = []
+        if util.text(program.rating) <> "" then chips.Push(program.rating)
+        if sum <> invalid
+            if sum.heading <> "" then title = sum.heading
+            if sum.episode
+                parts = []
+                label = tv.player.episodeLabel(program, i18n.lookup(strings, "catalog.episodeCaption"))
+                if label <> "" then parts.Push(label)
+                own = sum.title
+                if own = "" then own = util.text(program.sub)
+                if own <> "" then parts.Push(own)
+                line = parts.Join(" · ")
+            else
+                parts = []
+                for i = 0 to sum.genres.Count() - 1
+                    if i < 2 then parts.Push(sum.genres[i])
+                end for
+                if sum.year > 0 then parts.Push(sum.year.ToStr())
+                line = parts.Join(" · ")
+            end if
+            chips = []
+            if sum.rating <> ""
+                chips.Push(sum.rating)
+            else if util.text(program.rating) <> ""
+                chips.Push(program.rating)
+            end if
+            if sum.runtime > 0 then chips.Push(i18n.durationIn(strings, sum.runtime))
+        end if
+        if line = ""
+            parts = []
+            if type(program.categories) = "roArray" then parts.Append(program.categories)
+            if util.isNumber(program.year) then parts.Push(program.year.ToStr())
+            line = parts.Join(" · ")
+        end if
+        return { title: title, line: line, chips: chips.Join(" · ") }
+    end function
+
+    ' How far through [first, last) now is, from 0 to 1.
+    function through(first as Integer, last as Integer, now as Integer) as Float
+        if last <= first or now <= first then return 0
+        if now >= last then return 1
+        return (now - first) / (last - first)
+    end function
+
+    ' Whole minutes from now to last, rounded up, at least one.
+    function minutesLeft(last as Integer, now as Integer) as Integer
+        minutes = (last - now + 59) \ 60
+        if minutes < 1 then minutes = 1
+        return minutes
+    end function
+
+    ' What the audio guide says for a card (TvOnNowGrid's model entry).
+    function spoken(drawn as Object, strings as Object) as String
+        parts = [i18n.format(i18n.lookup(strings, "tv.guide.spoken.channel"), { channel: drawn.channel })]
+        if drawn.favorite then parts.Push(i18n.lookup(strings, "tv.guide.spoken.favorite"))
+        parts.Push(drawn.title)
+        if drawn.mark <> invalid then parts.Push(drawn.mark.text)
+        for each text in [drawn.line, drawn.left, drawn.next]
+            if text <> "" then parts.Push(text)
+        end for
+        return util.speech.sentences(parts)
+    end function
+end namespace

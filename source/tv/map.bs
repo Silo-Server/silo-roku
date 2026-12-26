@@ -1,0 +1,362 @@
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+' ApiTask's map step for TV channels (source/catalog/map.bs): a list, a guide
+' page or an on-now page becomes the small table the screen keeps, built on the Task
+' thread, so the render thread never parses an instant or walks the 1,500
+' cells a page may hold. Instants become whole epoch seconds.
+'
+'   kind           body
+'   tvChannels     { channels: [channel], revision, position }
+'   tvCollections  { collections: [{ id, name, hidden, size }], revision }
+'   tvGroups       { groups: [{ name, size }], cursor }
+'   tvGuide        { rows: [{ channel, cells }], start, end, serverTime,
+'                    offsets, revision, cursor, hasMore, summaries }
+'   tvOnNow        { items: [{ channel, on, next }], serverTime, offsets,
+'                    revision, position }
+'
+' offsets is the page's utc_offsets as [{ from, offset }] in seconds
+' (tv.time.mergeOffsets). position is { offset, total }: where the page's
+' first item is in the list, and how long that is.
+'
+' A channel is { id, number, name, favorite, listed, color, logo, live };
+' number, color and logo are "" when the channel has none (color
+' is the server's name for it, logo the artwork reference as sent; tv.brand
+' draws both). darkLogo is true when the server found the logo's art to be
+' dark. One that nobody can play, as far as the server knows, also
+' has unplayable: true; one found by a program's title has matchedTitle, and
+' matchedAt when that program is still to come.
+'
+' A cell is { s, e } for unavailable time. It has p for a program: { id,
+' title, sub, season, episode, s, e }: the program's own start and end, which
+' can lie outside the cell when the window cuts it; season and episode are
+' -1 when it has none. A program read with its catalog item also has itemId
+' (media_item_id), and image, rating, year and categories (two at most) when
+' the schedule stored them; unlisted is true
+' for a live channel's time that no guide listing covers; isLive, isPremiere
+' and isNew are true for what the guide marks so (tv.mark). A run of short
+' programs has run instead: { s, e, count }, its own times and how many.
+'
+' A page of channels or on-now items has partial: true when it answers a
+' search that the server has not finished (search_partial).
+'
+' summaries is the guide page's map of media_item_id to a summary, {} for a
+' read without include=summary.
+' A summary is what a card or the hero draws of the catalog item, cut down
+' on this thread so the page's 1,250 bytes an item never reach the screen:
+' { itemId, episode (true for one), heading, title, year, runtime, rating,
+' genres, overview, poster, art }. heading is the series for an episode and the
+' title otherwise; title is the episode's own ("" for a movie); year and
+' runtime (minutes) are -1 when unknown; genres at most three; poster and art,
+' the 16:9 backdrop, are references, "" for none. Title logos and
+' ThumbHash placeholders are left out: Roku draws a flat tile in the
+' channel's colour until a picture arrives (spec section 5.12).
+'
+' An on-now item's on is { p, sum } for the program on air (sum invalid
+' without a summary), or invalid with nothing on; next is { s, title } for
+' what follows, or invalid.
+namespace tv.map
+    function isKind(kind as String) as Boolean
+        return kind = "tvChannels" or kind = "tvCollections" or kind = "tvGroups" or kind = "tvGuide" or kind = "tvOnNow"
+    end function
+
+    ' The mapped body for kind, or invalid for a body without the expected
+    ' shape.
+    function apply(kind as String, body as Object) as Dynamic
+        if kind = "tvChannels" then return channels(body)
+        if kind = "tvCollections" then return collections(body)
+        if kind = "tvGroups" then return groups(body)
+        if kind = "tvGuide" then return guidePage(body)
+        if kind = "tvOnNow" then return onNowPage(body)
+        return invalid
+    end function
+
+    function channels(body as Object) as Dynamic
+        if type(body.items) <> "roArray" then return invalid
+        out = []
+        for each item in body.items
+            mapped = channel(item)
+            if mapped <> invalid then out.Push(mapped)
+        end for
+        page = { channels: out, revision: util.text(body.lineup_revision), position: position(body) }
+        if util.isTrue(body.search_partial) then page.partial = true
+        return page
+    end function
+
+    ' A page that does not say where it is holds the whole list.
+    function position(body as Object) as Object
+        at = body.position
+        if util.isObject(at) and util.isNumber(at.offset) and util.isNumber(at.total) then return { offset: Int(at.offset), total: Int(at.total) }
+        return { offset: 0, total: body.items.Count() }
+    end function
+
+    ' What a search found the channel by. A reason this client does not know
+    ' leaves the channel without one.
+    sub matched(found as Object, source as Dynamic)
+        if not util.isObject(source) then return
+        by = util.text(source.by)
+        if by <> "program" and by <> "upcoming" then return
+        found.matchedTitle = util.text(source.program_title)
+        if by = "program" then return
+        startsAt = tv.time.parseSeconds(source.program_start_at)
+        if startsAt <> invalid then found.matchedAt = startsAt
+    end sub
+
+    ' GET /tv/channels/{id} is a single channel, never a catalog item.
+    function station(body as Dynamic, expected as String) as Dynamic
+        if not util.isObject(body) or util.text(body.id) <> expected or util.text(body.name) = "" then return invalid
+        if util.text(body.mode) <> "scheduled" and util.text(body.mode) <> "live" then return invalid
+        return channel(body)
+    end function
+
+    ' A channel without an ID is dropped: nothing could key or tune it.
+    function channel(item as Dynamic) as Dynamic
+        if not util.isObject(item) or util.text(item.id) = "" then return invalid
+        ' Only an explicit false takes a channel out of the lists.
+        out = {
+            id: util.text(item.id),
+            number: util.text(item.number),
+            live: util.text(item.mode) = "live",
+            name: util.text(item.name),
+            favorite: util.isTrue(item.favorite),
+            listed: not (util.isBoolean(item.listed) and not item.listed),
+            color: util.text(item.color),
+            logo: util.text(item.logo_url)
+        }
+        if util.text(item.unplayable) <> "" then out.unplayable = true
+        if util.text(item.logo_tone) = "dark" then out.darkLogo = true
+        matched(out, item.matched)
+        return out
+    end function
+
+    ' The collections without their channel lists, which can run to
+    ' hundreds of IDs each: the screen filters by collection on the server.
+    function collections(body as Object) as Dynamic
+        if type(body.items) <> "roArray" then return invalid
+        out = []
+        for each item in body.items
+            if util.isObject(item) and util.text(item.id) <> ""
+                ' size, not count: a member named count would hide the
+                ' table's own Count().
+                size = 0
+                if util.isNumber(item.channel_count)
+                    ' A source collection can omit the entire ID list.
+                    size = Int(item.channel_count)
+                else if type(item.channel_ids) = "roArray"
+                    size = item.channel_ids.Count()
+                end if
+                out.Push({ id: util.text(item.id), name: util.text(item.name), hidden: util.isTrue(item.hidden), size: size })
+            end if
+        end for
+        return { collections: out, revision: util.text(body.lineup_revision) }
+    end function
+
+    function groups(body as Object) as Dynamic
+        if type(body.items) <> "roArray" then return invalid
+        out = []
+        for each item in body.items
+            if util.isObject(item) and util.text(item.name) <> ""
+                size = 0
+                if util.isNumber(item.channel_count) then size = Int(item.channel_count)
+                out.Push({ name: item.name, size: size })
+            end if
+        end for
+        return { groups: out, cursor: nextCursor(body) }
+    end function
+
+    ' "" after the last page.
+    function nextCursor(body as Object) as String
+        if not util.isObject(body.page) or not util.isTrue(body.page.has_more) then return ""
+        return util.text(body.page.next_cursor)
+    end function
+
+    function guidePage(body as Object) as Dynamic
+        if type(body.items) <> "roArray" then return invalid
+        first = tv.time.parseSeconds(body.start)
+        last = tv.time.parseSeconds(body.end)
+        if first = invalid or last = invalid then return invalid
+        rows = []
+        for each item in body.items
+            row = guideRow(item)
+            if row <> invalid then rows.Push(row)
+        end for
+        cursor = nextCursor(body)
+        return {
+            rows: rows,
+            start: first,
+            end: last,
+            serverTime: util.text(body.server_time),
+            offsets: offsets(body.utc_offsets),
+            revision: util.text(body.lineup_revision),
+            cursor: cursor,
+            hasMore: cursor <> "",
+            summaries: summaries(body.summaries)
+        }
+    end function
+
+    ' The page's summaries, cut down, keyed as the server keys them.
+    function summaries(source as Dynamic) as Object
+        out = {}
+        if not util.isObject(source) then return out
+        for each id in source
+            compact = summary(source[id])
+            if compact <> invalid then out[id] = compact
+        end for
+        return out
+    end function
+
+    ' A summary as the screens keep it, or invalid for one without an ID.
+    function summary(source as Dynamic) as Dynamic
+        if not util.isObject(source) or util.text(source.media_item_id) = "" then return invalid
+        isEpisode = util.text(source.type) = "episode"
+        heading = util.text(source.title)
+        own = ""
+        if isEpisode
+            own = heading
+            if util.text(source.series_title) <> "" then heading = source.series_title
+        end if
+        year = -1
+        runtime = -1
+        if util.isNumber(source.year) then year = Int(source.year)
+        if util.isNumber(source.runtime) then runtime = Int(source.runtime)
+        genres = []
+        if type(source.genres) = "roArray"
+            for each genre in source.genres
+                if genres.Count() < 3 and util.text(genre) <> "" then genres.Push(genre)
+            end for
+        end if
+        return {
+            itemId: source.media_item_id,
+            episode: isEpisode,
+            heading: heading,
+            title: own,
+            year: year,
+            runtime: runtime,
+            rating: util.text(source.content_rating),
+            genres: genres,
+            overview: util.text(source.overview),
+            poster: util.text(source.poster_url),
+            art: util.text(source.backdrop_url)
+        }
+    end function
+
+    function onNowPage(body as Object) as Dynamic
+        if type(body.items) <> "roArray" then return invalid
+        items = []
+        for each item in body.items
+            mapped = onNowItem(item)
+            if mapped <> invalid then items.Push(mapped)
+        end for
+        page = {
+            items: items,
+            position: position(body),
+            serverTime: util.text(body.server_time),
+            offsets: offsets(body.utc_offsets),
+            revision: util.text(body.lineup_revision)
+        }
+        if util.isTrue(body.search_partial) then page.partial = true
+        return page
+    end function
+
+    ' An on-now item. A program on air without readable times is no
+    ' program: the card would have no progress and never ask again.
+    function onNowItem(item as Dynamic) as Dynamic
+        if not util.isObject(item) then return invalid
+        mapped = channel(item.channel)
+        if mapped = invalid then return invalid
+        out = { channel: mapped, on: invalid, next: invalid }
+        if util.isObject(item.now) and util.isObject(item.now.program) and util.text(item.now.program.id) <> ""
+            first = tv.time.parseSeconds(item.now.program.start_at)
+            last = tv.time.parseSeconds(item.now.program.end_at)
+            if first <> invalid and last <> invalid and last > first then out.on = { p: program(item.now.program, first, last), sum: summary(item.now.summary) }
+        end if
+        if util.isObject(item.next) and util.isObject(item.next.program)
+            first = tv.time.parseSeconds(item.next.program.start_at)
+            title = util.text(item.next.program.title)
+            following = summary(item.next.summary)
+            if following <> invalid and following.heading <> "" then title = following.heading
+            if first <> invalid and title <> "" then out.next = { s: first, title: title }
+        end if
+        return out
+    end function
+
+    ' utc_offsets as [{ from, offset }], leaving out an entry without a
+    ' readable instant or a whole number of seconds.
+    function offsets(list as Dynamic) as Object
+        out = []
+        if type(list) <> "roArray" then return out
+        for each entry in list
+            if util.isObject(entry)
+                from = tv.time.parseSeconds(entry.from)
+                if from <> invalid and util.isNumber(entry.utc_offset_seconds) then out.Push({ from: from, offset: Int(entry.utc_offset_seconds) })
+            end if
+        end for
+        return out
+    end function
+
+    function guideRow(item as Dynamic) as Dynamic
+        if not util.isObject(item) then return invalid
+        mapped = channel(item.channel)
+        if mapped = invalid then return invalid
+        cells = []
+        if type(item.cells) = "roArray"
+            for each cell in item.cells
+                compact = guideCell(cell)
+                if compact <> invalid then cells.Push(compact)
+            end for
+        end if
+        return { channel: mapped, cells: cells }
+    end function
+
+    ' A cell with no readable time, or none at all once cut to whole
+    ' seconds, is dropped; the reader's join closes the gap it leaves.
+    function guideCell(cell as Dynamic) as Dynamic
+        if not util.isObject(cell) then return invalid
+        first = tv.time.parseSeconds(cell.start_at)
+        last = tv.time.parseSeconds(cell.end_at)
+        if first = invalid or last = invalid or last <= first then return invalid
+        out = { s: first, e: last }
+        if util.text(cell.status) = "program" and util.isObject(cell.program) and util.text(cell.program.id) <> ""
+            out.p = program(cell.program, first, last)
+        else if util.text(cell.status) = "block" and util.isObject(cell.block) and util.isNumber(cell.block.program_count)
+            out.run = { s: first, e: last, count: Int(cell.block.program_count) }
+            runStart = tv.time.parseSeconds(cell.block.start_at)
+            runEnd = tv.time.parseSeconds(cell.block.end_at)
+            if runStart <> invalid then out.run.s = runStart
+            if runEnd <> invalid then out.run.e = runEnd
+        end if
+        return out
+    end function
+
+    ' A compact program; without its own times it takes fallbackStart and
+    ' fallbackEnd, its cell's or a tune's.
+    function program(source as Object, fallbackStart as Integer, fallbackEnd as Integer) as Object
+        first = tv.time.parseSeconds(source.start_at)
+        last = tv.time.parseSeconds(source.end_at)
+        if first = invalid then first = fallbackStart
+        if last = invalid then last = fallbackEnd
+        season = -1
+        episode = -1
+        if util.isNumber(source.season_number) then season = Int(source.season_number)
+        if util.isNumber(source.episode_number) then episode = Int(source.episode_number)
+        out = { id: util.text(source.id), title: util.text(source.title), sub: util.text(source.subtitle), season: season, episode: episode, s: first, e: last }
+        if util.text(source.listing) = "none" then out.unlisted = true
+        if util.isTrue(source.is_live) then out.isLive = true
+        if util.isTrue(source.is_premiere) then out.isPremiere = true
+        if util.isTrue(source.is_new) then out.isNew = true
+        ' Only where the server sent them, so a program read without its
+        ' catalog item is the table it always was.
+        if util.text(source.media_item_id) <> "" then out.itemId = source.media_item_id
+        if util.text(source.image_url) <> "" then out.image = source.image_url
+        if util.text(source.rating) <> "" then out.rating = source.rating
+        if util.isNumber(source.year) and source.year > 0 then out.year = Int(source.year)
+        if type(source.categories) = "roArray" and source.categories.Count() > 0
+            out.categories = []
+            for each category in source.categories
+                if util.text(category) <> "" then out.categories.Push(category)
+                if out.categories.Count() = 2 then exit for
+            end for
+        end if
+        return out
+    end function
+end namespace
