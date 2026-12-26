@@ -4225,8 +4225,9 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   the controller watches the plan again a minute later. After a lowering,
   the client's own Auto replans repeat its estimate without a source until
   Restore quality, a quality change, or a new attempt (Retry, a restart),
-  whose starts carry the connection's speed reading instead and the server
-  plans under its learned limit. Restore quality sends `learned_limit:
+  where the server plans under its learned limit. Only an initial Auto start
+  sends a speed reading, and only with a current speed test
+  (`docs/buffering-quality.md` section 5.4). Restore quality sends `learned_limit:
   "clear"`, owed to the next request when another replaces it; Never sends
   `"ignore"` on every request. A start that has not played lowers at its
   20 s deadline only when its segments arrived more slowly than it plays;
@@ -4256,8 +4257,8 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   in flight, at most `1000 ms`, then sends it whatever the summary's fate;
   nothing else waits. When the player sends a `plan_summary` carrying
   `headroom_kbps` for the Roku's own identity, `connectionRecovery()`
-  replaces a held settled probe or unsent result that predates the clean
-  window, sits below `bandwidth_probe_target_kbps` when known, and is
+  replaces a held settled probe or unsent result that is still current,
+  predates the clean window, sits below `bandwidth_probe_target_kbps` when known, and is
   outgrown by `headroom_kbps >= ceil(probe.kbps * 1.25)` with the reading
   the server records for it (a lower bound at `headroom_kbps` measured now),
   so the next start never sends the slow one. Later

@@ -78,8 +78,9 @@ These never count:
   `connection_recovery_v1`, or expiry.
 - **Other networks.** A different home network or public address starts
   without a limit.
-- **Starting playback.** Auto plans with the server's latest speed reading for
-  this Roku. A 63 Mbps 4K remux on a 40 Mbps link starts on a version or
+- **Starting playback.** An initial Auto start uses a current speed test for
+  this Roku and omits the estimate when only a playback sample exists. With a
+  current test, a 63 Mbps 4K remux on a 40 Mbps link starts on a version or
   transcode that fits.
 
 ### Settings → Playback
@@ -336,7 +337,7 @@ stops being the playing plan: replaced, stopped, failed or a new attempt.
   from sending an outgrown slow probe:
   - A held settled server probe (`lower_bound` false) or unsent result
     (`m.conn.unsent`, a test result the server never answered for) is
-    outgrown when it predates the clean window
+    outgrown when it is still current, predates the clean window
     (`measured_at <= now - Int(clean_played_ms / 1000)`), is below
     `bandwidth_probe_target_kbps` when that is known and positive, and
     `headroom_kbps >= ceil(probe.kbps * 1.25)`
@@ -427,10 +428,10 @@ and Android follows the one hop without credentials. Roku can do neither.
   serves every chunk. It is a separate operation because the probe is a raw
   byte route, which may not answer JSON (silo-server branch
   `feat/bandwidth-probe-target`, not yet proposed upstream).
-- **Without it,** Roku runs no speed test. It still reads the connection,
-  shows the reading the server holds (playback samples), and sends that
-  reading on starts. It does not measure the API path in place of the media
-  path; the shared spec forbids that.
+- **Without it,** Roku runs no speed tests. It still reads the connection and
+  shows any playback sample the server holds without sending it on starts. As
+  the shared spec requires, it never measures the API path in place of the
+  media path.
 
 **Results.** Results go to `POST /api/v2/playback/bandwidth-probe/results`
 with `{kbps, bytes, duration_ms, transport, lower_bound?, manual?}`. The two
@@ -531,8 +532,8 @@ same 1000 ms rule (and also feed `headroom_kbps` under
   Resume), so there is no foreground trigger.
 - **Order of a check.**
   1. Read the capabilities and `GET /api/v2/playback/connection` at once, even
-     during playback, so a start a few seconds after launch already carries
-     the reading. Every connection read waits up to 1000 ms for a
+     during playback, so a start a few seconds after launch can use a current
+     speed test. Every connection read waits up to 1000 ms for a
      `plan_summary` already in flight (section 4.5, Order) and is adopted as
      the server answers it.
   2. After a 5 s quiet delay, read again, then run a quick test, if all of
@@ -581,10 +582,14 @@ same 1000 ms rule (and also feed `headroom_kbps` under
 - **Metered.** Roku reports no metered links, so every link is unmetered and
   automatic tests are allowed. The shared spec's rule for platforms that can't
   report link type applies; a TV isn't a phone or tablet.
-- **Start estimate.** A start sends the higher of the current probe and the
-  current playback sample, as `bandwidth_estimate_kbps` with source `probe`,
-  for the same server and network. Apple and Android also label a sample-based
-  figure `probe`.
+- **Start estimate.** Initial Auto starts send `bandwidth_estimate_kbps` and,
+  when supported, `bandwidth_estimate_source` `probe` only when a current
+  speed test exists for this device, server, and network at start time. Lower
+  bounds and a local result whose POST got no response qualify, and a higher
+  current playback sample can raise the estimate. Without a current test,
+  including one that expires while the app stays open, the start omits both
+  fields because a sample alone can reflect stream pace. Samples still feed
+  Settings and test scheduling.
 - **Older servers.** Against a server without `connection_speed_v1`, Roku runs
   no tests and sends no estimate. Apple and Android do the same.
 
