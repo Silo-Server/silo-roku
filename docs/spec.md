@@ -2193,9 +2193,9 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     language. Both the read's language and the language the request's answer
     names count as used; no language is asked for twice, so two servers that
     disagree cannot make the app ask forever. A refusal, a failure, or a
-    lost writer uses up only its own language, but a language named while
-    the server's wait runs waits for Try again. An answer without a
-    `language` is not a language change.
+    lost writer uses up only its own language. One named while the server's
+    wait runs is read again and asked for once the wait is over. An answer
+    without a `language` is not a language change.
   - What opening a section or Try again covers ends when the recap is ready,
     `empty`, or `off`, with another file or point, when access is lost, or
     when reading gives up. A section nobody opened is never covered. The new
@@ -2251,7 +2251,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   - When a video has no subtitles the server can read (`empty`, reason
     `no_subtitles`), So far shows "No text subtitles for this video.", as
     does a Catch Me Up with nothing else to show; no recap is asked for.
-    More leaves Catch Me Up out when So far is all it would show.
+    More leaves Catch Me Up out when So far is all it would show, also when
+    the open panel was the first to find that out.
   - Last season's row, on a season's first episode, stays closed, and its
     text is neither read nor asked for until it is opened. Earlier episodes
     opens the episodes before the six in the recap, a page at a time.
@@ -2271,7 +2272,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     hiding the row and leaving an empty space. A movie shows So far alone.
     The line above Catch Me Up's text says when So far, or its translation,
     is still being written or could not be. It also shows beside older text
-    or a translated Previously on, and in So far's longer read. OK on an
+    or a translated Previously on, and in So far's longer read, and Try again
+    follows the text when So far could not be written. OK on an
     episode opens its longer read, and OK on a sentence its subtitle line.
     Left goes to Resume, Right returns; Back closes the line, the episode,
     then the panel, onto the More button or the episode card. The request

@@ -98,7 +98,10 @@ namespace recaps.flow
             ' awaited: { markKey: { language: true } }, the recaps the viewer
             ' opened that are not there yet, and the languages the server
             ' has named for each since.
-            grants: {}, awaited: {}, unasked: false, stale: true, wanted: "", wantedEpisode: "", fileId: util.text(about.fileId), resumePoint: 0,
+            ' waiting: { markKey: time }, those of a language the server turned
+            ' to while it takes no request, read again and asked for once it
+            ' does.
+            grants: {}, awaited: {}, waiting: {}, unasked: false, stale: true, wanted: "", wantedEpisode: "", fileId: util.text(about.fileId), resumePoint: 0,
             turns: { read: 0, episodes: 0 }, lastSeasonTurn: 0, episodeFailures: 0,
             ' Originals in a row that did not match the read before.
             mismatches: 0,
@@ -156,9 +159,9 @@ namespace recaps.flow
     end sub
 
     ' Try again: reads, and then asks for what is still missing. So far is
-    ' for where playback is once it has played on.
+    ' for where playback is once that is another point.
     sub retry(state as Object, now as Dynamic)
-        if isBehind(state)
+        if isBehind(state) or (state.section = SO_FAR and recaps.wire.pointOf(state.playhead) > recaps.wire.pointOf(state.at))
             select(state, SO_FAR, state.playhead, now)
             return
         end if
@@ -192,6 +195,9 @@ namespace recaps.flow
     sub dropAwaited(state as Object, only = "" as String)
         for each key in state.awaited.Keys()
             if isNamed(key, only) then state.awaited.Delete(key)
+        end for
+        for each key in state.waiting.Keys()
+            if isNamed(key, only) then state.waiting.Delete(key)
         end for
     end sub
 
@@ -265,6 +271,7 @@ namespace recaps.flow
         state.wanted = ""
         state.grants = {}
         state.awaited = {}
+        state.waiting = {}
         state.failures = 0
         state.turns.read = state.turns.read + 1
     end sub
@@ -411,6 +418,14 @@ namespace recaps.flow
     function nextStep(state as Object, now as Dynamic) as Object
         wake = quietEnd(state, now)
         if state.busy <> invalid then return { type: "wait", at: wake }
+        for each key in state.waiting.Keys()
+            if now >= state.waiting[key]
+                state.waiting.Delete(key)
+                state.due.read = now
+            else
+                wake = sooner(wake, state.waiting[key])
+            end if
+        end for
         for each op in ["lines", "read"]
             at = dueAt(state, op)
             if at <> invalid
@@ -421,8 +436,14 @@ namespace recaps.flow
         ask = nextAsk(state)
         waits = state.ledger.waitUntil
         while ask <> invalid and waits <> invalid and now < waits
-            ' Refused with the one the server answered: Try again shows then.
-            setMark(state, ask.key, { accepted: false, refused: true, until: waits })
+            if turned(state, ask)
+                state.waiting[markKey(state, ask.key)] = waits
+                wake = sooner(wake, waits)
+            else
+                ' Refused with the one the server answered: Try again shows
+                ' then.
+                setMark(state, ask.key, { accepted: false, refused: true, until: waits })
+            end if
             ask = nextAsk(state)
         end while
         if ask <> invalid
@@ -524,7 +545,7 @@ namespace recaps.flow
             section = sectionIn(read, kind)
             own = writtenKey(kind, section)
             if section <> invalid and isGranted(state, own)
-                if section.state = recaps.wire.NOT_STARTED and markOf(state, own) = invalid then return askJob(state, kind, own, "")
+                if section.state = recaps.wire.NOT_STARTED and markOf(state, own) = invalid and state.waiting[markKey(state, own)] = invalid then return askJob(state, kind, own, "")
                 key = translationKey(kind, section)
                 if key <> "" and isGranted(state, key) and markOf(state, key) = invalid then return askJob(state, kind, key, "")
             end if
@@ -632,7 +653,8 @@ namespace recaps.flow
                     state.originals = fresh
                     if upToIn(state.read) <> upToIn(fresh)
                         state.read.soFar = fresh.soFar
-                        revoke(state, recaps.wire.SO_FAR)
+                        closeGone(state)
+                        revokeAll(state, "|" + recaps.wire.SO_FAR)
                     end if
                 end if
                 state.due.read = now
@@ -711,7 +733,7 @@ namespace recaps.flow
             answers = hasLastSeason or kind <> recaps.wire.LAST_SEASON
             if answers and section = invalid
                 revokeAll(state, "|" + kind)
-            else if answers and turnsTo(state, kind, section) and section.state = recaps.wire.NOT_STARTED and isBehind(state)
+            else if answers and turnsTo(state, kind, section) and lacks(kind, section) and isBehind(state)
                 behind = true
             else if answers
                 own = writtenKey(kind, section)
@@ -753,8 +775,7 @@ namespace recaps.flow
             state.read = fresh
             state.held = invalid
         end if
-        ' The longer read open was of So far's text, which is gone.
-        if state.opened <> "" and openedEpisode(state) = invalid and not hasText(state.read.soFar) then state.opened = ""
+        closeGone(state)
         if state.original and state.originals = invalid then state.due.originals = now
         if waiting
             state.due.read = now + pollMs(state)
@@ -771,6 +792,20 @@ namespace recaps.flow
         languages = state.awaited[markKey(state, kind)]
         if languages = invalid or section.language = "" then return false
         return languages.Count() > 0 and not languages.DoesExist(section.language)
+    end function
+
+    ' Whether a request is for a recap in a language the server turned to,
+    ' after one it named before.
+    function turned(state as Object, ask as Object) as Boolean
+        languages = state.awaited[markKey(state, ask.kind)]
+        return languages <> invalid and languages.Count() > 1 and not ask.translates
+    end function
+
+    ' Whether something of a recap is still to be asked for: itself, or a
+    ' translation this app can draw.
+    function lacks(kind as String, section as Object) as Boolean
+        if section.state = recaps.wire.NOT_STARTED then return true
+        return translationKey(kind, section) <> "" and not isUndrawn(section)
     end function
 
     function hasText(section as Dynamic) as Boolean
@@ -844,14 +879,25 @@ namespace recaps.flow
         if upToIn(fresh) >= upToIn(state.read) then return
         state.read.soFar = fresh.soFar
         state.held = invalid
+        closeGone(state)
         dropOriginals(state, now)
+    end sub
+
+    ' Closes the title page's longer read of So far once its text is gone.
+    sub closeGone(state as Object)
+        if state.opened <> "" and openedEpisode(state) = invalid and not hasText(state.read.soFar) then state.opened = ""
     end sub
 
     ' What any read says of the file and of where the viewer resumes, which
     ' moves within a point too. A grant does not wait for its file, its
-    ' point, or So far itself to come back.
+    ' point, or So far itself to come back, nor for a recap that is off or
+    ' has nothing to say.
     sub takeTarget(state as Object, fresh as Object, now as Dynamic)
         if fresh.soFar = invalid then revokeAll(state, recaps.wire.SO_FAR)
+        for each kind in kinds(state)
+            section = sectionIn(fresh, kind)
+            if section <> invalid and not recaps.wire.hasRecap(section) then revokeAll(state, "|" + kind)
+        end for
         if fresh.target = invalid then return
         point = recaps.wire.pointOf(fresh.target.resumeSeconds)
         if point <> state.resumePoint then revokeAll(state, recaps.wire.SO_FAR)
@@ -931,13 +977,14 @@ namespace recaps.flow
         own = writtenKey(done.kind, section)
         if section.language <> "" then alsoAsked(state, own, section.state, waits)
         noteLanguage(state, done.kind, section)
-        if section.translation <> invalid and section.translation.state = recaps.wire.PREPARING then alsoAsked(state, "translate|" + done.kind + "|" + section.translation.language, recaps.wire.PREPARING, waits)
+        if section.translation <> invalid and section.translation.state <> recaps.wire.NOT_STARTED then alsoAsked(state, "translate|" + done.kind + "|" + section.translation.language, section.translation.state, waits)
     end sub
 
     sub alsoAsked(state as Object, key as String, reads as String, waits as Dynamic)
-        if state.grants[markKey(state, key)] <> invalid then return
-        state.grants[markKey(state, key)] = reads
-        setMark(state, key, { accepted: true, refused: false, until: waits, place: placeOf(state, "read") })
+        if state.grants[markKey(state, key)] = invalid
+            state.grants[markKey(state, key)] = reads
+            setMark(state, key, { accepted: true, refused: false, until: waits, place: placeOf(state, "read") })
+        end if
         if not stands(reads) then revoke(state, key)
     end sub
 
