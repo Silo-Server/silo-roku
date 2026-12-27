@@ -2193,16 +2193,18 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     language. Both the read's language and the language the request's answer
     names count as used; no language is asked for twice, so two servers that
     disagree cannot make the app ask forever. A refusal, a failure, or a
-    lost writer uses up only its own language. An answer without a
+    lost writer uses up only its own language, but a language named while
+    the server's wait runs waits for Try again. An answer without a
     `language` is not a language change.
   - What opening a section or Try again covers ends when the recap is ready,
     `empty`, or `off`, with another file or point, when access is lost, or
     when reading gives up. A section nobody opened is never covered. The new
     recap's translation is covered, as the first's was. If playback has
     moved more than 20 seconds past So far's point (as in a Watch Party or a
-    Remote group), the server would refuse that point, so So far is read
-    again at the current position and asked for there only if missing. Apple
-    and Android follow the same rule.
+    Remote group), So far is read again at the current position and asked
+    for there only if missing: the server refuses a point more than 30
+    seconds from the last progress report. Apple and Android follow the same
+    rule.
   - Waiting: `preparing` is read again every 3 seconds, then 6, then 10,
     with no limit, because reading picture subtitles can take minutes. The
     failure text shows only after three failed reads in a row.
