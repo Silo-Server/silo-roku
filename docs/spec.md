@@ -2170,41 +2170,42 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   Companion"). Nothing shows, and no space is kept, on a server without it.
   For a library whose owner has not turned recaps on, only Just said shows.
   - Spending: a recap may cost the server's owner money, so the app sends
-    `POST /api/v2/watch/{id}/companion/recaps` only once in each language
-    (below), only for a section the viewer has open, and only after a read of that section reports none
-    is stored or being written. After a refusal, a failure, or a writer that
-    went away (this Roku's or another client's), no retry is sent until the
-    viewer chooses Try again or reopens the section, and never before the
-    server's wait is over; nothing is sent again by a timer. The same holds
-    when a section's first read since opening has already come back and no
-    recap is stored after seeking back, or when a later read finds one
-    missing: it does not ask and shows the failure text with Try again. A
-    recap that first appears in a later read is not translated until the
-    viewer reopens the section. Playing, pausing, moving focus, and the
-    reads below never ask for a recap. One request goes at a time,
-    `Retry-After` is honored, and closing the surface ends its requests
-    (`source/recaps/flow.bs`).
-  - Another language: a recap is written from subtitles in one `language`,
-    and a server that cannot read those turns to another, so the recap
+    `POST /api/v2/watch/{id}/companion/recaps` only once per language
+    (below), only for a section the viewer has open, and only after a read
+    of that section reports none is stored or being written. After a
+    refusal, a failure, or a writer that went away (this Roku's or another
+    client's), no retry is sent until the viewer chooses Try again or
+    reopens the section, and never before the server's wait is over; nothing
+    is sent again by a timer. The same holds when a section's first read
+    since opening has already come back and no recap is stored after seeking
+    back, or when a later read finds one missing: it does not ask and shows
+    the failure text with Try again. A recap that first appears in a later
+    read is not translated until the viewer reopens the section. Playing,
+    pausing, moving focus, and the reads below never ask for a recap. One
+    request goes at a time, `Retry-After` is honored, and closing the
+    surface ends its requests (`source/recaps/flow.bs`).
+  - Another language: a recap is written from subtitles in one `language`.
+    A server that cannot read them turns to another language, and the recap
     asked for in the first is never written. Opening a section, or Try
     again, therefore covers one request for each language the server names
     for that recap, file, and So far point, until the recap is there. A
-    section that was already `preparing` when it opened counts as asked for
-    in its language. The languages used are the read's and the one the
-    request's answer names; none is asked for twice, so two servers that
+    section already `preparing` when it opened counts as asked for in its
+    language. Both the read's language and the language the request's answer
+    names count as used; no language is asked for twice, so two servers that
     disagree cannot make the app ask forever. A refusal, a failure, or a
     lost writer uses up only its own language. An answer without a
-    `language` is no change. It ends once the recap is ready, `empty`, or
-    `off`, with another file or point, when access is lost, or when reading
-    gives up. A section nobody opened is never covered. The new recap's
-    translation is, as the first's was. If playback went on more than 20
-    seconds past So far's point (a Watch Party, a Remote group), the
-    server would refuse that point, so So far is read again where playback
-    is and asked for there only if it is missing. Apple and Android follow
-    the same rule.
+    `language` is not a language change.
+  - What opening a section or Try again covers ends when the recap is ready,
+    `empty`, or `off`, with another file or point, when access is lost, or
+    when reading gives up. A section nobody opened is never covered. The new
+    recap's translation is covered, as the first's was. If playback has
+    moved more than 20 seconds past So far's point (as in a Watch Party or a
+    Remote group), the server would refuse that point, so So far is read
+    again at the current position and asked for there only if missing. Apple
+    and Android follow the same rule.
   - Waiting: `preparing` is read again every 3 seconds, then 6, then 10,
-    with no limit, since a server that reads picture subtitles can take
-    minutes. Only three failed reads in a row show the failure text.
+    with no limit, because reading picture subtitles can take minutes. The
+    failure text shows only after three failed reads in a row.
   - The button: Catch Up, a menu button with a sparkle, placed before
     Playback. Once the title plays, the player reads the capability and this
     file's `GET /api/v2/watch/{id}/companion`, both free. With recaps off, a
@@ -2245,10 +2246,10 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   - So far names a position near the last progress report the server
     accepted: the player posts one and waits for its answer first. Try
     again on So far is for where playback is by then.
-  - A video without subtitles the server can read (`empty`, reason
-    `no_subtitles`) says "No text subtitles for this video." in So far and
-    in a Catch Me Up with nothing else to show. More leaves Catch Me Up out
-    when So far was all there was, and nothing is asked for.
+  - When a video has no subtitles the server can read (`empty`, reason
+    `no_subtitles`), So far shows "No text subtitles for this video.", as
+    does a Catch Me Up with nothing else to show; no recap is asked for.
+    More leaves Catch Me Up out when So far is all it would show.
   - Last season's row, on a season's first episode, stays closed, and its
     text is neither read nor asked for until it is opened. Earlier episodes
     opens the episodes before the six in the recap, a page at a time.
@@ -2266,14 +2267,13 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     viewer stopped. An episode's summary takes up to three lines; the
     last row shown takes two or one when three do not fit, rather than
     hiding the row and leaving an empty space. A movie shows So far alone.
-    The line above the text says when So far, or its translation, is still
-    being written or could not be, also beside older text or a translated
-    Previously on, and in So far's longer read.
-    OK on an episode opens its longer read, and OK on a sentence its
-    subtitle line. Left goes to Resume, Right returns; Back closes the
-    line, the episode, then the panel, onto the More button or the episode
-    card. The request names the
-    episode, never the series, and the version Play would start
+    The line above Catch Me Up's text says when So far, or its translation,
+    is still being written or could not be. It also shows beside older text
+    or a translated Previously on, and in So far's longer read. OK on an
+    episode opens its longer read, and OK on a sentence its subtitle line.
+    Left goes to Resume, Right returns; Back closes the line, the episode,
+    then the panel, onto the More button or the episode card. The request
+    names the episode, never the series, and the version Play would start
     (`title_page=true`).
   - More leaves Catch Me Up out when there is nothing to recap: the page
     reads its target's recaps once the action row has focus and the version
@@ -3045,7 +3045,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | An episode card's context menu (hold Select) offers Catch Me Up and marks that episode watched or unwatched | Options (*) on the focused episode card opens it, with the same two rows (`components/screens/detail/DetailRecaps.bs`). More also keeps Mark Episode Watched or Unwatched for the episode Play plays | Roku has no press and hold: `*` opens every card's menu (section 5.3) |
 | Watch Companion's panels may use the system's glass and shadow | Opaque panels with a 1 px outline, and no shadow | Roku has no live blur, and text over a moving picture needs a still ground |
 | Watch Companion scrolls its text smoothly, and a row grows as its subtitle line opens | The list moves by whole rows and draws at once; eight or fewer reused rows are measured in the applied font (`components/views/RecapList`) | Each step redraws only the rows on screen, over a playing video on a 512 MB device |
-| Watch Companion shows a recap in the profile's app language | A profile whose app language Roku cannot draw or lay out (Arabic, Hebrew, Hindi, Japanese, Chinese, Korean and others, `recaps.wire.UNDRAWN`) sees the recap as written, and no translation is asked for. A recap written in such a language draws as boxes, as titles do. One is still asked for when the server names such a language, since its translation into a language Roku draws is readable | The packaged fonts lack those scripts, and Roku has no right-to-left layout (above); asking would spend the server owner's money on text nobody can read |
+| Watch Companion shows a recap in the profile's app language | A profile whose app language Roku cannot draw or lay out (Arabic, Hebrew, Hindi, Japanese, Chinese, Korean and others, `recaps.wire.UNDRAWN`) sees the recap as written, and no translation is asked for. A recap written in such a language draws as boxes, as titles do. The app still asks for a recap when the server names one of those languages, because its translation into a language Roku draws is readable | The packaged fonts lack those scripts, and Roku has no right-to-left layout (above); asking for a translation would spend the server owner's money on text nobody can read |
 | Catch Me Up names a date-numbered show's episode by its air date | By its season and episode number, "S01E04" | The Roku app has no episode labels anywhere yet |
 | More also offers Find Trailers and Watch Party where they apply | Shuffle, Show Series Info while the hero describes an episode, Favorites, the watched rows, Translate Description while the page offers it (section 5.6), and Watch Party where it applies ([`watch-party.md`](watch-party.md) section 4.1) | Scope (sections 3.3 and 3.4); Find Trailers (`POST /api/v2/catalog/items/{id}/trailers/refresh`, offered by `GET /api/v2/capabilities/trailers`) fetches remote videos, which Roku leaves out (next row) |
 | A box set card draws two sleeves peeking above its poster and a watched-progress bar along its foot | The poster with the BOX SET and film count pills, and "5 / 8 watched" in its caption | Roku cards draw no art outside their frame, and poster cards have no progress bar (5.5); the caption carries the count |
