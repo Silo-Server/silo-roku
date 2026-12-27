@@ -2662,9 +2662,11 @@ Settings and retains its seven-row scrolling window.
   `profile_device` overrides without touching subtitles or unrelated device
   preferences.
 - **Subtitles** (*Tracks and caption style*): under Subtitle Tracks, Language
-  (`playback.subtitle_language`), Behavior (`playback.subtitle_mode`), and
+  (`playback.subtitle_language`), Fallback subtitle language
+  (`playback.subtitle_fallback_language`, only where the server's settings
+  contract lists it), Behavior (`playback.subtitle_mode`), and
   Show Forced Subtitles (`playback.show_forced_subtitles`, inline switch). All
-  three write at `profile` scope first and automatically clear (`DELETE`) any
+  four write at `profile` scope first and automatically clear (`DELETE`) any
   stale `profile_device` override only after the profile write succeeds, while
   leaving series and library exceptions untouched. Below the tracks, a quiet
   non-interactive note reads `"Follows
@@ -3688,6 +3690,7 @@ playback keys the existing TV apps honor:
 | `player.video_skip_back_seconds`, `player.video_skip_forward_seconds` | Left/Right and Replay skip step |
 | `playback.audio_language` | Before settings manifest revision 35, No preference and Original language (`x-silo-original`) are distinct. From revision 35, Original language writes null. Stored `x-silo-original` and legacy `original` select that same row. Use Profile Setting removes the device override. Under Auto, a server with per-codec channel ceilings chooses the track. Otherwise Roku uses the version's `effective_audio_track_index`, then the preferred language's best mix (section 9.7). With no matching language or an original language preference, the watch projection lacks the item's original language, so Roku ranks playable defaults, playable mixes, defaults, then other mixes without favoring English. An explicit detail pick sends `audio_track_index` because the watch projection provides no track ID. |
 | `playback.subtitle_mode`, `playback.subtitle_language`, `playback.show_forced_subtitles` | The client picks the initial subtitle track from the first plan's subtitle inventory (section 9.7) |
+| `playback.subtitle_fallback_language` | The language Auto and Always on use when the preferred subtitle language has no track the Roku can show. In Auto, audio already in the fallback language gets no full subtitles. It does nothing with subtitles Off or without a preferred language, and a remembered track still wins over both. Playback and the detail page both read it only as the watch projection's `effective_subtitle_fallback_language`, which applies series and library values, so they name the same track |
 | `playback.preferred_quality`, `playback.max_bitrate_kbps` | `quality_preference` and `bandwidth_cap_kbps` sent with start; the cap goes with every later start and replan too, and a quality chosen in the Playback menu replaces the preference for that title |
 | `playback.intro_skip_mode` | Skip button versus automatic skip (`playback.auto_skip_intro` is deprecated) |
 | `playback.auto_skip_recap` | Recaps skip automatically instead of offering Skip Recap (section 5.7) |
@@ -3714,7 +3717,7 @@ controls (other than video skip intervals) and theme music use `profile_device`,
 with overridden Playback rows marked `Custom` and cleared as a group by Reset
 playback for this device (sending `DELETE` at `profile_device` for Playback
 keys only). App language writes at `profile` scope after clearing any stale
-`profile_device` override; the three subtitle track controls write at `profile`
+`profile_device` override; the four subtitle track controls write at `profile`
 scope first and clear any stale `profile_device` override only after the
 profile write succeeds (leaving series and library exceptions intact). Title
 art, video skip intervals, the

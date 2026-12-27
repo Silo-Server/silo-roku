@@ -9,7 +9,9 @@
 # source/playback/trickplay.bs); and the settings manifest's definitions for
 # the keys Settings edits (source/settings/settings.bs) with the option sets
 # they suggest from; and the buffering-quality conformance vectors, byte for
-# byte (source/playback/bufferingQuality.bs, source/playback/speedTest.bs). The server checkout is only read with git; this
+# byte (source/playback/bufferingQuality.bs, source/playback/speedTest.bs),
+# and the shared subtitle selection cases, also byte for byte
+# (playback.options.autoSubtitle). The server checkout is only read with git; this
 # never checks out, fetches, or edits anything there. Writes
 # tests/fixtures/SOURCE; running it again at the same commit changes nothing.
 #
@@ -17,7 +19,7 @@
 # The commit defaults to the pin below; fetch it in the checkout first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pinned=dc70f2a05148f08f3e4f8d71dc31173e4ffa612f
+pinned=b52dd81cf64f1095aa01c20142c7e97462a9de50
 server=${1:?usage: scripts/sync-fixtures.sh <silo-server checkout> [commit]}
 commit=${2:-$pinned}
 
@@ -93,7 +95,7 @@ SETTINGS = [
     "playback.auto_play_next", "playback.next_up_enabled", "playback.intro_skip_mode", "playback.auto_skip_credits", "playback.auto_skip_recap", "playback.buffering_quality_mode",
     "player.video_skip_back_seconds", "player.video_skip_forward_seconds",
     "catalog.hide_unwatched_episode_images", "catalog.hide_unwatched_episode_overviews",
-    "playback.subtitle_language", "playback.subtitle_mode", "playback.show_forced_subtitles",
+    "playback.subtitle_language", "playback.subtitle_fallback_language", "playback.subtitle_mode", "playback.show_forced_subtitles",
     "catalog.metadata_language",
     "ui.theme_music_enabled", "ui.theme_music_loop",
 ]
@@ -106,6 +108,8 @@ OPERATIONS_OUT = "openapi/catalog-operations.json"
 FIXTURE_OUT = "v2"
 VECTORS = "docs/design/schemas/buffering-quality/v1/vectors.json"
 VECTORS_OUT = "buffering-quality/vectors.json"
+SUBTITLES = "contracts/playback/subtitle-selection-conformance.json"
+SUBTITLES_OUT = "subtitle-selection/conformance.json"
 
 server, sha, out = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
 
@@ -196,6 +200,7 @@ write(out / MANIFEST_OUT, dump({
 }))
 
 write(out / VECTORS_OUT, show(VECTORS))
+write(out / SUBTITLES_OUT, show(SUBTITLES))
 
 date = subprocess.run(["git", "-C", server, "show", "-s", "--format=%cI", sha], check=True, capture_output=True, text=True).stdout.strip()
 lines = [
@@ -211,6 +216,7 @@ lines = [
 lines += [f"  {FIXTURES}/{body} -> tests/fixtures/{FIXTURE_OUT}/{body}" for body in bodies]
 lines.append(f"  {MANIFEST} -> tests/fixtures/{MANIFEST_OUT} (revision, option sets, and definitions of {', '.join(SETTINGS)})")
 lines.append(f"  {VECTORS} -> tests/fixtures/{VECTORS_OUT} (unchanged)")
+lines.append(f"  {SUBTITLES} -> tests/fixtures/{SUBTITLES_OUT} (unchanged)")
 write(out / "SOURCE", ("\n".join(lines) + "\n").encode())
 print(f"synced {len(kept)} schemas, {len(operations)} catalog operations, and {len(entries)} fixtures from {sha}")
 PY

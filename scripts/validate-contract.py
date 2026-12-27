@@ -583,7 +583,8 @@ def main():
             continue
         errors = []
         walk({"$ref": f"#/components/schemas/{schema}"}, json.loads(entry["request"]["body"]), schema, errors)
-        if errors:
+        # A 422 fixture shows the server refusing a body its schema rules out.
+        if errors and entry["expected_status"] != 422:
             failures += 1
             print(f"FAIL server fixture {entry['name']}: {errors}", file=sys.stderr)
 
