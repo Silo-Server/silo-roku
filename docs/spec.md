@@ -2167,8 +2167,22 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     on (section 5.9).
 - **Watch Companion.** Recaps written by the server's AI from subtitles, and
   the last lines said (silo-server `docs/playback-api.md`, "Watch
-  Companion"). Nothing shows, and no space is kept, on a server without it.
-  For a library whose owner has not turned recaps on, only Just said shows.
+  Companion"). Nothing shows, and no space is kept, on a server without it
+  or with it turned off. For a library whose owner has not turned recaps on,
+  only Just said shows.
+  - An admin can turn Watch Companion on or off for the server at any time
+    (`understory.enabled`, or `watch_companion.enabled` on earlier servers;
+    off by default). The app reads
+    `GET /api/v2/capabilities/watch-companion` each time a title page opens
+    and when playback starts, so a change takes effect without a restart. A
+    `409` response to any read or request means Watch Companion or the
+    library's recaps were turned off: an open wait ends with "Recaps aren't
+    available for this library.", nothing more is sent, and the menus offer
+    no Watch Companion entries until the capability is read again.
+  - A server update can make stored recaps stale, so one that was `ready`
+    may read `not_started` a moment later. It is then asked for as any other
+    missing recap is: only when the viewer opens its section or chooses Try
+    again.
   - Spending: a recap may cost the server's owner money, so the app sends
     `POST /api/v2/watch/{id}/companion/recaps` only once per language
     (below), only for a section the viewer has open, and only after a read
@@ -2207,7 +2221,18 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     rule.
   - Waiting: `preparing` is read again every 3 seconds, then 6, then 10,
     with no limit, because reading picture subtitles can take minutes. The
-    failure text shows only after three failed reads in a row.
+    failure text shows only after three failed reads in a row. A `404` or
+    `422` ends the wait at once, as when the title was removed.
+  - While text is on its way, pulsing placeholder rows reserve space under
+    the status line: three for a whole section, two for Previously on, and
+    one for So far on the timeline. A status line over older text pulses
+    instead. When the text arrives, the placeholders fade out, the new rows
+    fade in one after another within half a second, and existing rows glide
+    to their new positions. Text that arrives without a wait appears at
+    once, and any key ends the fade. Focus stays where it is. The audio
+    guide says what the page is waiting for, then the first new row, or that
+    it failed. If the viewer is on a row, the audio guide lets it finish
+    before announcing what is still being written or failed.
   - The button: Catch Up, a menu button with a sparkle, placed before
     Playback. Once the title plays, the player reads the capability and this
     file's `GET /api/v2/watch/{id}/companion`, both free. With recaps off, a
@@ -2267,9 +2292,13 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     Resume, which plays what the page's Play would and drops its play icon
     when a long label needs the room; at the right a timeline, oldest
     episode first, a hollow dot each, ending in a filled one where the
-    viewer stopped. An episode's summary takes up to three lines; the
-    last row shown takes two or one when three do not fit, rather than
-    hiding the row and leaving an empty space. A movie shows So far alone.
+    viewer stopped. A long episode summary splits into further rows of about
+    480 characters each, never inside a sentence; those further rows have no
+    heading or dot, and OK on them opens the same episode. An episode row
+    shows in full while focused, while So far takes up to three lines, as
+    its longer read has the rest. The last visible row takes one or two
+    lines when it is unfocused and does not fit in full, rather than being
+    hidden and leaving an empty space. A movie shows So far alone.
     The line above Catch Me Up's text says when So far, or its translation,
     is still being written or could not be. It also shows beside older text
     or a translated Previously on, and in So far's longer read. Try again
@@ -3048,7 +3077,8 @@ Roku as it is, and the work package that builds the change deletes the row.
 | A card's context menu (press and hold) offers Play or Resume on Continue Watching, Mark as Watched, Favorites, and Watchlist, and on Home Remove from Continue Watching or Next Up; a Watchlist or Favorites page drops a card whose flag turns off. History offers no removal | Options (*) on a focused card opens the same menu, in the same order, on Home, the library tabs, Browse, collections, Search, person pages, More Like This, box set pages and rows, and the Watchlist, Favorites, and History pages (`source/catalog/cardMenu.bs`); Favorites and Watchlist show only when the server offers the lists. History adds Remove from History (`POST /api/v2/history/remove`, the card's item, which for a series covers its episodes). A change shows on the card at once and goes back with the notice if refused; Home and Recommended read their rows again after one. A card read before another page's change takes the change when its menu opens | Roku has no press and hold: a list consumes OK on press. `*` is Roku's options key. Development builds keep `*` on Home's bar for the diagnostic screen |
 | An episode card's context menu (hold Select) offers Catch Me Up and marks that episode watched or unwatched | Options (*) on the focused episode card opens it, with the same two rows (`components/screens/detail/DetailRecaps.bs`). More also keeps Mark Episode Watched or Unwatched for the episode Play plays | Roku has no press and hold: `*` opens every card's menu (section 5.3) |
 | Watch Companion's panels may use the system's glass and shadow | Opaque panels with a 1 px outline, and no shadow | Roku has no live blur, and text over a moving picture needs a still ground |
-| Watch Companion scrolls its text smoothly, and a row grows as its subtitle line opens | The list moves by whole rows and draws at once; eight or fewer reused rows are measured in the applied font (`components/views/RecapList`) | Each step redraws only the rows on screen, over a playing video on a 512 MB device |
+| Watch Companion scrolls its text smoothly, and a row grows as its subtitle line opens | The list moves by whole rows and draws at once, except when a recap arrives after a wait; eight or fewer reused rows are measured in the applied font (`components/views/RecapList`) | Each step redraws only the rows on screen, over a playing video on a 512 MB device |
+| The web sweeps light across the line that says a recap is being written | Placeholder rows pulse under the status line, and a status line over older text pulses. On a low-memory device the recap appears at once, without the fade | A sweep across text needs a mask, which older Rokus cannot draw; a single opacity animation handled by Roku runs no script per frame |
 | Watch Companion shows a recap in the profile's app language | A profile whose app language Roku cannot draw or lay out (Arabic, Hebrew, Hindi, Japanese, Chinese, Korean and others, `recaps.wire.UNDRAWN`) sees the recap as written, and no translation is asked for. A recap written in such a language draws as boxes, as titles do. The app still asks for a recap when the server names one of those languages, because its translation into a language Roku draws is readable | The packaged fonts lack those scripts, and Roku has no right-to-left layout (above); asking for a translation would spend the server owner's money on text nobody can read |
 | Catch Me Up names a date-numbered show's episode by its air date | By its season and episode number, "S01E04" | The Roku app has no episode labels anywhere yet |
 | More also offers Find Trailers and Watch Party where they apply | Shuffle, Show Series Info while the hero describes an episode, Favorites, the watched rows, Translate Description while the page offers it (section 5.6), and Watch Party where it applies ([`watch-party.md`](watch-party.md) section 4.1) | Scope (sections 3.3 and 3.4); Find Trailers (`POST /api/v2/catalog/items/{id}/trailers/refresh`, offered by `GET /api/v2/capabilities/trailers`) fetches remote videos, which Roku leaves out (next row) |
