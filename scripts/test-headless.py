@@ -105,6 +105,7 @@ SHARDS = [
     # build players and detail pages.
     ("recaps", ["recaps"]),
     ("recaps-player", ["recaps/player.spec.bs"]),
+    ("recaps-pause", ["recaps/pause.spec.bs"]),
     ("recaps-detail", ["recaps/detail.spec.bs"]),
     # Watch Party's room logic (source/watchparty/) and its room Task.
     ("watchparty", ["watchparty"]),
