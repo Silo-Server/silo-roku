@@ -1,0 +1,391 @@
+import "pkg:/components/views/recaps.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/nav/player.bs"
+import "pkg:/source/playback/intent.bs"
+import "pkg:/source/playback/options.bs"
+import "pkg:/source/recaps/flow.bs"
+import "pkg:/source/recaps/view.bs"
+import "pkg:/source/recaps/wire.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' Watch Companion in the player (spec section 5.7): the Catch Up menu,
+' beside Audio, Subtitles, and Playback, whose page is the reader
+' (components/player/options/RecapReader). recaps.flow decides what is
+' asked; this gives it the playback facts, and carries out a jump or a
+' replay.
+'
+' Whether the button shows is known from two free reads once a title plays:
+' the server's capability, and this file's own companion read, whose
+' sections say "off" where the library's owner has not turned recaps on.
+' Without recaps, a version with text subtitles still offers Just said,
+' and the button says that. Neither read asks for a recap.
+'
+' Opening the reader pauses a film that was playing, and closing it plays
+' the film again, unless a play or pause from anywhere else, another item, an
+' error, or the session's end came between (m.recapHold). A Watch Party and
+' a Remote group are never paused.
+
+' The mode of the button: "", all of it, or Just said alone.
+const RECAPS_NONE = ""
+const RECAPS_ALL = "catchUp"
+const RECAPS_SAID = "justSaid"
+' A capability or library read that failed is tried again when the controls
+' next show, at most this often.
+const LIBRARY_RETRY_MS = 15000
+
+sub recapsInitPlayer()
+    recapInit()
+    m.recapMode = RECAPS_NONE
+    ' This file's companion read: { key, handle, known, off, at }.
+    m.recapLibrary = { key: "", handle: invalid, known: false, off: false, at: -LIBRARY_RETRY_MS }
+    ' When the capability was last asked for.
+    m.recapAskedAt = 0
+    ' What the reader has to do with whether the film plays, or invalid for
+    ' nothing: { attempt, plays, held, rested }. plays: what the film does
+    ' without the reader, by the viewer, or the phone or voice that spoke
+    ' last; held: the open reader keeps it paused meanwhile; rested: it was
+    ' seen paused since. It outlasts the reader until the film, which may be
+    ' loading, plays or pauses as it should.
+    m.recapHold = invalid
+    ' The last progress report the server accepted, { attempt, position },
+    ' and the positions of those on their way, by sequence.
+    m.recapReported = invalid
+    m.recapSent = {}
+    m.recapShown = ""
+end sub
+
+' --- The button -----------------------------------------------------------------------
+
+function recapsAttempt() as String
+    if m.state = invalid or m.state.attempt = invalid then return ""
+    return util.text(m.state.attempt.id)
+end function
+
+function recapsFile() as String
+    if m.state = invalid or m.state.plan = invalid or m.intent = invalid then return ""
+    return playback.intent.playingFile(m.state.plan.data, m.intent.fileId)
+end function
+
+' Another plan, or the title's first frame: another file, attempt, or item
+' starts over, and an open reader of the old one closes.
+sub recapsFollow()
+    if not m.titlePlayed or m.leaving then return
+    key = m.itemId + "|" + recapsFile() + "|" + recapsAttempt()
+    if key = m.recapLibrary.key
+        recapsOffer()
+        return
+    end if
+    if m.catchUp.flow <> invalid then closeOptionsPanel()
+    if m.recapLibrary.handle <> invalid then api.cancel(m.recapLibrary.handle)
+    m.recapLibrary = { key: key, handle: invalid, known: false, off: false, at: -LIBRARY_RETRY_MS }
+    m.recapAskedAt = recapNow()
+    if m.identity <> invalid and util.isObject(m.top.entry) and nav.player.identityOf(m.top.entry.params) <> invalid then m.catchUp.identity = m.identity
+    recapReadCapability()
+    recapsReadLibrary()
+    recapsOffer()
+end sub
+
+sub recapCapabilityChanged()
+    recapsReadLibrary()
+    recapsOffer()
+end sub
+
+' One free read of this file's recaps, for whether its library has them.
+sub recapsReadLibrary()
+    known = recapCapability()
+    if known = invalid and m.recapLibrary.key <> "" and recapNow() - m.recapAskedAt >= LIBRARY_RETRY_MS
+        m.recapAskedAt = recapNow()
+        recapReadCapability()
+    end if
+    if known = invalid or not known.recaps or m.recapLibrary.key = "" or m.recapLibrary.known or m.recapLibrary.handle <> invalid then return
+    if recapNow() - m.recapLibrary.at < LIBRARY_RETRY_MS then return
+    m.recapLibrary.at = recapNow()
+    m.recapLibrary.handle = recapSend(recaps.wire.readRequest(m.itemId, { fileId: recapsFile(), language: recapLanguage() }), "onRecapLibrary")
+end sub
+
+sub onRecapLibrary(event as Object)
+    handle = event.getRoSGNode()
+    if m.recapLibrary.handle = invalid or not handle.isSameNode(m.recapLibrary.handle) then return
+    m.recapLibrary.handle = invalid
+    result = api.resultOf(handle)
+    if not util.isObject(result) then return
+    if util.isTrue(result.ok)
+        read = recaps.wire.readOf(result.body)
+        m.recapLibrary.known = read <> invalid
+        m.recapLibrary.off = read <> invalid and read.previously.state = recaps.wire.OFF
+    else if util.isNumber(result.status) and result.status >= 400 and result.status < 500 and result.status <> 401 and result.status <> 429
+        ' A title or a feature the server refuses this viewer.
+        m.recapLibrary.known = true
+        m.recapLibrary.off = true
+        ' The Watch Companion went off since the capability was read, and
+        ' Just said with it.
+        if result.status = 409 then recapDoubtCapability()
+    end if
+    recapsOffer()
+end sub
+
+' The button as things stand: nothing until it is known what it holds, so
+' it never changes its name under the viewer.
+sub recapsOffer()
+    mode = RECAPS_NONE
+    known = recapCapability()
+    if known <> invalid and m.recapLibrary.key <> "" and not partyPreparing()
+        waits = known.recaps and not m.recapLibrary.known
+        if known.recaps and m.recapLibrary.known and not m.recapLibrary.off
+            mode = RECAPS_ALL
+        else if known.justSaid and not waits and recapsTextSubtitles()
+            mode = RECAPS_SAID
+        end if
+    end if
+    if mode = m.recapMode then return
+    ' An open reader keeps its sections; closing it comes back here.
+    if mode = RECAPS_SAID and m.catchUp.flow <> invalid then return
+    m.recapMode = mode
+    names = { audio: i18n.text("options.tabAudio"), subtitles: i18n.text("options.tabSubtitles"), catchUp: i18n.text("watchCompanion.button"), playback: i18n.text("player.hud.playback") }
+    if mode = RECAPS_SAID then names.catchUp = i18n.text("watchCompanion.tabs.justSaid")
+    m.overlay.saidOnly = mode = RECAPS_SAID
+    m.overlay.menuNames = names
+    refreshOptions()
+    refreshMenus()
+end sub
+
+' Whether the version has subtitles in text, which Just said reads.
+function recapsTextSubtitles() as Boolean
+    for each entry in playback.options.versionSubtitleEntries(m.version)
+        if entry.codec <> "" and Instr(1, playback.options.TEXT_CODECS, "|" + LCase(entry.codec) + "|") > 0 then return true
+    end for
+    return false
+end function
+
+function recapsOffered() as Boolean
+    return m.recapMode <> RECAPS_NONE
+end function
+
+' --- The reader ------------------------------------------------------------------------
+
+' The Catch Up menu opened (openMenu). What plays is read before the pause.
+sub recapsOpened()
+    position = recapsPosition()
+    ' Paused, or loading to open paused: a pause of the viewer's or the
+    ' room's, which the reader never takes for its own. One closed a moment
+    ' ago may have left the film to do something yet, which goes on from there.
+    hold = recapsHold()
+    paused = hold = invalid and (m.video.state = "paused" or (m.video.state <> "playing" and (m.pauseLoad <> invalid or util.isTrue(m.state.player.paused))))
+    movie = m.intent.kind <> "episode"
+    m.recapShown = ""
+    section = recaps.flow.firstSection({ recaps: m.recapMode = RECAPS_ALL, movie: movie, season: m.intent.seasonNumber, episode: m.intent.episodeNumber, paused: paused, position: position })
+    about = { contentId: m.itemId, fileId: recapsFile(), attemptId: recapsAttempt(), language: recapLanguage(), movie: movie, subtitleLanguage: recapsSubtitleLanguage() }
+    if not inParty() and not m.top.grouped and not paused
+        if hold = invalid then hold = { attempt: recapsAttempt(), plays: true }
+        hold.held = true
+        hold.rested = false
+        m.recapHold = hold
+        if m.video.state = "playing" or m.video.state = "paused" then m.video.control = "pause"
+    end if
+    recapOpen(about, section, position)
+    if m.recapReported <> invalid and m.recapReported.attempt = about.attemptId then recaps.flow.reported(m.catchUp.flow, m.recapReported.position)
+end sub
+
+' closeOptionsPanel, whatever closed it: the film goes on unless someone
+' paused it meanwhile.
+sub recapsClosed()
+    flow = m.catchUp.flow
+    if flow = invalid then return
+    if flow.recapsOff
+        ' The library's owner turned recaps off meanwhile.
+        m.recapLibrary.known = true
+        m.recapLibrary.off = true
+    end if
+    ' Or the server's did, and Just said went too.
+    if flow.refused then recapDoubtCapability()
+    recapClose()
+    hold = recapsHold()
+    if m.leaving or m.errorVisible
+        recapsKeepPause()
+    else if hold <> invalid
+        hold.held = false
+        if hold.plays
+            ' A load on its way would open paused only for the reader; what
+            ' it replaces stays as it is (togglePause).
+            m.pauseLoad = invalid
+            if m.video.state = "paused" and not loadPending() then m.video.control = "resume"
+        else if m.video.state = "paused" and not loadPending()
+            recapsKeepPause()
+        end if
+    end if
+    recapsOffer()
+end sub
+
+' m.recapHold while it is of this attempt, and nobody else's to decide.
+function recapsHold() as Dynamic
+    if m.recapHold <> invalid and (m.recapHold.attempt <> recapsAttempt() or inParty() or m.top.grouped) then m.recapHold = invalid
+    return m.recapHold
+end function
+
+' A phone or voice paused: closing the reader leaves the film paused, one
+' still loading too.
+sub recapsPaused()
+    hold = recapsHold()
+    if hold <> invalid then hold.plays = false
+end sub
+
+' One of them played: the film plays under an open reader too, one still
+' loading as soon as it can.
+sub recapsPlayed()
+    hold = recapsHold()
+    if hold = invalid then return
+    hold.plays = true
+    hold.held = false
+    m.pauseLoad = invalid
+end sub
+
+' The reader has nothing more to do with it: the viewer, a phone, or voice
+' played or paused, or playback goes elsewhere.
+sub recapsKeepPause()
+    m.recapHold = invalid
+end sub
+
+' Whether a load that opens paused (Player's onVideoState) does so only for a
+' reader closed meanwhile, and plays on.
+function recapsLetsPlay() as Boolean
+    hold = recapsHold()
+    if hold = invalid or hold.held or not hold.plays then return false
+    recapsKeepPause()
+    return true
+end function
+
+' From onVideoState, but for a load that opens paused. What a load on its way
+' is about to replace says nothing of the film.
+sub recapsVideoState(videoState as String)
+    hold = recapsHold()
+    if hold = invalid or loadPending() then return
+    if videoState = "buffering"
+        hold.rested = false
+    else if videoState = "paused"
+        if hold.held
+            hold.rested = true
+        else if hold.plays
+            m.video.control = "resume"
+        else
+            recapsKeepPause()
+        end if
+    else if videoState = "playing"
+        settled = hold.plays
+        if hold.held then settled = hold.rested
+        if settled
+            ' As it should, or resumed by someone else under the reader.
+            recapsKeepPause()
+        else
+            m.video.control = "pause"
+        end if
+    end if
+end sub
+
+' The position playback stands at, or a seek under way goes to.
+function recapsPosition() as Dynamic
+    position = m.state.player.position
+    if util.isNumber(m.state.seekTarget) then position = m.state.seekTarget
+    return position
+end function
+
+' From refreshChrome: a move back drops what is past it.
+sub recapsMoved(position as Dynamic)
+    flow = m.catchUp.flow
+    if flow = invalid then return
+    gen = flow.gen
+    recaps.flow.moved(flow, position, recapNow())
+    if flow.gen <> gen then recapStep()
+end sub
+
+function recapsSubtitleLanguage() as String
+    if m.state.plan = invalid then return ""
+    entry = playback.options.subtitleEntry(m.state.plan.data, playback.media.selectedSubtitle(m.state.plan.data))
+    if entry = invalid then return ""
+    return util.text(entry.language)
+end function
+
+sub recapDraw()
+    if m.optionsPanel = invalid or m.catchUp.flow = invalid then return
+    seat = { recaps: m.recapMode = RECAPS_ALL, movie: m.catchUp.flow.about.movie, split: playback.intent.isPart(m.watch, m.catchUp.flow.about.fileId), canSeek: not inParty() or util.isTrue(m.party.sync.canSeek) }
+    shown = recaps.view.reader(m.catchUp.flow, seat, optionsWords().strings, recapNow())
+    text = FormatJson(shown)
+    if text = m.recapShown then return
+    m.recapShown = text
+    m.optionsPanel.reader = shown
+end sub
+
+sub onReaderChose()
+    if m.optionsPanel = invalid then return
+    act = m.optionsPanel.readerAct
+    if recapAct(act) then return
+    if act.type = "section"
+        recaps.flow.select(m.catchUp.flow, act.id, recapsPosition(), recapNow())
+        recapStep()
+    else if act.type = "jump" or act.type = "replay"
+        recapsPlayFrom(act.seconds)
+    end if
+end sub
+
+' Closes the reader and plays from seconds; in a Watch Party, asks the
+' room to.
+sub recapsPlayFrom(seconds as Dynamic)
+    paused = m.video.state = "paused"
+    recapsKeepPause()
+    closeOptionsPanel()
+    if inParty()
+        viewerSeek(seconds)
+        return
+    end if
+    viewerSeek(seconds, paused)
+    if paused then viewerToggle()
+end sub
+
+' --- Progress reports --------------------------------------------------------------------
+
+' The session's own progress post, sent now rather than at its next tick.
+sub recapReport()
+    dispatch({ type: "tick" })
+end sub
+
+sub recapsReporting(command as Object)
+    key = command.session_id + "|" + command.sequence.ToStr()
+    ' A post sent again keeps the position it was made at.
+    if not m.recapSent.DoesExist(key) then m.recapSent[key] = m.state.player.position
+end sub
+
+sub recapsReportAnswered(command as Object, body as Dynamic)
+    key = command.session_id + "|" + command.sequence.ToStr()
+    position = m.recapSent[key]
+    ' Another session's answer says nothing of this attempt.
+    if m.state = invalid or m.state.attempt = invalid or command.session_id <> util.text(m.state.attempt.sessionId) then return
+    if not util.isObject(body) or body.kind <> "ok" or position = invalid then return
+    ' A report sent since, as one goes out when this one was late, still counts.
+    for each sent in m.recapSent.Keys()
+        if Val(sent.Split("|")[1]) <= command.sequence then m.recapSent.Delete(sent)
+    end for
+    m.recapReported = { attempt: recapsAttempt(), position: position }
+    if m.catchUp.flow = invalid or m.catchUp.flow.about.attemptId <> m.recapReported.attempt then return
+    recaps.flow.reported(m.catchUp.flow, position)
+    recapStep()
+end sub
+
+' A start is going out for a new attempt: the reader of the one before
+' closes, and the button waits for the new one's first frame.
+sub recapsAttemptEnded()
+    if m.recapLibrary.key = "" then return
+    if m.catchUp.flow <> invalid then closeOptionsPanel()
+    recapsClear()
+    refreshMenus()
+end sub
+
+' The item ended, or the player goes: nothing of it stays.
+sub recapsClear()
+    recapsKeepPause()
+    recapClose()
+    if m.recapLibrary.handle <> invalid then api.cancel(m.recapLibrary.handle)
+    m.recapLibrary = { key: "", handle: invalid, known: false, off: false, at: -LIBRARY_RETRY_MS }
+    m.recapReported = invalid
+    m.recapSent = {}
+    m.recapMode = RECAPS_NONE
+end sub
