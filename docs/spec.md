@@ -4209,8 +4209,13 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   turns the Video node's reports into its events. On Auto in Automatically
   (the default), two counted stalls within two minutes or one of 6 s, after
   a plan's 10 s grace, send a `quality_change` with `floor(delivered × 7 /
-  10)` as `observed_rebuffer`, then the undo card; a quality the viewer
-  picked, or Ask first, gets the prompt; Never only reports.
+  10)`, then the undo card; a quality the viewer picked, or Ask first, gets
+  the prompt; Never only reports. The request sets `bandwidth_estimate_source`
+  to `"observed_rebuffer"`, so the server learns the estimate as this Roku's
+  limit, only when the plan's segments arrived more slowly than it plays, or
+  on a progressive plan (which Roku cannot measure) once it has played. It
+  never sets that source after the Roku moved to another network while the
+  plan played (`docs/buffering-quality.md` section 4.2).
 - A wait is an outage, never a stall, while no media arrives: no
   `bufferingStatus.percentage` above the wait's last reading and no
   downloaded segment for 4 s on a progressive plan, 15 s on HLS, counted
