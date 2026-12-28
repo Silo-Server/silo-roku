@@ -1,5 +1,6 @@
 import "pkg:/components/theme/helpers.bs"
 import "pkg:/components/theme/recaps.bs"
+import "pkg:/source/platform/client.bs"
 import "pkg:/source/util/values.bs"
 
 ' The left column's least width, for "E2 · 21:04", and its most, past
@@ -7,14 +8,35 @@ import "pkg:/source/util/values.bs"
 const META_LEAST = 148
 const META_MOST = 260
 const META_GAP = 28
-' The lines of its summary a stop with focus shows at least.
+' The lines a stop whose longer read has the rest shows at least with focus.
 const FOCUSED_LINES = 2
+' An arrival, in seconds: placeholders leave, then rows come one after
+' another, by the last of ARRIVE_STAGGERED at the latest.
+const LEAVE_SECONDS = 0.16
+const GLIDE_SECONDS = 0.3
+const ARRIVE_DELAY = 0.1
+const ARRIVE_STEP = 0.04
+const ARRIVE_STAGGERED = 5
+const ARRIVE_SECONDS = 0.22
+const ARRIVAL_SECONDS = 0.52
 const SCROLL_MARK = 18
 const SCROLL_MARK_OPACITY = 0.6
 
 sub init()
     m.rows = []
     m.pool = []
+    m.made = 0
+    ' The rows drawn, in order: { key, kind, text, y, node }, and where the
+    ' list itself was then, which a status line above it moves.
+    m.shown = []
+    m.drawnAt = 0
+    ' The animation of an arrival under way, or invalid, and the placeholder
+    ' rows it fades out.
+    m.arrival = invalid
+    m.leaving = []
+    m.lowTier = invalid
+    ' What was last said of rows that wait.
+    m.saidWaits = ""
     ' A hidden row that measures those not drawn yet, and the heights known
     ' for the rows as they are, by index and whether the line is open.
     m.gauge = invalid
@@ -48,7 +70,16 @@ sub onRows()
     end if
     m.offset = -1
     measureMeta()
-    draw()
+    first = invalid
+    if m.top.arrives or m.arrival <> invalid
+        was = drawnNow()
+        takeLeaving()
+        draw(true)
+        first = arrive(was)
+    else
+        draw()
+    end if
+    sayNews(first)
 end sub
 
 sub onActive()
@@ -223,8 +254,12 @@ end function
 
 ' Shows the focused row, and the lines being written after it when they fit,
 ' moving the list by whole rows only as far as that takes. Only a stop at the
-' end is cut short, so the timeline does not stop before an empty space.
-sub draw()
+' end is cut short, so the timeline does not stop before an empty space. An
+' arrival under way ends at once, unless arriving, when arrive goes on from it.
+sub draw(arriving = false as Boolean)
+    if not arriving then settle()
+    m.shown = []
+    m.drawnAt = m.top.translation[1]
     count = m.rows.Count()
     room = m.top.height
     if m.at >= count then m.at = nearest(count - 1)
@@ -238,17 +273,17 @@ sub draw()
         while ending + 1 < count and not takesFocus(ending + 1)
             ending = ending + 1
         end while
-        if span(m.at, ending, room, FOCUSED_LINES) > room then ending = m.at
-        while m.first < m.at and span(m.first, ending, room, FOCUSED_LINES) > room
+        if span(m.at, ending, room, leastLines(ending)) > room then ending = m.at
+        while m.first < m.at and span(m.first, ending, room, leastLines(ending)) > room
             m.first = m.first + 1
         end while
         ' Lines before the first row that takes focus come back with it.
-        while m.first > 0 and not takesFocus(m.first - 1) and span(m.first - 1, ending, room, FOCUSED_LINES) <= room
+        while m.first > 0 and not takesFocus(m.first - 1) and span(m.first - 1, ending, room, leastLines(ending)) <= room
             m.first = m.first - 1
         end while
     end if
     ' No empty space under the end while rows wait above.
-    while m.first > 0 and count > 0 and span(m.first - 1, count - 1, room, FOCUSED_LINES) <= room
+    while m.first > 0 and count > 0 and span(m.first - 1, count - 1, room, leastLines(count - 1)) <= room
         m.first = m.first - 1
     end while
     y = topOffset(count, room)
@@ -260,7 +295,7 @@ sub draw()
             lines = 0
         end if
         height = heightOf(i, lines)
-        if used >= m.pool.Count() then m.pool.Push(m.top.createChild("RecapRow"))
+        if used >= m.pool.Count() then m.pool.Push(newRow())
         node = m.pool[used]
         place = placeOf(i, lines)
         ' The line to a row that does not fit would lead nowhere.
@@ -271,6 +306,7 @@ sub draw()
         node.callFunc("light", { row: focused and not jump, jump: focused and jump })
         node.translation = [0, y]
         node.visible = true
+        m.shown.Push({ key: m.rows[i].key, kind: m.rows[i].kind, text: wordsOf(m.rows[i]), y: y, node: node })
         used = used + 1
         y = y + height + m.top.gap
     end for
@@ -280,6 +316,150 @@ sub draw()
     right = m.top.width - 16
     m.scrollMarks[0].setFields({ visible: m.first > 0, translation: [right - 2 * SCROLL_MARK - 12, room + m.top.marksDown] })
     m.scrollMarks[1].setFields({ visible: m.first + used < count, translation: [right - SCROLL_MARK, room + m.top.marksDown] })
+end sub
+
+function newRow() as Object
+    node = m.top.createChild("RecapRow")
+    ' An animation finds it by its id.
+    node.id = "recapRow" + m.made.ToStr()
+    m.made = m.made + 1
+    return node
+end function
+
+function wordsOf(row as Object) as String
+    if row.kind = "action" then return row.label
+    if row.kind = "line" then return row.text
+    return row.heading + row.text
+end function
+
+' The least a row at the end with focus shows of its summary: all, unless
+' its longer read has the same text.
+function leastLines(index as Integer) as Integer
+    if util.isTrue(m.rows[index].current) then return FOCUSED_LINES
+    return 0
+end function
+
+' --- A recap's arrival -----------------------------------------------------------------
+
+' How each row on screen stands now, by key, in the middle of an arrival too.
+function drawnNow() as Object
+    out = {}
+    for each entry in m.shown
+        out[entry.key] = { text: entry.text, y: entry.node.translation[1] + movedBy(), opacity: entry.node.opacity }
+    end for
+    return out
+end function
+
+' How far up the list went since it was drawn, which its rows have to make up
+' for to stand still.
+function movedBy() as Float
+    return m.drawnAt - m.top.translation[1]
+end function
+
+' The placeholder rows that are over leave the pool, to fade out where they
+' are.
+sub takeLeaving()
+    for each node in m.leaving
+        node.translation = [0, node.translation[1] + movedBy()]
+    end for
+    for i = m.shown.Count() - 1 to 0 step -1
+        if m.shown[i].kind = "wait" and indexOf(m.shown[i].key) < 0
+            node = m.shown[i].node
+            node.translation = [0, node.translation[1] + movedBy()]
+            m.leaving.Push(node)
+            m.pool.Delete(i)
+        end if
+    end for
+end sub
+
+' Moves the rows from how they were (drawnNow) to how they are drawn. Gives
+' the first one that is new or changed, or invalid.
+function arrive(was as Object) as Dynamic
+    first = invalid
+    if m.arrival <> invalid then dropArrival()
+    if m.lowTier = invalid then m.lowTier = util.text(platform.current().memory.tier) = "low"
+    m.arrival = m.top.createChild("Animation")
+    m.arrival.setFields({ duration: ARRIVAL_SECONDS, easeFunction: "linear" })
+    for each node in m.pool
+        node.opacity = 1
+    end for
+    order = 0
+    for each entry in m.shown
+        old = was[entry.key]
+        comes = entry.kind <> "wait" and (old = invalid or old.text <> entry.text)
+        if comes and first = invalid then first = entry
+        ' The row with focus never goes, even for new text.
+        if comes and not (m.top.active and entry.key = m.top.focusedKey)
+            fade(entry.node, 0, 1, ARRIVE_DELAY + ARRIVE_STEP * order, ARRIVE_SECONDS)
+            if order < ARRIVE_STAGGERED then order = order + 1
+        else if old <> invalid
+            if old.opacity < 1 then fade(entry.node, old.opacity, 1, 0, ARRIVE_SECONDS)
+            if old.y <> entry.y
+                entry.node.translation = [0, old.y]
+                track("Vector2DFieldInterpolator", entry.node, "translation", [0, old.y], [0, entry.y], 0, GLIDE_SECONDS)
+            end if
+        end if
+    end for
+    for each node in m.leaving
+        fade(node, node.opacity, 0, 0, LEAVE_SECONDS)
+    end for
+    if m.lowTier or m.arrival.getChildCount() = 0
+        settle()
+    else
+        m.arrival.observeField("state", "onArrival")
+        m.arrival.control = "start"
+    end if
+    return first
+end function
+
+sub fade(node as Object, start as Float, goal as Float, delay as Float, seconds as Float)
+    node.opacity = start
+    track("FloatFieldInterpolator", node, "opacity", start, goal, delay, seconds)
+end sub
+
+' One field of node, from start to goal within the arrival.
+sub track(kind as String, node as Object, field as String, start as Dynamic, goal as Dynamic, delay as Float, seconds as Float)
+    keys = [0]
+    values = [start]
+    if delay > 0
+        keys.Push(delay / ARRIVAL_SECONDS)
+        values.Push(start)
+    end if
+    if delay + seconds < ARRIVAL_SECONDS
+        keys.Push((delay + seconds) / ARRIVAL_SECONDS)
+        values.Push(goal)
+    end if
+    keys.Push(1)
+    values.Push(goal)
+    m.arrival.createChild(kind).setFields({ key: keys, keyValue: values, fieldToInterp: node.id + "." + field })
+end sub
+
+sub onArrival()
+    if m.arrival <> invalid and m.arrival.state = "stopped" then settle()
+end sub
+
+' Ends an arrival with every row where it goes.
+sub settle()
+    if m.arrival = invalid then return
+    dropArrival()
+    for each node in m.leaving
+        node.visible = false
+        m.pool.Push(node)
+    end for
+    m.leaving = []
+    for each node in m.pool
+        node.opacity = 1
+    end for
+    for each entry in m.shown
+        entry.node.translation = [0, entry.y]
+    end for
+end sub
+
+sub dropArrival()
+    m.arrival.unobserveField("state")
+    m.arrival.control = "stop"
+    m.top.removeChild(m.arrival)
+    m.arrival = invalid
 end sub
 
 ' Where the first row goes: the middle, for a short list that is centred,
@@ -298,6 +478,22 @@ end function
 
 sub sayFocused()
     if takesFocus(m.at) then say(m.rows[m.at].speech)
+end sub
+
+' Rows set by themselves: the first that came after a wait (arrive's), unless
+' the viewer is on a row; else what the rows wait for now, or that it failed.
+sub sayNews(first as Dynamic)
+    waits = []
+    for each row in m.rows
+        if row.kind = "wait" then waits.Push(row.speech)
+    end for
+    said = m.saidWaits
+    m.saidWaits = waits.Join(". ")
+    if first <> invalid and not m.top.active
+        say(m.rows[indexOf(first.key)].speech)
+    else if m.saidWaits <> said
+        say(m.saidWaits)
+    end if
 end sub
 
 sub say(text as String)

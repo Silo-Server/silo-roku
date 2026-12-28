@@ -40,7 +40,6 @@
                           Watch Companion's menu button, 36 px: sparkles, and a
                           speech bubble with quotation marks while it offers
                           Just said alone
-  wait.png                Watch Companion's static hourglass, 36 px
   chevron_down.png, chevron_up.png, replay_mark.png
                           its rows' marks, 18 px: a closed and an open line, and
                           one OK plays from
@@ -371,15 +370,6 @@ def quote_bubble():
                  mark(18.5), mark(28.5))
 
 
-def hourglass():
-    """hourglass: two bars, and an outline narrowing to the middle."""
-    left = [(13, 8), (13, 14), (22, 24), (13, 34), (13, 40)]
-    right = [(GRID - px, py) for px, py in left]
-    return glyph(36, lambda x, y: in_rounded_rect(x, y, 8, 5, 40, 8.6, 1.5),
-                 lambda x, y: in_rounded_rect(x, y, 8, 39.4, 40, 43, 1.5),
-                 lambda x, y: near_polyline(x, y, left, 1.7), lambda x, y: near_polyline(x, y, right, 1.7))
-
-
 def chevron_vertical(up):
     points = [(6, 17), (24, 33), (42, 17)]
     if up:
@@ -427,7 +417,6 @@ def images():
     yield "stats.png", chart()
     yield "catch_up.png", sparkles()
     yield "just_said.png", quote_bubble()
-    yield "wait.png", hourglass()
     yield "chevron_down.png", chevron_vertical(False)
     yield "chevron_up.png", chevron_vertical(True)
     yield "replay_mark.png", replay_mark()
