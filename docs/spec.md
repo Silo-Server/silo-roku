@@ -2666,7 +2666,15 @@ Settings and retains its seven-row scrolling window.
   Show Forced Subtitles (`playback.show_forced_subtitles`, inline switch). All
   three write at `profile` scope first and automatically clear (`DELETE`) any
   stale `profile_device` override only after the profile write succeeds, while
-  leaving series and library exceptions untouched. Below the tracks, a quiet
+  leaving series and library exceptions untouched. Choosing Always on while no
+  subtitle language applies, from any scope, opens the Language row's list
+  under "Choose a subtitle language", without None. Choosing one saves the
+  language and Always on in one request (`PUT /api/v2/settings/values/batch`),
+  which stores both or neither; closing the list changes nothing. Focus returns
+  to Behavior either way. A server that does not report
+  `supports_batched_writes` saves Always on alone. While Always on has no
+  language, a note under Behavior reads "Choose a preferred subtitle language.
+  Without one, no subtitles are shown." Below the tracks, a quiet
   non-interactive note reads `"Follows
   Roku Settings › Accessibility › Captions."`.
 - **Account & Server** (*Servers, accounts, and sign-in*): active server info
