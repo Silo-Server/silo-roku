@@ -4346,8 +4346,8 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   it, unlike tvOS (assumption AG-320). Against another server it names that
   index, else the track the profile's audio language and the device's
   codecs choose (section 8.5), so decision D-6 knows the track. If the
-  effective track is surround Opus, or Opus that the start cannot claim
-  (section 9.2), it gives way to a same-language track that plays
+  effective track is surround Opus, or Opus that the container rule in
+  section 9.2 rules out, it gives way to a same-language track that plays
   unconverted. The other kind keeps the
   plan's own `selected_tracks` member, since a `track_change` without a
   subtitle means subtitles off, or, while another `track_change` is in
