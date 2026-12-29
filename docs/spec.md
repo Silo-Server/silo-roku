@@ -1077,8 +1077,13 @@ their existing HD/FHD assets.
       the layout response, including a collection row, loads through
       `GET /api/v2/home/sections/{id}/items` as focus approaches, two rows
       ahead of the visible rows, with up to four requests in flight at once.
-      Empty and failed rows make room for later headers, preserving the
-      20-row display budget.
+      Empty rows and rows the server refuses make room for later headers,
+      preserving the 20-row display budget. A row whose read gets no answer
+      is left out without a replacement. If no row can be read, Home shows
+      the error with Retry.
+    - A refresh reads the layout again. A row whose cards the layout omits
+      keeps the cards it showed until its own read answers as focus
+      approaches, and keeps them if that read fails.
   - Capabilities and short rows. `GET /api/v2/home/capabilities` is read once
     per server before the first Home or library rows and cached per server
     for the session. When `row_item_limit_max` is advertised,
