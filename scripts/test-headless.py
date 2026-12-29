@@ -103,6 +103,9 @@ SHARDS = [
     ("requests", ["requests"]),
     # Watch Party's room logic (source/watchparty/) and its room Task.
     ("watchparty", ["watchparty"]),
+    # The Explore all and Home layout specs build a full Home page each, and
+    # tipped the home shard over its heap on CI.
+    ("home-rows", ["home/exploreAll.spec.bs"]),
 ]
 
 
