@@ -42,6 +42,8 @@ sub init()
     ' catalog.rows records, one per row of m.content, in order.
     m.rows = []
     m.later = []
+    ' The error kind of the last row that failed since the layout arrived.
+    m.rowError = ""
     m.content = invalid
     ' Whether the list shows m.content: detach() takes it away under memory
     ' pressure, and answers arriving meanwhile change only m.content.
@@ -294,8 +296,8 @@ sub registerRow(row as Object, now as Integer)
     row.lowTier = m.lowTier
     row.cardRing = m.lowTier
     row.observeField("artFailed", "onArtFailed")
-    state = catalog.rowState.LOADED
-    if row.getChild(0).id = "" then state = catalog.rowState.PENDING
+    state = catalog.rowState.PENDING
+    if hasCards(row) then state = catalog.rowState.LOADED
     m.rows.Push(catalog.rows.newRow(row.id, state, now))
 end sub
 
@@ -317,18 +319,28 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
         return
     end if
     focused = invalid
+    previous = invalid
     if quiet then focused = focusKey()
-    ' A successful refresh supersedes any reads for the previous rows.
-    if quiet and m.source.surface = "home" then cancelPending()
+    if quiet and m.source.surface = "home"
+        if focused = invalid and focusGoal().row < m.rows.Count() then focused = followKey(focusGoal().row)
+        previous = m.content
+        ' A successful refresh supersedes any reads for the previous rows.
+        cancelPending()
+    end if
     m.layout = m.layout + 1
     m.rows = []
     m.later = []
+    m.rowError = ""
     if util.isObject(result.body) and type(result.body.later) = "roArray" then m.later = result.body.later
+    wanted = focused
+    if wanted = invalid then wanted = m.restoreKey
+    if wanted <> invalid then showLater(content, util.text(wanted.row))
     now = nowSeconds()
     for i = 0 to content.getChildCount() - 1
         registerRow(content.getChild(i), now)
     end for
     m.content = content
+    if previous <> invalid then keepCards(previous)
     publishKeys()
     sizeRows()
     overlayPrefetchRows()
@@ -347,6 +359,46 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
     end if
     plan()
 end sub
+
+' A row that took an empty row's place starts beyond the list's budget when
+' the layout is read again. Focus returns to it, so the headers up to it join
+' the list now; removeRow brings the list back to its budget.
+sub showLater(content as Object, key as String)
+    for i = 0 to m.later.Count() - 1
+        if m.later[i].id = key
+            for j = 0 to i
+                content.appendChild(catalog.rows.pendingRow(m.later.Shift()))
+            end for
+            return
+        end if
+    end for
+end sub
+
+' A Home refresh answers only the first rows' cards. The others keep the
+' cards previous showed for them, marked stale, so they are read again near
+' focus without going blank, and stay if that read fails.
+sub keepCards(previous as Object)
+    shown = {}
+    for each row in previous.getChildren(-1, 0)
+        if hasCards(row) then shown[row.id] = row
+    end for
+    for i = 0 to m.rows.Count() - 1
+        row = m.content.getChild(i)
+        old = shown[row.id]
+        if m.rows[i].state = catalog.rowState.PENDING and old <> invalid and old.sectionType = row.sectionType
+            moveCards(row, old)
+            row.shape = old.shape
+            m.rows[i].state = catalog.rowState.LOADED
+            m.rows[i].loadedAt = 0
+        end if
+    end for
+end sub
+
+' Whether row holds cards rather than placeholders.
+function hasCards(row as Object) as Boolean
+    first = row.getChild(0)
+    return first <> invalid and first.id <> ""
+end function
 
 ' Each row's geometry for its cards' shape, with room around each card for
 ' the focus scale (theme.browse.rowLayout), set before the list shows it.
@@ -575,13 +627,25 @@ sub onRow(entry as Object, result as Object, content as Dynamic)
         end if
     else if not result.ok and result.error.kind = "cancelled"
         record.state = record.prior
-    else if record.prior = catalog.rowState.LOADED
+    else if not result.ok and record.prior = catalog.rowState.LOADED
         ' A stale reload or a refresh that failed keeps the items it had.
         record.state = catalog.rowState.LOADED
         record.loadedAt = nowSeconds()
     else
         ' Spec section 5.8: a row that fails to load is left out.
-        removeRow(index)
+        unanswered = false
+        if not result.ok
+            m.rowError = result.error.kind
+            unanswered = m.rowError = "network" or m.rowError = "timeout"
+        end if
+        ' Without a connection a later row would fail too, so none takes
+        ' this one's place, and until a row has cards no more are read once
+        ' those already asked for have failed.
+        removeRow(index, not unanswered)
+        if unanswered and not anyCards()
+            if m.rows.Count() > 0 and not anyLoading() then failRows()
+            return
+        end if
     end if
     if m.restoreKey <> invalid then tryRestore(false)
     plan()
@@ -591,12 +655,44 @@ end sub
 ' row's shape, when it differs, replaces the pending row's, and so its
 ' geometry.
 sub replaceItems(row as Object, loaded as Object)
-    row.removeChildrenIndex(row.getChildCount(), 0)
-    row.appendChildren(loaded.getChildren(-1, 0))
-    row.totalCount = loaded.totalCount
+    moveCards(row, loaded)
     if loaded.shape = "" or loaded.shape = row.shape then return
     row.shape = loaded.shape
     sizeRows()
+end sub
+
+sub moveCards(row as Object, from as Object)
+    row.removeChildrenIndex(row.getChildCount(), 0)
+    row.appendChildren(from.getChildren(-1, 0))
+    row.totalCount = from.totalCount
+    ' The server names some rows after what they drew (Editorial Spotlight),
+    ' which a layout header does not say.
+    if from.title <> "" then row.title = from.title
+end sub
+
+function anyCards() as Boolean
+    for each row in m.content.getChildren(-1, 0)
+        if hasCards(row) then return true
+    end for
+    return false
+end function
+
+function anyLoading() as Boolean
+    for each record in m.rows
+        if record.state = catalog.rowState.LOADING then return true
+    end for
+    return false
+end function
+
+' No row could be read: the error with Retry, as a failed layout shows.
+sub failRows()
+    m.content.removeChildrenIndex(m.content.getChildCount(), 0)
+    m.rows = []
+    m.later = []
+    publishKeys()
+    sizeRows()
+    m.top.errorKind = m.rowError
+    m.top.state = "error"
 end sub
 
 ' A row far from focus keeps its place with a few placeholder cards.
@@ -611,13 +707,18 @@ sub dropRow(index as Integer)
     m.rows[index].state = catalog.rowState.DROPPED
 end sub
 
-sub removeRow(index as Integer)
+' With replace, the next header waiting beyond the list's budget joins it.
+sub removeRow(index as Integer, replace = true as Boolean)
     m.content.removeChildIndex(index)
     m.rows.Delete(index)
-    if m.later.Count() > 0
+    if replace and m.later.Count() > 0 and m.rows.Count() < catalog.rows.MAX_ROWS
         row = catalog.rows.pendingRow(m.later.Shift())
         registerRow(row, nowSeconds())
         m.content.appendChild(row)
+    end if
+    if m.rows.Count() = 0 and m.rowError <> ""
+        failRows()
+        return
     end if
     publishKeys()
     sizeRows()
