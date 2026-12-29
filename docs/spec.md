@@ -1085,7 +1085,8 @@ their existing HD/FHD assets.
       keeps the cards it showed until its own read answers as focus
       approaches, and keeps them if that read fails. A row already left out
       stays out so focus does not move. Home reads it in the background, and
-      if it has cards again, one more refresh brings it back.
+      if it has cards again, one more refresh brings it back, or a later one
+      if it would push the focused row out of the 20.
   - Capabilities and short rows. `GET /api/v2/home/capabilities` is read once
     per server before the first Home or library rows and cached per server
     for the session. When `row_item_limit_max` is advertised,
