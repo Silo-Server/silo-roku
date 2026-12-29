@@ -3867,7 +3867,15 @@ no per-build or per-cohort switches (decision D-7 of
   answer covers both: `CanDecodeAudio` takes no bit depth). A positive
   Opus probe establishes no surround support. Roku advertises Opus only
   with `codec_channel_ceilings_v1`, limiting it to two channels on
-  `original_http` because a 7.1 track can play silently (#163). DTS is not
+  `original_http` because a 7.1 track can play silently (#163). Roku lists
+  Opus for MKV and WebM but not MP4, and an MP4's stereo Opus plays silently
+  (#199). `original_http` has one audio codec list for all its containers, so
+  a start or replan claims Opus only when no file the plan may play has Opus
+  outside MKV (the server's container name for WebM too) or is a file outside
+  MKV whose audio codecs are not known. Those files are the version the
+  viewer chose, or under Auto every version the watch projection lists, since
+  the server may fall back to another. So under Auto an MKV's Opus is
+  converted when another version is an MP4 with Opus. DTS is not
   claimed until the server matches DTS variants (implementation plan S-8),
   because it would send a DTS-HD MA or DTS:X source as `dts`; DTS 5.1
   passthrough is still probed and names the output context. TrueHD, MLP, and
@@ -4337,7 +4345,9 @@ original 0.6 s before its first frame, to `decoder_no_output`.
   `effective_audio_track_index` knows no device, so the start does not echo
   it, unlike tvOS (assumption AG-320). Against another server it names that
   index, else the track the profile's audio language and the device's
-  codecs choose (section 8.5), so decision D-6 knows the track. The other kind keeps the
+  codecs choose (section 8.5), so decision D-6 knows the track; an effective
+  Opus track that is surround, or that the start cannot claim (section 9.2),
+  gives way to a same-language track that plays unconverted. The other kind keeps the
   plan's own `selected_tracks` member, since a `track_change` without a
   subtitle means subtitles off, or, while another `track_change` is in
   flight or waiting, the member that one asks for: an audio and a subtitle
