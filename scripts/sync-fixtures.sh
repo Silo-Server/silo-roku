@@ -51,7 +51,7 @@ OPERATIONS = {
 # Browse, search, and detail (source/catalog/), and the player's seek-bar
 # previews (source/playback/trickplay.bs); their parameters are kept too.
 CATALOG = {
-    "listUserLibraries", "listHomeSections", "getHomeSectionItems", "listLibrarySections", "getLibrarySectionItems",
+    "listUserLibraries", "listHomeSections", "getHomeLayout", "getHomeSectionItems", "listLibrarySections", "getLibrarySectionItems",
     "listCatalogItems", "getCatalogSearchCapabilities", "getCatalogItem", "listSeriesSeasons", "listSeasonEpisodes",
     "getWatchState", "getBranding", "getWatchTrickplay",
     # Detail supporting content: person metadata and recommendations.

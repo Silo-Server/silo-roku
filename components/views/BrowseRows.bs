@@ -38,14 +38,16 @@ sub init()
     m.clock = CreateObject("roDateTime")
     m.source = {}
     m.lowTier = false
+    m.limits = catalog.rowLimit.capability({})
     ' catalog.rows records, one per row of m.content, in order.
     m.rows = []
+    m.later = []
     m.content = invalid
     ' Whether the list shows m.content: detach() takes it away under memory
     ' pressure, and answers arriving meanwhile change only m.content.
     m.attached = true
     ' Requests sent: { handle, kind: "layout" | "row" | "capability", key,
-    ' refresh, layout, quiet, limit }.
+    ' refresh, layout, quiet, limited, included, homeLayout }.
     m.pending = []
     m.quietRefreshPending = false
     ' Counts the layouts applied; a row answer for an earlier one is dropped.
@@ -124,10 +126,16 @@ function load(source as Object) as Boolean
     m.top.state = "loading"
     ' Home's and a library's first rows wait for the server to say whether
     ' they can be short, once per server.
-    if not wholeRows() and knownItemLimit() = invalid
-        send(catalog.rowLimit.capabilityRequest(), { kind: "capability" }, "interactive")
-        m.capabilityTimer.control = "start"
-        return true
+    if not wholeRows()
+        m.serverKey = sessionOrigin()
+        if not m.global.hasField("sectionLimits") then m.global.addFields({ sectionLimits: {} })
+        m.limits = m.global.sectionLimits[m.serverKey]
+        if m.limits = invalid
+            m.limits = catalog.rowLimit.capability({})
+            send(catalog.rowLimit.capabilityRequest(), { kind: "capability" }, "interactive")
+            m.capabilityTimer.control = "start"
+            return true
+        end if
     end if
     sendLayout(false)
     return true
@@ -157,36 +165,23 @@ sub cancelQuietRefresh()
 end sub
 
 sub sendLayout(quiet as Boolean)
-    limit = 0
-    if not wholeRows() then limit = itemLimit()
-    send(layoutRequest(limit), { kind: "layout", quiet: quiet, limit: limit }, "interactive")
+    request = layoutRequest()
+    entry = { kind: "layout", quiet: quiet }
+    if not wholeRows()
+        entry.homeLayout = request.map.kind = catalog.kind.HOME_LAYOUT
+        entry.included = request.query.include_items <> invalid
+        entry.limited = request.query.item_limit <> invalid
+    end if
+    send(request, entry, "interactive")
 end sub
 
-' The item_limit the open server takes (catalog.rowLimit.itemLimit), or
-' invalid before it has said: m.global.sectionItemLimit holds each
-' server's answer for the session ({ sessionOrigin(): max }, 0 for none).
-function knownItemLimit() as Dynamic
-    if not m.global.hasField("sectionItemLimit") then return invalid
-    known = m.global.sectionItemLimit
-    origin = sessionOrigin()
-    if not util.isObject(known) or not known.DoesExist(origin) then return invalid
-    return catalog.rowLimit.itemLimit(known[origin])
-end function
-
-function itemLimit() as Integer
-    limit = knownItemLimit()
-    if limit = invalid then return 0
-    return limit
-end function
-
-sub rememberItemLimit(max as Integer)
-    if not m.global.hasField("sectionItemLimit") then m.global.addFields({ sectionItemLimit: {} })
-    known = m.global.sectionItemLimit
-    known[sessionOrigin()] = max
-    m.global.sectionItemLimit = known
+sub rememberLimits()
+    known = m.global.sectionLimits
+    known[m.serverKey] = m.limits
+    m.global.sectionLimits = known
 end sub
 
-' The open server's key in m.global.sectionItemLimit: its origin, after a
+' The open server's key in m.global.sectionLimits: its origin, after a
 ' prefix, since a field's AA drops an empty key.
 function sessionOrigin() as String
     session = api.session.current()
@@ -195,18 +190,14 @@ function sessionOrigin() as String
     return "origin:" + origin
 end function
 
-' The capability answered: a failure counts as no item_limit, as Android
-' TV's does. The rows go out with what it said.
+' Even without a capability answer Home can ask for the layout alone.
 sub onCapability(result as Object)
     m.capabilityTimer.control = "stop"
-    max = 0
-    if result.ok and util.isObject(result.body) and util.isNumber(result.body.max) then max = result.body.max
-    rememberItemLimit(max)
+    if result.ok and util.isObject(result.body) then m.limits = result.body
+    rememberLimits()
     sendLayout(false)
 end sub
 
-' The capability took too long: these rows go out without item_limit, and
-' the server counts as offering none this session, as on Android TV.
 sub onCapabilityTimeout()
     if not capabilityPending() then return
     for i = m.pending.Count() - 1 to 0 step -1
@@ -215,7 +206,7 @@ sub onCapabilityTimeout()
             m.pending.Delete(i)
         end if
     end for
-    rememberItemLimit(0)
+    rememberLimits()
     sendLayout(false)
 end sub
 
@@ -239,15 +230,16 @@ sub refreshWhole()
     refresh()
 end sub
 
-function layoutRequest(limit as Integer) as Object
+function layoutRequest() as Object
     if wholeRows()
         ' send adds to the request, so each read gets its own copy.
         request = {}
         request.Append(m.source.request)
         return request
     end if
-    if m.source.surface = "library" then return catalog.rowLimit.capped(catalog.request.librarySections(util.text(m.source.libraryId), m.lowTier), limit)
-    return catalog.rowLimit.capped(catalog.request.homeSections(m.lowTier), limit)
+    if m.source.surface = "library" then return catalog.rowLimit.capped(catalog.request.librarySections(util.text(m.source.libraryId), m.lowTier), m.limits.sections)
+    if m.source.dev <> invalid or util.isTrue(m.limits.legacy) then return catalog.rowLimit.capped(catalog.request.homeSections(m.lowTier), m.limits.sections)
+    return catalog.request.homeLayout(m.lowTier, m.limits.included, m.limits.row)
 end function
 
 sub send(request as Object, entry as Object, lane as String)
@@ -264,13 +256,7 @@ sub onResult(event as Object)
     if entry.kind = "capability"
         onCapability(result)
     else if entry.kind = "layout"
-        ' A server that stopped taking item_limit after offering it is
-        ' read again without it, and offers none this session.
-        if entry.limit > 0 and catalog.rowLimit.refused(result)
-            rememberItemLimit(0)
-            sendLayout(entry.quiet)
-            return
-        end if
+        if not result.ok and not wholeRows() and retryLayout(entry, result) then return
         onLayout(result, handle.content, entry.quiet)
         if m.quietRefreshPending
             m.quietRefreshPending = false
@@ -279,6 +265,38 @@ sub onResult(event as Object)
     else
         onRow(entry, result, handle.content)
     end if
+end sub
+
+' Drop optional parameters once if a server no longer accepts them.
+' With oversized included cards, fetch just the headers and let the
+' normal row loader isolate any individual row that cannot fit.
+function retryLayout(entry as Object, result as Object) as Boolean
+    if entry.homeLayout
+        if result.status = 404 or result.status = 405
+            m.limits.legacy = true
+        else if entry.included and (result.error.kind = "too_large" or catalog.rowLimit.refused(result, "include_items") or catalog.rowLimit.refused(result))
+            m.limits.included = 0
+            if catalog.rowLimit.refused(result) then m.limits.row = 0
+        else
+            return false
+        end if
+    else if entry.limited and catalog.rowLimit.refused(result)
+        m.limits.sections = 0
+    else
+        return false
+    end if
+    rememberLimits()
+    sendLayout(entry.quiet)
+    return true
+end function
+
+sub registerRow(row as Object, now as Integer)
+    row.lowTier = m.lowTier
+    row.cardRing = m.lowTier
+    row.observeField("artFailed", "onArtFailed")
+    state = catalog.rowState.LOADED
+    if row.getChild(0).id = "" then state = catalog.rowState.PENDING
+    m.rows.Push(catalog.rows.newRow(row.id, state, now))
 end sub
 
 sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
@@ -300,17 +318,15 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
     end if
     focused = invalid
     if quiet then focused = focusKey()
+    ' A successful refresh supersedes any reads for the previous rows.
+    if quiet and m.source.surface = "home" then cancelPending()
     m.layout = m.layout + 1
     m.rows = []
+    m.later = []
+    if util.isObject(result.body) and type(result.body.later) = "roArray" then m.later = result.body.later
     now = nowSeconds()
     for i = 0 to content.getChildCount() - 1
-        row = content.getChild(i)
-        row.lowTier = m.lowTier
-        row.cardRing = m.lowTier
-        row.observeField("artFailed", "onArtFailed")
-        state = catalog.rowState.LOADED
-        if row.getChild(0).id = "" then state = catalog.rowState.PENDING
-        m.rows.Push(catalog.rows.newRow(row.id, state, now))
+        registerRow(content.getChild(i), now)
     end for
     m.content = content
     publishKeys()
@@ -495,6 +511,7 @@ sub loadRow(index as Integer, refreshArt as Boolean)
     if lane = "prefetch" and util.isTrue(platform.current().memory.shedPrefetch) then return
     record.prior = record.state
     record.state = catalog.rowState.LOADING
+    limit = 0
     if own <> invalid
         ' A row's own request (Requests' rows) is sent as it is.
         request = own
@@ -502,11 +519,12 @@ sub loadRow(index as Integer, refreshArt as Boolean)
         if m.source.surface = "library"
             request = catalog.request.librarySectionItems(util.text(m.source.libraryId), record.key, m.lowTier)
         else
-            request = catalog.request.homeSectionItems(record.key, m.lowTier)
+            limit = m.limits.row
+            request = catalog.request.homeSectionItems(record.key, m.lowTier, limit)
         end if
         request = catalog.rowLimit.cappedRow(request)
     end if
-    send(request, { kind: "row", key: record.key, refresh: refreshArt, layout: m.layout }, lane)
+    send(request, { kind: "row", key: record.key, refresh: refreshArt, layout: m.layout, limited: limit > 0 }, lane)
 end sub
 
 '' A copy of the request row index loads its own items with
@@ -526,6 +544,13 @@ sub onRow(entry as Object, result as Object, content as Dynamic)
     index = rowIndexOf(entry.key)
     if index < 0 then return
     record = m.rows[index]
+    if util.isTrue(entry.limited) and not wholeRows() and catalog.rowLimit.refused(result)
+        m.limits.row = 0
+        rememberLimits()
+        record.state = record.prior
+        loadRow(index, entry.refresh)
+        return
+    end if
     if result.ok and content <> invalid and content.getChildCount() > 0
         followed = followKey(index)
         replaceItems(m.content.getChild(index), content)
@@ -589,6 +614,11 @@ end sub
 sub removeRow(index as Integer)
     m.content.removeChildIndex(index)
     m.rows.Delete(index)
+    if m.later.Count() > 0
+        row = catalog.rows.pendingRow(m.later.Shift())
+        registerRow(row, nowSeconds())
+        m.content.appendChild(row)
+    end if
     publishKeys()
     sizeRows()
     if m.rows.Count() = 0
@@ -698,7 +728,12 @@ sub tryRestore(final as Boolean)
     end for
     target = nav.focus.target(m.restoreKey, catalog.rows.layout(m.rows, keys), final)
     if target.kind = nav.restore.WAIT
-        if target.row < m.rows.Count() and catalog.rows.wantsLoad(m.rows[target.row], nowSeconds()) then loadRow(target.row, false)
+        if target.row >= m.rows.Count() then return
+        ' A refreshed Home layout may carry only the header of the row
+        ' being restored. Load around that row immediately, so it gets
+        ' the interactive lane even when memory pressure sheds prefetch.
+        if m.source.surface = "home" and m.rows[target.row].key = m.restoreKey.row and target.row <> focusGoal().row then jumpTo(target.row, 0)
+        if catalog.rows.wantsLoad(m.rows[target.row], nowSeconds()) then loadRow(target.row, false)
         return
     end if
     m.restoreKey = invalid

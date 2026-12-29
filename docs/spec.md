@@ -1037,9 +1037,9 @@ their existing HD/FHD assets.
   - Explore all (tvOS's `SectionExploreAllCard`, silo-apple `a65867ef`; Android
     TV's `TvExploreAllCard`): Home's and a library's Recommended rows show at
     most 20 cards, and a row with cards ends with an Explore all card (a row
-    of collections, above, has neither the cap nor the card), even
-    a short one, since the server drops titles another row already shows
-    and counts what is left: the row's page can hold more. A Continue
+    of collections, above, has neither the cap nor the card). Short rows keep
+    it because aggregate reads drop titles shown earlier, so the row page can
+    hold more, and Home layout rows keep that rule. A Continue
     Watching or Next Up row that shows its whole list has no card (owner's
     request, 2026-11-13, on every Silo client), since its page would hold
     the same cards. A row shows its whole list when its `section_type` is
@@ -1061,18 +1061,39 @@ their existing HD/FHD assets.
     when the row came back without one. A row loaded later (5.8) gets its
     card with its items, by the same rule. For You and the Calendar have no
     card.
-  - Short rows: when `GET /api/v2/home/capabilities` reports
-    `section_item_limit_max`, the Home and library section reads carry
-    `item_limit` of 20 (or that maximum, if lower), so the server sends no
-    more cards than a row shows. The answer is read once per server for the
-    session before Home's or a library's first rows; a read that fails or
-    takes over 3 seconds counts as none, as on Android TV. A section read
-    the server refuses with 422 for the unknown `item_limit` parameter is
-    read again without it, and that server gets none for the session. The
-    client cuts each row but a row of collections to 20 cards either way; a
-    section's own items read (`.../sections/{id}/items`) takes no
-    `item_limit`. A row of collections ignores `item_limit` on the server
-    too.
+  - Home layout. On first load and refresh, Home requests
+    `GET /api/v2/home/layout` because the aggregate Home response can exceed
+    Roku's 2 MiB decoded response budget. When
+    `GET /api/v2/home/capabilities` advertises `include_items_max`, the
+    layout request asks for up to four initial rows via `include_items`,
+    bounded by `include_items_max`. When `include_items_max` is absent, or
+    the capability read fails or takes over 3 seconds, Home requests the
+    layout without included cards. If a layout response with included cards
+    exceeds the 2 MiB decoded response budget or returns 422 for unknown
+    `include_items` or `item_limit`, Home retries `GET /api/v2/home/layout`
+    as headers only. If `GET /api/v2/home/layout` returns 404 or 405, Home
+    falls back to `GET /api/v2/home/sections`. Downgrades last the session.
+    - Layout headers give server order. Any row whose cards were omitted from
+      the layout response, including a collection row, loads through
+      `GET /api/v2/home/sections/{id}/items` as focus approaches, two rows
+      ahead of the visible rows, with up to four requests in flight at once.
+      Empty and failed rows make room for later headers, preserving the
+      20-row display budget.
+  - Capabilities and short rows. `GET /api/v2/home/capabilities` is read once
+    per server before the first Home or library rows and cached per server
+    for the session. When `row_item_limit_max` is advertised,
+    `GET /api/v2/home/layout` with cards and
+    `GET /api/v2/home/sections/{id}/items` send `item_limit` of 20 (or
+    `row_item_limit_max`, if lower). When
+    `section_item_limit_max` is advertised, the `GET /api/v2/home/sections`
+    fallback and `GET /api/v2/library/{id}/sections` send `item_limit` of 20
+    (or `section_item_limit_max`, if lower). A 422 response for an unknown
+    `item_limit` drops `item_limit` for that request family for the session
+    and retries once.
+    Individual library row requests
+    (`GET /api/v2/library/{id}/sections/{section_id}/items`) never send
+    `item_limit`. The client caps non-collection rows at 20 cards either way,
+    and a row of collections ignores `item_limit` on the server too.
 - **Row page** (tvOS's `SectionCatalogView`). Pushed from a row's Explore
   all card, without the top bar.
   - The row's title at (80, 88) in the collection page's title style, its
@@ -2799,9 +2820,10 @@ Roku as it is, and the work package that builds the change deletes the row.
 | A card without artwork shows its ThumbHash, or brand glows with a film or TV icon | The brand glows without an icon | Decoding a ThumbHash image costs CPU per card on low-cost hardware, and an icon would add a node to every card |
 | The hero backdrop decodes at the size it is shown | On the low tier it decodes at 819×504 and is stretched to 1229×756, on Home and detail pages alike | Plan section 4.6: texture memory on low-memory devices |
 | Home and a library's Recommended show every nonempty section the server returns, each with at most 20 cards and an Explore all card | At most 20 rows with cards; later sections do not show. Rows hold 20 cards and the Explore all card, as on tvOS; For You and Calendar rows hold 40 cards | Implementation plan section 4.8 bounds the metadata the rows keep, as well as their textures, on 512 MB devices |
+| Apple and Android main Home load aggregate `GET /api/v2/home/sections` with cross-row diversity filtering | Home uses `GET /api/v2/home/layout` and `GET /api/v2/home/sections/{id}/items` (like Web). Included and separate rows skip aggregate diversity filtering, so titles can repeat across rows | Aggregate Home can exceed Roku's 2 MiB decoded budget. An included layout may still exceed it and retries once bare (section 5.5) |
 | The row page reads 60 cards a page | 40, as Browse | Implementation plan section 4.8, as Browse (AG-631) |
 | The Explore all card has a 0.5 px white 8% outline | No outline | Half a pixel does not draw at 1080p, and the card's frame already rounds its corners (AG-632) |
-| A server's `section_item_limit_max` is remembered across launches, so the first Home read asks for short rows | Read once per server each session, before the first rows, as Android TV does | No registry write for a value one request finds; the first rows wait at most 3 seconds for it (AG-633) |
+| A server's `section_item_limit_max` is remembered across launches, so the first Home read asks for short rows | Home capabilities (`include_items_max`, `row_item_limit_max`, and `section_item_limit_max`) are read once per server each session before the first Home or library rows, as Android TV does for `section_item_limit_max` | No registry write is needed for a value one request finds. The first rows wait at most 3 seconds for it, and a failed or timed-out read requests the Home layout without included cards and omits `item_limit` (AG-633) |
 | The row page's empty and unavailable states have no button; Menu goes back | They have Back | A Roku state view needs a focus target, as the collection page's empty state has (AG-634) |
 | A mixed library's Movies or Series view keeps its type on the row page, reading on until six new cards match | Both types show, as on the rows | The rows do not narrow a mixed library's sections yet (AG-280), and the page shows what the row shows (AG-635) |
 | The row page keeps the pages it read when it shows again | It reads the row again after playback or a personal change | Continue Watching and Next Up move with playback, and Home and the list pages read again then too (AG-637) |
@@ -3549,15 +3571,16 @@ out of Browse's budget instead.
 The first release consumes:
 
 - `GET /api/v2/user/libraries` to decide which library tabs exist;
-- `GET /api/v2/home/sections` and `GET /api/v2/home/sections/{id}/items`;
-  a section of type `collection_posters` carries its cards in `collections`
-  on these and the library reads below (section 5.5);
-- `GET /api/v2/library/{id}/sections` and
-  `GET /api/v2/library/{id}/sections/{section_id}/items` for a library's
-  Recommended rows;
-- `GET /api/v2/home/capabilities` for `section_item_limit_max`, and then
-  `item_limit=20` on `GET /api/v2/home/sections` and
-  `GET /api/v2/library/{id}/sections` (section 5.5);
+- `GET /api/v2/home/capabilities` for `include_items_max`,
+  `row_item_limit_max`, and `section_item_limit_max` (section 5.5).
+- `GET /api/v2/home/layout` and `GET /api/v2/home/sections/{id}/items` for
+  Home (`row_item_limit_max`).
+- `GET /api/v2/home/sections` for Home fallback (`section_item_limit_max`) and
+  unchanged without `item_limit` for On Deck and Watch Party.
+  `collection_posters` uses `collections`.
+- `GET /api/v2/library/{id}/sections` (`section_item_limit_max`) and
+  `GET /api/v2/library/{id}/sections/{section_id}/items` (no `item_limit`) for
+  library Recommended rows.
 - `GET /api/v2/catalog?source=section&section_id={id}&scope=home`, or
   `scope=library&library_id={id}`, 40 cards a page with cursor pagination
   and the poster width, for a row's page;
