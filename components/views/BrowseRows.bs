@@ -44,11 +44,15 @@ sub init()
     m.later = []
     ' The error kind of the last row that failed since the layout arrived.
     m.rowError = ""
+    ' The keys of rows removed since load (keepOut), and whether one has
+    ' cards again and waits for a refresh to rejoin the list (onProbe).
+    m.removed = {}
+    m.rejoining = false
     m.content = invalid
     ' Whether the list shows m.content: detach() takes it away under memory
     ' pressure, and answers arriving meanwhile change only m.content.
     m.attached = true
-    ' Requests sent: { handle, kind: "layout" | "row" | "capability", key,
+    ' Requests sent: { handle, kind: "layout" | "row" | "probe" | "capability", key,
     ' refresh, layout, quiet, limited, included, homeLayout }.
     m.pending = []
     m.quietRefreshPending = false
@@ -117,6 +121,8 @@ end sub
 function load(source as Object) as Boolean
     cancelPending()
     m.quietRefreshPending = false
+    m.removed = {}
+    m.rejoining = false
     m.capabilityTimer.control = "stop"
     m.source = source
     m.lowTier = util.isTrue(source.lowTier)
@@ -159,7 +165,7 @@ sub cancelQuietRefresh()
     m.quietRefreshPending = false
     for i = m.pending.Count() - 1 to 0 step -1
         entry = m.pending[i]
-        if entry.kind = "layout" and entry.quiet
+        if entry.kind = "probe" or (entry.kind = "layout" and entry.quiet)
             api.cancel(entry.handle)
             m.pending.Delete(i)
         end if
@@ -264,6 +270,8 @@ sub onResult(event as Object)
             m.quietRefreshPending = false
             refresh()
         end if
+    else if entry.kind = "probe"
+        onProbe(entry, handle.content)
     else
         onRow(entry, result, handle.content)
     end if
@@ -302,6 +310,8 @@ sub registerRow(row as Object, now as Integer)
 end sub
 
 sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
+    rejoining = m.rejoining
+    m.rejoining = false
     if not result.ok or content = invalid
         ' A quiet refresh that failed keeps the rows on screen; whole rows
         ' wait the stale time again before the next try.
@@ -332,9 +342,8 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
     m.later = []
     m.rowError = ""
     if util.isObject(result.body) and type(result.body.later) = "roArray" then m.later = result.body.later
-    wanted = focused
-    if wanted = invalid then wanted = m.restoreKey
-    if wanted <> invalid then showLater(content, util.text(wanted.row), previous)
+    outside = []
+    if m.source.surface = "home" then outside = keepOut(content)
     now = nowSeconds()
     for i = 0 to content.getChildCount() - 1
         registerRow(content.getChild(i), now)
@@ -358,43 +367,57 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
         tryRestore(false)
     end if
     plan()
+    if not rejoining then probe(outside)
 end sub
 
-' A row that took an empty row's place starts beyond the list's budget when
-' the layout is read again. Focus returns to it, so the headers up to it join
-' the list, and as many rows without cards leave it: first those previous did
-' not show, which are the empty ones, then from the top.
-sub showLater(content as Object, key as String, previous as Dynamic)
-    for i = 0 to m.later.Count() - 1
-        if m.later[i].id = key
-            for j = 0 to i
-                content.appendChild(catalog.rows.pendingRow(m.later.Shift()))
-            end for
-            trimRows(content, previous)
-            return
-        end if
-    end for
-end sub
-
-' Brings content down to the list's budget, always keeping its last row.
-sub trimRows(content as Object, previous as Dynamic)
-    shown = {}
-    if previous <> invalid
-        for each row in previous.getChildren(-1, 0)
-            shown[row.id] = true
-        end for
-    end if
-    for each keepShown in [true, false]
-        i = 0
-        while content.getChildCount() > catalog.rows.MAX_ROWS and i < content.getChildCount() - 1
-            row = content.getChild(i)
-            if hasCards(row) or (keepShown and shown.DoesExist(row.id))
-                i = i + 1
+' Rows a Home refresh finds that were removed since load, empty or
+' unreadable: they stay out, since rejoining the list only to leave it again
+' would move the viewer's focus, and later headers fill the list's budget.
+' Returns their keys, to read out of sight (probe).
+function keepOut(content as Object) as Object
+    keys = []
+    for i = content.getChildCount() - 1 to 0 step -1
+        row = content.getChild(i)
+        if m.removed.DoesExist(row.id)
+            if hasCards(row)
+                m.removed.Delete(row.id)
             else
+                keys.Push(row.id)
                 content.removeChildIndex(i)
             end if
-        end while
+        end if
     end for
+    while content.getChildCount() < catalog.rows.MAX_ROWS and m.later.Count() > 0
+        fields = m.later.Shift()
+        if m.removed.DoesExist(fields.id)
+            keys.Push(fields.id)
+        else
+            content.appendChild(catalog.rows.pendingRow(fields))
+        end if
+    end while
+    return keys
+end function
+
+' Reads the rows keepOut left out, unless memory pressure sheds prefetch.
+sub probe(keys as Object)
+    if util.isTrue(platform.current().memory.shedPrefetch) then return
+    for each key in keys
+        send(rowRequest(key, m.limits.row), { kind: "probe", key: key }, "prefetch")
+    end for
+end sub
+
+' Once every probe has answered, a row that has cards again joins the list
+' with one more refresh, which puts focus back by key. That refresh does not
+' probe, so a row that keeps changing cannot refresh Home in a loop.
+sub onProbe(entry as Object, content as Dynamic)
+    if content <> invalid and content.getChildCount() > 0
+        m.removed.Delete(entry.key)
+        m.rejoining = true
+    end if
+    for each other in m.pending
+        if other.kind = "probe" then return
+    end for
+    if m.rejoining then refresh()
 end sub
 
 ' A Home refresh answers only the first rows' cards. The others keep the
@@ -591,18 +614,19 @@ sub loadRow(index as Integer, refreshArt as Boolean)
         ' A row's own request (Requests' rows) is sent as it is.
         request = own
     else
-        if m.source.surface = "library"
-            request = catalog.request.librarySectionItems(util.text(m.source.libraryId), record.key, m.lowTier)
-        else
-            limit = m.limits.row
-            request = catalog.request.homeSectionItems(record.key, m.lowTier, limit)
-        end if
-        request = catalog.rowLimit.cappedRow(request)
+        if m.source.surface <> "library" then limit = m.limits.row
+        request = rowRequest(record.key, limit)
     end if
     send(request, { kind: "row", key: record.key, refresh: refreshArt, layout: m.layout, limited: limit > 0 }, lane)
 end sub
 
-'' A copy of the request row index loads its own items with
+' The request for one Home or library row's items.
+function rowRequest(key as String, limit as Integer) as Object
+    if m.source.surface = "library" then return catalog.rowLimit.cappedRow(catalog.request.librarySectionItems(util.text(m.source.libraryId), key, m.lowTier))
+    return catalog.rowLimit.cappedRow(catalog.request.homeSectionItems(key, m.lowTier, limit))
+end function
+
+' A copy of the request row index loads its own items with
 ' (RowContent.itemsRequest), or invalid.
 function ownRequest(index as Integer) as Dynamic
     if m.content = invalid or index >= m.content.getChildCount() then return invalid
@@ -732,6 +756,7 @@ end sub
 
 ' With replace, the next header waiting beyond the list's budget joins it.
 sub removeRow(index as Integer, replace = true as Boolean)
+    m.removed[m.rows[index].key] = true
     m.content.removeChildIndex(index)
     m.rows.Delete(index)
     if replace and m.later.Count() > 0
@@ -750,6 +775,14 @@ sub removeRow(index as Integer, replace = true as Boolean)
         return
     end if
     goal = focusGoal()
+    ' The list can keep its ring at the same row number, now another row, or
+    ' follow the row up, and report either.
+    if index <= goal.row
+        for each row in [m.focusRow, m.focusRow - 1]
+            m.places.Push([row, 0])
+            m.places.Push([row, m.focusItem])
+        end for
+    end if
     if index < goal.row
         jumpTo(goal.row - 1, goal.item)
     else if index = goal.row
