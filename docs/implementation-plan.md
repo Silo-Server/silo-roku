@@ -354,7 +354,7 @@ functions, and set nodes.
   (`catalog.art.serverPath`), as the other apps do.
 - **Hero:** the backdrop decodes at its displayed rectangle: 1229×756 on FHD and
   819×504 on HD and on the low tier (a spec section 5.9 deviation for low-tier
-  sharpness). The cross-fade starts only after the incoming Poster reports
+  sharpness), or 300×185 for a poster in a backdrop's place. The cross-fade starts only after the incoming Poster reports
   `loadStatus="ready"`, and the outgoing Poster's `uri` is cleared when the fade
   ends.
 
