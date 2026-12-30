@@ -47,7 +47,20 @@ import "pkg:/source/playback/seek.bs"
 '   {type: "hide"}: hide them, drop a pending seek, and end Replay's
 '     caption span, as when an error screen or Up Next covers the player.
 '
+'   {type: "content", rows, returnTitle, returns}: for a title, the rows under
+'     the buttons in order, each { id, count, start } with the card a row is
+'     entered at; whether the title left for this one can be gone back to;
+'     and whether a jump offers the way back (not in a Watch Party).
+'   {type: "jumped", from}: a chapter was chosen while from played.
+'
+' A film or an episode (channel "") has the controls of silo-apple's one
+' player HUD: Up, Down and OK open them on Pause, Left and Right skip with
+' the timeline alone, and rows of cards stand under the buttons. A TV
+' channel keeps the row it had until it moves over too.
+'
 ' Commands:
+'   {type: "openRow", row, index}: OK on a card.
+'   {type: "returnTitle"}: back to the title left for this one.
 '   {type: "visibility", shown}: the controls appeared or hid.
 '   {type: "seek", position, resume}: commit a seek to a source position;
 '     resume is true when Play commits it while paused, so playback resumes
@@ -93,6 +106,17 @@ namespace playback.controls
     ' A committed position this close to the playing one is not a seek.
     const SEEK_EPSILON = 0.5
     const SCRUBBER = "scrubber"
+    ' A title's timeline stands alone this long after a skip.
+    const PEEK_MS = 3000
+    ' "Return to 18:50" stays this long after a jump of more than
+    ' RETURN_SECONDS along the timeline or to a chapter.
+    const RETURN_MS = 6000
+    const RETURN_SECONDS = 30
+    const RETURN_TO = "returnTo"
+    ' Back to the title left for this one, after Pause.
+    const RETURN_TITLE = "returnTitle"
+    ' The rows under a title's buttons have focus; state.row says which.
+    const CARDS = "row"
     const PLAY_PAUSE = "playPause"
     ' The skip pills, focusable while the controls show (spec section 5.7):
     ' Skip Intro, and the segment pill, Skip Recap or Skip Credits.
@@ -163,6 +187,21 @@ namespace playback.controls
             hiddenLadder: false,
             movedAt: invalid,
             climbAt: invalid,
+            ' A title's: the timeline shows alone until then; a spot is being
+            ' picked on it, and whether that paused the picture; the rows, the
+            ' one with focus, and the card each was left at; the way back
+            ' after a jump, { position, since, until }, and whether jumps
+            ' offer one; the title left for this one can be gone back to.
+            peekUntil: invalid,
+            picking: false,
+            pickPaused: false,
+            rows: [],
+            row: "",
+            cards: {},
+            undo: invalid,
+            returns: true,
+            returnTitle: false,
+            now: 0,
             ' Replay's caption span: { until, pending, active }: pending while
             ' its seek waits to commit, active while captions are forced.
             replay: invalid
@@ -172,6 +211,7 @@ namespace playback.controls
     function reduce(state as Object, event as Object, now as Dynamic) as Object
         out = []
         t = event.type
+        state.now = now
         if t = "key"
             advance(state, now, out)
             if event.press
@@ -185,7 +225,15 @@ namespace playback.controls
         else if t = "content"
             if util.isBoolean(event.episode) then state.episode = event.episode
             if type(event.menus) = "roArray" then state.menus = event.menus
+            if util.isBoolean(event.returnTitle) then state.returnTitle = event.returnTitle
+            if util.isBoolean(event.returns)
+                state.returns = event.returns
+                if not event.returns then dropReturn(state)
+            end if
+            if type(event.rows) = "roArray" then keepRow(state, event.rows)
             keepButton(state)
+        else if t = "jumped"
+            offerReturn(state, event.from, state.position)
         else if t = "channel"
             state.channel = util.text(event.mode)
             state.canStep = util.isTrue(event.canStep)
@@ -203,6 +251,7 @@ namespace playback.controls
             reveal(state, event.button, now, out)
         else if t = "hide"
             cancel(state)
+            state.peekUntil = invalid
             endReplay(state, out)
             if state.shown then hide(state, out)
         end if
@@ -217,6 +266,8 @@ namespace playback.controls
         if held <> invalid and not held.ladder then wake = earliest(wake, held.at + HOLD_MS)
         if state.rate <> 0 then wake = earliest(wake, state.movedAt + TICK_MS)
         wake = earliest(wake, state.commitAt)
+        if not state.shown and state.pending = invalid then wake = earliest(wake, state.peekUntil)
+        if state.undo <> invalid and state.focus <> RETURN_TO then wake = earliest(wake, state.undo.until)
         if state.shown then wake = earliest(wake, state.hideAt)
         return wake
     end function
@@ -227,15 +278,24 @@ namespace playback.controls
     ' menus gives them), and Close. A TV channel has no Up Next: Go to live
     ' while behind, the channel buttons, Full Guide and Channels take its
     ' place.
-    function buttons(episode as Boolean, menus = invalid as Dynamic, channel = "" as String, canStep = false as Boolean) as Object
-        out = ["skipBack", PLAY_PAUSE, "skipForward"]
-        if channel <> ""
-            if channel = CHANNEL_BEHIND then out.Push(GO_LIVE)
-            if canStep then out.Append([CHANNEL_DOWN, CHANNEL_UP])
-            out.Append([GUIDE, CHANNELS])
-        else if episode
-            out.Push("upNext")
+    '
+    ' A title has Pause, the way back to the title left for it, its menus
+    ' with Subtitles first, and Next episode.
+    function buttons(episode as Boolean, menus = invalid as Dynamic, channel = "" as String, canStep = false as Boolean, returnTitle = false as Boolean) as Object
+        if channel = ""
+            if type(menus) <> "roArray" then menus = [MENU_PLAYBACK]
+            out = [PLAY_PAUSE]
+            if returnTitle then out.Push(RETURN_TITLE)
+            for each menu in ["subtitles", "audio", MENU_PLAYBACK]
+                if util.contains(menus, menu) then out.Push(menu)
+            end for
+            if episode then out.Push("upNext")
+            return out
         end if
+        out = ["skipBack", PLAY_PAUSE, "skipForward"]
+        if channel = CHANNEL_BEHIND then out.Push(GO_LIVE)
+        if canStep then out.Append([CHANNEL_DOWN, CHANNEL_UP])
+        out.Append([GUIDE, CHANNELS])
         if type(menus) = "roArray" then out.Append(menus) else out.Push(MENU_PLAYBACK)
         out.Push("close")
         return out
@@ -243,7 +303,26 @@ namespace playback.controls
 
     ' The buttons that show now.
     function present(state as Object) as Object
-        return buttons(state.episode, state.menus, state.channel, state.canStep)
+        return buttons(state.episode, state.menus, state.channel, state.canStep, state.returnTitle)
+    end function
+
+    function isTitle(state as Object) as Boolean
+        return state.channel = ""
+    end function
+
+    ' The one button in the corner of a title: a skip pill, timed or
+    ' returned, else the way back after a jump. "" for none.
+    function corner(state as Object) as String
+        if hasSkip(state) then return SKIP_INTRO
+        if hasSegment(state) then return SKIP_SEGMENT
+        if state.undo <> invalid then return RETURN_TO
+        return ""
+    end function
+
+    ' A title's timeline shows by itself: after a skip, and while one is
+    ' chosen with the controls hidden.
+    function timelineAlone(state as Object) as Boolean
+        return isTitle(state) and not state.shown and (state.pending <> invalid or state.peekUntil <> invalid)
     end function
 
     ' A button that went hands focus to play/pause, or, with its menu open
@@ -252,7 +331,7 @@ namespace playback.controls
         shown = present(state)
         if not util.contains(shown, state.focus) and isButton(state.focus)
             state.focus = PLAY_PAUSE
-            if state.options then state.focus = SCRUBBER
+            if state.options and not isTitle(state) then state.focus = SCRUBBER
         end if
         if not util.contains(shown, state.lastButton) then state.lastButton = PLAY_PAUSE
     end sub
@@ -268,10 +347,71 @@ namespace playback.controls
         return 0
     end function
 
+    ' New rows. The one with focus keeps it, and its card, wherever it now
+    ' stands; when it went, focus is on the button left last.
+    sub keepRow(state as Object, rows as Object)
+        state.rows = rows
+        if state.focus <> CARDS then return
+        row = rowOf(state, state.row)
+        if row = invalid or row.count < 1
+            leaveRow(state)
+        else if state.cards[row.id] >= row.count
+            state.cards[row.id] = row.count - 1
+        end if
+    end sub
+
+    function rowOf(state as Object, id as String) as Dynamic
+        for each row in state.rows
+            if row.id = id then return row
+        end for
+        return invalid
+    end function
+
+    ' The card with focus, or -1.
+    function card(state as Object) as Integer
+        if state.focus <> CARDS then return -1
+        return state.cards[state.row]
+    end function
+
+    ' A row is entered at the card it was left at, the first time at its start.
+    sub enterRow(state as Object, row as Object)
+        index = state.cards[row.id]
+        if index = invalid then index = playback.values.number(row.start, 0)
+        if index >= row.count then index = row.count - 1
+        if index < 0 then index = 0
+        state.cards[row.id] = index
+        state.row = row.id
+        state.focus = CARDS
+    end sub
+
+    sub leaveRow(state as Object)
+        state.row = ""
+        state.focus = PLAY_PAUSE
+        if util.contains(present(state), state.lastButton) then state.focus = state.lastButton
+    end sub
+
+    ' The row after (1) or before (-1) the one with focus, or the first from
+    ' the buttons; Up from the first goes back to the buttons.
+    sub moveRow(state as Object, delta as Integer)
+        at = -1
+        for i = 0 to state.rows.Count() - 1
+            if state.focus = CARDS and state.rows[i].id = state.row then at = i
+        end for
+        at = at + delta
+        while at >= 0 and at < state.rows.Count()
+            if state.rows[at].count > 0
+                enterRow(state, state.rows[at])
+                return
+            end if
+            at = at + delta
+        end while
+        if at < 0 then leaveRow(state)
+    end sub
+
     ' Whether focus is a transport button rather than the scrubber or a
     ' pill.
     function isButton(focus as String) as Boolean
-        return focus <> SCRUBBER and focus <> SKIP_INTRO and focus <> SKIP_SEGMENT and focus <> BUFFER_PRIMARY and focus <> BUFFER_SECONDARY
+        return focus <> SCRUBBER and focus <> CARDS and focus <> RETURN_TO and focus <> SKIP_INTRO and focus <> SKIP_SEGMENT and focus <> BUFFER_PRIMARY and focus <> BUFFER_SECONDARY
     end function
 
     ' Whether a seek is being chosen: merged skips, Replay, or the ladder.
@@ -315,12 +455,17 @@ namespace playback.controls
         end if
         if state.rate <> 0
             scanKey(state, key, now, out)
+        else if state.picking and (key = "up" or key = "down" or key = "options")
+            ' OK or Back ends the choice first.
         else if (key = "left" or key = "right") and not state.shown and state.bufferingPill = "prompt" and not state.skipButton and not state.segmentButton
             ' With the controls hidden, Left and Right move between the
             ' prompt's actions; on the undo card they skip.
             if key = "left" then state.bufferFocus = "primary" else state.bufferFocus = "secondary"
         else if key = "left" or key = "right"
-            if state.shown and state.focus <> SCRUBBER
+            if state.shown and state.focus = CARDS
+                index = state.cards[state.row] + direction(key)
+                if index >= 0 and index < rowOf(state, state.row).count then state.cards[state.row] = index
+            else if state.shown and state.focus <> SCRUBBER
                 moveFocus(state, key)
             else
                 ' With the controls hidden they show only once the key is
@@ -339,8 +484,10 @@ namespace playback.controls
             replay(state, now)
             reveal(state, SCRUBBER, now, out)
         else if key = "play"
+            ' A title that goes on needs no controls.
+            starts = isTitle(state) and state.paused and not state.shown
             playKey(state, out)
-            reveal(state, firstFocus(state), now, out)
+            if not starts then reveal(state, firstFocus(state), now, out)
         else if key = "OK"
             okKey(state, now, out)
         else if key = "up"
@@ -352,7 +499,9 @@ namespace playback.controls
         else if key = "down"
             ' Info opens only with the controls hidden; Down from the
             ' transport does nothing (Silo's choice over tvOS's Info).
-            if not state.shown
+            if not state.shown and isTitle(state)
+                reveal(state, firstFocus(state), now, out)
+            else if not state.shown
                 menuCommand(state, MENU_INFO, out)
             else
                 moveDown(state)
@@ -379,7 +528,11 @@ namespace playback.controls
             return
         end if
         skipBy(state, direction(key), now)
-        reveal(state, SCRUBBER, now, out)
+        if isTitle(state) and not state.shown
+            state.peekUntil = now + PEEK_MS
+        else
+            reveal(state, SCRUBBER, now, out)
+        end if
     end sub
 
     ' While the ladder runs, Left and Rewind step it down and Right and
@@ -390,9 +543,9 @@ namespace playback.controls
             moveLadder(state, now)
             state.rate = stepRate(state.rate, direction(key))
             holdLadder(state, key, now)
-        else if key = "OK"
+        else if key = "OK" and not state.pickPaused
             commit(state, out)
-        else if key = "play"
+        else if key = "OK" or key = "play"
             playKey(state, out)
         end if
     end sub
@@ -401,8 +554,10 @@ namespace playback.controls
     ' toggles.
     sub playKey(state as Object, out as Object)
         scrubbing = isScrubbing(state)
-        if scrubbing then commit(state, out, state.paused)
-        if not scrubbing or state.paused then out.Push({ type: "togglePause" })
+        ' Picking a spot has paused the picture, whatever was reported since.
+        paused = state.paused or state.pickPaused
+        if scrubbing then commit(state, out, paused)
+        if not scrubbing or paused then out.Push({ type: "togglePause" })
     end sub
 
     ' With the controls hidden, OK is Skip Intro's, else the segment pill's
@@ -415,12 +570,18 @@ namespace playback.controls
                 out.Push({ type: "activateSegment" })
             else if state.bufferingPill <> ""
                 out.Push({ type: "bufferingSelect", button: state.bufferFocus })
+            else if state.undo <> invalid
+                goBack(state, out)
             else
                 reveal(state, firstFocus(state), now, out)
             end if
         else if state.focus = SCRUBBER
-            if isScrubbing(state)
+            if state.picking and state.pickPaused
+                playKey(state, out)
+            else if isScrubbing(state)
                 commit(state, out)
+            else if isTitle(state)
+                pick(state, out)
             else
                 out.Push({ type: "togglePause" })
             end if
@@ -450,6 +611,12 @@ namespace playback.controls
             out.Push({ type: "channelStep", delta: delta })
         else if util.contains(state.menus, button)
             menuCommand(state, button, out)
+        else if button = RETURN_TITLE
+            out.Push({ type: "returnTitle" })
+        else if button = RETURN_TO
+            goBack(state, out)
+        else if button = CARDS
+            out.Push({ type: "openRow", row: state.row, index: state.cards[state.row] })
         else if button = SKIP_INTRO
             out.Push({ type: "activateSkip" })
         else if button = SKIP_SEGMENT
@@ -487,8 +654,10 @@ namespace playback.controls
     ' Up Next, or a menu covers it.
     sub back(state as Object, out as Object)
         if isScrubbing(state)
+            resumes = state.pickPaused
             cancel(state)
             cancelReplay(state, out)
+            if resumes then out.Push({ type: "togglePause" })
         else if state.bufferingPill <> "" and not state.options
             out.Push({ type: "bufferingBack" })
         else if state.skipButton
@@ -499,8 +668,12 @@ namespace playback.controls
             out.Push({ type: "upNextBack" })
         else if state.options
             out.Push({ type: "closeOptions" })
-        else if state.shown and not state.paused
+        else if state.shown and state.focus = CARDS
+            leaveRow(state)
+        else if state.shown and (isTitle(state) or not state.paused)
             hide(state, out)
+        else if state.peekUntil <> invalid
+            state.peekUntil = invalid
         else
             out.Push({ type: "exit" })
         end if
@@ -515,6 +688,8 @@ namespace playback.controls
             return
         end if
         list = present(state)
+        last = corner(state)
+        if isTitle(state) and last <> "" then list.Push(last)
         if not util.contains(list, state.focus) then return
         index = 0
         for i = 0 to list.Count() - 1
@@ -523,13 +698,24 @@ namespace playback.controls
         if key = "left" and index > 0 then index = index - 1
         if key = "right" and index < list.Count() - 1 then index = index + 1
         state.focus = list[index]
-        state.lastButton = state.focus
+        ' The corner's button goes by itself, so nothing returns to it.
+        if isButton(state.focus) then state.lastButton = state.focus
     end sub
 
     ' The buttons, then the scrubber, then the skip pills above it, timed
     ' or returned: Skip Intro, and the segment pill over it when both show.
     sub moveUp(state as Object)
         if state.focus = BUFFER_PRIMARY or state.focus = BUFFER_SECONDARY then return
+        if isTitle(state)
+            if state.focus = CARDS
+                moveRow(state, -1)
+            else if state.focus <> SCRUBBER
+                state.focus = SCRUBBER
+            else if state.bufferingPill <> ""
+                state.focus = BUFFER_PRIMARY
+            end if
+            return
+        end if
         if state.focus = SCRUBBER
             if hasSkip(state)
                 state.focus = SKIP_INTRO
@@ -548,6 +734,8 @@ namespace playback.controls
     sub moveDown(state as Object)
         if state.focus = BUFFER_PRIMARY or state.focus = BUFFER_SECONDARY
             state.focus = SCRUBBER
+        else if isTitle(state) and state.focus <> SCRUBBER
+            moveRow(state, 1)
         else if state.focus = SKIP_SEGMENT and hasSkip(state)
             state.focus = SKIP_INTRO
         else if state.focus = SKIP_SEGMENT or state.focus = SKIP_INTRO
@@ -569,8 +757,10 @@ namespace playback.controls
     end function
 
     ' Where focus lands as the controls appear: a timed skip pill that
-    ' shows, else the scrubber (tvOS); a returned pill never takes it.
+    ' shows, else the scrubber (tvOS); a returned pill never takes it. A
+    ' title's always open on Pause.
     function firstFocus(state as Object) as String
+        if isTitle(state) then return PLAY_PAUSE
         if state.skipButton then return SKIP_INTRO
         if state.segmentButton then return SKIP_SEGMENT
         if state.bufferingPill <> "" then return BUFFER_PRIMARY
@@ -584,6 +774,9 @@ namespace playback.controls
     ' timer; a returned pill that goes while focused does the same.
     sub onFlags(state as Object, event as Object, now as Dynamic, out as Object)
         appeared = ""
+        ' Where a pill that goes leaves focus.
+        rest = SCRUBBER
+        if isTitle(state) then rest = PLAY_PAUSE
         closing = state.options and util.isBoolean(event.options) and not event.options
         for each entry in [["skipButton", SKIP_INTRO, true], ["segmentButton", SKIP_SEGMENT, true], ["skipReturned", SKIP_INTRO, false], ["segmentReturned", SKIP_SEGMENT, false]]
             name = entry[0]
@@ -592,7 +785,7 @@ namespace playback.controls
                 if event[name]
                     if entry[2] then appeared = entry[1]
                 else if state.focus = entry[1]
-                    state.focus = SCRUBBER
+                    state.focus = rest
                 end if
             end if
         end for
@@ -600,7 +793,8 @@ namespace playback.controls
             state.bufferingPill = event.bufferingPill
             state.bufferFocus = "primary"
             if event.bufferingPill <> ""
-                appeared = BUFFER_PRIMARY
+                ' A title's card never takes focus by itself.
+                if not isTitle(state) then appeared = BUFFER_PRIMARY
             else if state.focus = BUFFER_PRIMARY or state.focus = BUFFER_SECONDARY
                 state.focus = SCRUBBER
             end if
@@ -619,6 +813,36 @@ namespace playback.controls
         return 1
     end function
 
+    ' --- A title's timeline -------------------------------------------------------
+
+    ' OK on the timeline picks a spot: the picture stands still while Left and
+    ' Right move it, OK or Play goes there, and Back drops it.
+    sub pick(state as Object, out as Object)
+        state.picking = true
+        state.pending = state.position
+        state.commitAt = invalid
+        state.pickPaused = not state.paused
+        if state.pickPaused then out.Push({ type: "togglePause" })
+    end sub
+
+    ' A jump from from to target offers the way back for a while.
+    sub offerReturn(state as Object, from as Dynamic, target as Dynamic)
+        if not isTitle(state) or not state.returns or not util.isNumber(from) or not util.isNumber(target) then return
+        if Abs(target - from) <= RETURN_SECONDS then return
+        state.undo = { position: playback.values.toDouble(from), since: state.now, until: state.now + RETURN_MS }
+    end sub
+
+    sub dropReturn(state as Object)
+        state.undo = invalid
+        if state.focus = RETURN_TO then state.focus = PLAY_PAUSE
+    end sub
+
+    sub goBack(state as Object, out as Object)
+        position = state.undo.position
+        dropReturn(state)
+        out.Push({ type: "seek", position: position, resume: false })
+    end sub
+
     ' --- Seeking ----------------------------------------------------------------
 
     ' Where the pending position counts from: itself, else the playing one.
@@ -636,7 +860,8 @@ namespace playback.controls
 
     sub skip(state as Object, seconds as Dynamic, now as Dynamic)
         state.pending = bound(state, base(state) + seconds)
-        state.commitAt = now + playback.seek.MERGE_MS
+        ' A spot being picked waits for OK.
+        if not state.picking then state.commitAt = now + playback.seek.MERGE_MS
     end sub
 
     ' One step of the profile's skip back (sign -1) or forward (sign 1).
@@ -721,14 +946,20 @@ namespace playback.controls
 
     sub commit(state as Object, out as Object, resume = false as Boolean)
         target = state.pending
+        jumped = state.picking or state.rate <> 0
+        if isTitle(state) and not state.shown then state.peekUntil = state.now + PEEK_MS
         cancel(state)
         commitReplay(state, target, out)
-        if target <> invalid and Abs(target - state.position) >= SEEK_EPSILON then out.Push({ type: "seek", position: target, resume: resume })
+        if target = invalid or Abs(target - state.position) < SEEK_EPSILON then return
+        if jumped then offerReturn(state, state.position, target)
+        out.Push({ type: "seek", position: target, resume: resume })
     end sub
 
     sub cancel(state as Object)
         state.pending = invalid
         state.commitAt = invalid
+        state.picking = false
+        state.pickPaused = false
         state.rate = 0
         state.hiddenLadder = false
         state.movedAt = invalid
@@ -757,6 +988,9 @@ namespace playback.controls
             moveLadder(state, now)
         end if
         if state.commitAt <> invalid and now >= state.commitAt then commit(state, out)
+        if state.pending = invalid and state.peekUntil <> invalid and now >= state.peekUntil then state.peekUntil = invalid
+        ' Under the viewer's thumb it stays.
+        if state.undo <> invalid and state.focus <> RETURN_TO and now >= state.undo.until then state.undo = invalid
         if not state.shown then return
         keepTimer(state, now)
         if state.hideAt <> invalid and now >= state.hideAt then hide(state, out)
@@ -798,6 +1032,8 @@ namespace playback.controls
         state.hideAt = now + HIDE_MS
         if state.shown then return
         state.shown = true
+        state.peekUntil = invalid
+        state.row = ""
         state.focus = focus
         if isButton(focus) then state.lastButton = focus
         out.Push({ type: "visibility", shown: true })
@@ -806,6 +1042,9 @@ namespace playback.controls
     sub hide(state as Object, out as Object)
         state.shown = false
         state.hideAt = invalid
+        state.row = ""
+        state.cards = {}
+        if state.focus = CARDS or state.focus = RETURN_TO then state.focus = PLAY_PAUSE
         out.Push({ type: "visibility", shown: false })
     end sub
 
