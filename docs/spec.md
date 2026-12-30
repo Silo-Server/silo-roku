@@ -4034,10 +4034,10 @@ would then appear in URLs that proxies and server logs may record.
   shows "Playback stopped because it was paused for too long." Media from
   the configured origin answers `404` or `410` with no reason, so before it
   starts again the client asks the server with one progress post: a paused
-  timeout or an administrator's end leaves as above, and a `404` or any
-  other answer except a `410` starts again as before.
-- Any other `410` to progress or a replan, one whose body could not be read
-  included, also means the session is over: the player leaves the same way,
+  timeout or an administrator's end leaves as above, any other `410` leaves
+  as below, and a `404` or any other answer starts again as before.
+- Any other `410` to progress or a replan, including one whose body could not
+  be read, also means the session is over: the player leaves the same way,
   and the screen it returns to shows "This playback session ended. Start
   playing again.", since the client does not know why it ended.
 - `sequence` increases for every sample in a session. `applied`,
