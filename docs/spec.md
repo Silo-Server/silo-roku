@@ -2363,8 +2363,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   Only the series' next episode, or a shuffle's pick, autoplays, as on
   Android TV and in the Apple apps. The countdown is the runtime left, its
   ring counting from the prompt window: it stops while paused, and the pick
-  starts as it reaches the end. A seek to the end starts it once the seek
-  lands or the video ends. A seek the viewer makes while it shows, spoken or from a phone
+  starts as it reaches the end. A seek to the end starts the pick once the
+  seek lands or the video ends. A seek the viewer makes while it shows, spoken or from a phone
   (the remote's keys are the panel's), is Keep Watching first, so no
   countdown, over skipped credits included, starts the next item after it;
   after the end such a seek plays the title again from there. The video's
