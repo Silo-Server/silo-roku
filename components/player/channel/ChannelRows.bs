@@ -1,0 +1,197 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/brand.bs"
+import "pkg:/source/tv/onNow.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/view.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' The rows of channels under the player's buttons (docs/spec.md section
+' 5.12), for both players of a channel: Recent Channels, and More in the
+' channel's own group with an "All channels" card at an end the group goes on
+' past. A component that imports this calls stationRowsInit once and
+' stationRowsRead when the controls open, and defines
+'
+'     stationRowsChanged()   an answer changed what stationRows gives
+'
+' What was read stays good until the first program in it ends, and at most
+' FRESH_MS; a read that failed leaves the rows as they were.
+const ROW_RECENT = "recent"
+const ROW_NEAR = "near"
+const RECENT_SHOWN = 7
+' How many channels of the group stand on either side of the one playing.
+const REACH = 10
+const FRESH_MS = 600000
+const STATION_RETRY_MS = 15000
+
+sub stationRowsInit()
+    m.stations = { channelId: "", owner: "", group: "", until: 0#, clock: 0#, recent: {}, order: [], near: [], earlier: false, later: false, reads: 0, whole: true }
+end sub
+
+' recent is the history, newest first, without channel.
+sub stationRowsRead(channel as Object, recent as Object, owner as String)
+    s = m.stations
+    now = tv.time.wallMs()
+    ids = []
+    for each entry in recent
+        if entry.id <> channel.id and ids.Count() < RECENT_SHOWN then ids.Push(entry.id)
+    end for
+    if s.channelId = channel.id and now < s.until and FormatJson(ids) = FormatJson(s.order) then return
+    if s.channelId <> channel.id and tv.onNow.indexOf(s.near, channel.id) < 0 then s.near = []
+    s.channelId = channel.id
+    s.order = ids
+    s.owner = owner
+    ' Only answers make it last.
+    s.until = now + STATION_RETRY_MS
+    s.reads = 0
+    s.whole = true
+    for each id in ids
+        known = s.recent[id]
+        if known = invalid or known.on = invalid or known.on.p.e <= tv.time.serverSeconds(now, s.clock) then stationRead(tv.api.onNowChannel(id), id)
+    end for
+    s.group = util.text(channel.group)
+    if s.group = ""
+        s.near = []
+    else
+        request = tv.api.onNow({ group: s.group }, true)
+        request.query.around = channel.id
+        stationRead(request, "")
+    end if
+    if s.reads = 0 then stationSettled()
+end sub
+
+sub stationRead(request as Object, id as String)
+    handle = api.newHandle(m.stations.owner)
+    handle.addFields({ station: id, playing: m.stations.channelId })
+    handle.observeField("status", "onStationRow")
+    m.stations.reads = m.stations.reads + 1
+    api.send(request, handle)
+end sub
+
+sub onStationRow(event as Object)
+    handle = event.getRoSGNode()
+    s = m.stations
+    if s = invalid or handle.playing <> s.channelId then return
+    result = api.resultOf(handle)
+    if result = invalid then return
+    s.reads = s.reads - 1
+    if result.ok = true
+        s.clock = tv.time.offsetMs(result.body.serverTime, tv.time.wallMs())
+        if handle.station <> ""
+            s.recent.Delete(handle.station)
+            for each item in result.body.items
+                if item.channel.id = handle.station and not util.isTrue(item.channel.unplayable) then s.recent[item.channel.id] = item
+            end for
+        else
+            stationNear(result.body)
+        end if
+    else if handle.station <> "" and result.status = 404
+        ' An answer too: the profile can't watch it now.
+        s.recent.Delete(handle.station)
+    else
+        s.whole = false
+    end if
+    if s.reads <= 0 then stationSettled()
+    stationRowsChanged()
+end sub
+
+sub stationNear(page as Object)
+    s = m.stations
+    at = tv.onNow.indexOf(page.items, s.channelId)
+    s.near = []
+    if at < 0 or page.items.Count() < 2 then return
+    first = at - REACH
+    if first < 0 then first = 0
+    last = at + REACH
+    if last > page.items.Count() - 1 then last = page.items.Count() - 1
+    for i = first to last
+        s.near.Push(page.items[i])
+    end for
+    s.earlier = page.position.offset + first > 0
+    s.later = page.position.offset + last < page.position.total - 1
+end sub
+
+sub stationSettled()
+    s = m.stations
+    if not s.whole then return
+    now = tv.time.wallMs()
+    s.until = now + FRESH_MS
+    for each items in [s.near, stationRecent()]
+        ends = tv.onNow.changeAt(items, 0, items.Count() - 1)
+        if ends <> invalid and ends * 1000# - s.clock > now and ends * 1000# - s.clock < s.until then s.until = ends * 1000# - s.clock
+    end for
+end sub
+
+function stationRecent() as Object
+    out = []
+    for each id in m.stations.order
+        if m.stations.recent[id] <> invalid then out.Push(m.stations.recent[id])
+    end for
+    return out
+end function
+
+' The rows as HudShelf draws them, without the ones that are empty.
+function stationRows(baseUrl as String) as Object
+    s = m.stations
+    rows = []
+    strings = i18n.table()
+    now = tv.time.serverSeconds(tv.time.wallMs(), s.clock)
+    cards = []
+    for each item in stationRecent()
+        cards.Push(stationCard(item, now, baseUrl, strings))
+    end for
+    if cards.Count() > 0 then rows.Push({ id: ROW_RECENT, title: i18n.text("tv.player.recentChannels"), kind: "stations", start: 0, cards: cards })
+    cards = []
+    start = 0
+    if s.earlier and s.near.Count() > 0 then cards.Push({ all: true, title: i18n.text("tv.player.allChannels") })
+    for each item in s.near
+        if item.channel.id = s.channelId then start = cards.Count()
+        cards.Push(stationCard(item, now, baseUrl, strings))
+    end for
+    if cards.Count() > 0
+        cards.Push({ all: true, title: i18n.text("tv.player.allChannels") })
+        rows.Push({ id: ROW_NEAR, title: i18n.text("tv.player.moreIn", { group: s.group }), kind: "stations", start: start, cards: cards })
+    end if
+    return rows
+end function
+
+function stationCard(listed as Object, now as Integer, baseUrl as String, strings as Object) as Object
+    item = tv.onNow.advance(listed, now)
+    channel = item.channel
+    out = { id: channel.id, name: channel.name, number: util.text(channel.number), tile: tv.brand.tile(channel, baseUrl), star: util.isTrue(channel.favorite), current: channel.id = m.stations.channelId, title: "", status: "", through: -1 }
+    out.title = i18n.lookup(strings, "tv.guide.nothingScheduled")
+    if util.isTrue(channel.live) then out.title = i18n.lookup(strings, "tv.player.live")
+    if item.on <> invalid
+        out.title = item.on.p.title
+        if util.isTrue(item.on.p.unlisted)
+            out.title = i18n.lookup(strings, "tv.guide.noListings")
+        else
+            ' In steps of a hundredth, so that the row is given again only
+            ' when the bar moves.
+            out.through = Int(100 * tv.onNow.through(item.on.p.s, item.on.p.e, now))
+            out.status = i18n.text("home.timeLeft", { time: tv.onNow.shortDuration(strings, tv.onNow.minutesLeft(item.on.p.e, now)) })
+        end if
+    end if
+    if out.current then out.status = i18n.lookup(strings, "tv.player.watching")
+    note = tv.view.unplayableNote(channel, strings)
+    if note <> "" then out.status = note
+    return out
+end function
+
+' What OK on a card means: { channel }, or { listing, near } for the list in
+' this group where the row stops.
+function stationPick(rowId as String, index as Integer) as Dynamic
+    s = m.stations
+    if rowId = ROW_RECENT
+        items = stationRecent()
+        if index < 0 or index >= items.Count() then return invalid
+        return { channel: items[index].channel }
+    end if
+    if s.near.Count() = 0 then return invalid
+    if s.earlier then index = index - 1
+    if index < 0 then return { listing: { group: s.group }, near: s.near[0].channel.id }
+    if index >= s.near.Count() then return { listing: { group: s.group }, near: s.near.Peek().channel.id }
+    return { channel: s.near[index].channel }
+end function
