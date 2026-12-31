@@ -2755,7 +2755,9 @@ Settings and retains its seven-row scrolling window.
 - **Subtitles** (*Tracks and caption style*): under Subtitle Tracks, Language
   (`playback.subtitle_language`), Fallback subtitle language
   (`playback.subtitle_fallback_language`, only where the server's settings
-  contract lists it), Behavior (`playback.subtitle_mode`), and
+  contract lists it, and disabled while no preferred subtitle language applies
+  from any scope: dimmed to 40%, still showing its value, which nothing clears,
+  and passed over by Up and Down), Behavior (`playback.subtitle_mode`), and
   Show Forced Subtitles (`playback.show_forced_subtitles`, inline switch). All
   four write at `profile` scope first and automatically clear (`DELETE`) any
   stale `profile_device` override only after the profile write succeeds, while
@@ -2932,6 +2934,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | After Auto clears a title's subtitle choice, the readout resolves Auto with the profile's subtitle language from the app's preference store, without a mode or the item's remembered track | At once it resolves Auto without the remembered track, with the language and mode the page read; once an Auto pick's write lands (audio or subtitles), the page reads the item's tracks again and names what the server's preferences now play | The watch projection carries the series' own language and mode without the profile's, and the client keeps no preference store; until the read answers, a series' language or mode can still show (AG-292) |
 | Version opens whenever the item has a version, and Auto picks across every file (tvOS `b90a86ea`) | Version opens only when the current edition has two files or more, and Auto stays in that edition | The owner's rule for every client (silo-roku#62; silo-apple#1140 brings tvOS to it) |
 | The Edition and Version buttons' glyphs are SF Symbols' `rectangle.stack` and `play.rectangle.on.rectangle` | Drawings of the same shapes in the row's 3.4 px stroke (`images/detail/edition.png` and `versions.png`, from `scripts/detail-art.py`) | Roku has no SF Symbols. The owner made the Apple TV pair the glyphs for every client (assumption AG-225), replacing Roku's earlier film frame for Edition |
+| A disabled setting takes focus where the platform lets it, and is read out as disabled | Up and Down pass over the disabled Fallback subtitle language row, so the audio guide never reads it | Roku draws its own focus (section 5.1) and has no disabled state; the detail page's disabled buttons behave the same |
 | A selector that cannot open yet is disabled | It is dimmed to 40%, and Left and Right pass over it | Roku draws its own focus (section 5.1) and has no disabled state |
 | A remembered audio track applies through the server whenever a start names none | The page reads the remembered track (`GET /api/v2/audio-prefs/{key}`) and starts on it as the viewer's choice | Built when Roku's start named the profile's language's track under Auto (assumption AG-227); Auto now names the server's effective track (section 9.7), which follows the remembered one, so the read only changes how the page marks it (assumption AG-284) |
 | OK on the value a Subtitles or Audio menu already shows saves it again, so a seeded Off becomes the title's own preference (`TVActionPopoverMenu`, `persistSubtitleSelection`) | A pick that changes nothing saves nothing | The page seeds Off from the profile's settings; saving it again would keep the title Off after the profile's subtitle setting changes (assumption AG-288) |
