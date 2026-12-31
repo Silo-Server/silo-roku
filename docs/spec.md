@@ -2063,7 +2063,10 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
       a picture on a solid strip with a play symbol, "E3" ("S2 E1" outside
       the season playing), the length, and the title, so that it is not taken
       for Chapters. An unwatched episode's own picture is hidden as on its
-      cards elsewhere, when the profile asks for it. Neither shows in a Watch Party or a shuffle.
+      cards elsewhere, when the profile asks for it. A
+      shuffle has a row with its one pick, "Next Episodes" or, for a film, "Up
+      Next"; OK plays it as Play Now does, so there is no way back. None of them
+      shows in a Watch Party.
     - Info: the description beside Video, Audio, Subtitles, and Playback. OK
       opens full Info.
     - A name that needs more room gets two lines on a picture card and four on
@@ -2088,7 +2091,7 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     after Pause for 30 s from the new title's first picture, never goes while
     the controls show, and plays the first title where it was left; a second
     pick in that time still leads back to the first title. Neither shows in a
-    Watch Party.
+    Watch Party, and the first goes when another version starts.
   - A menu opens above its button. Full Info stands alone over the picture
     under an even 55% shade, 1600 by 660 px: the name, facts, and description
     at the left, the File row and every stat at the right. OK closes it too.
