@@ -2760,9 +2760,9 @@ Settings and retains its seven-row scrolling window.
   which stores both or neither; closing the list changes nothing. Focus returns
   to Behavior either way. A server that answers without
   `supports_batched_writes` saves Always on alone; until it answers, the list
-  still opens. While Always on has no
-  language, a note under Behavior reads "Choose a preferred subtitle language.
-  Without one, no subtitles are shown." Below the tracks, a quiet
+  still opens. While no subtitle language applies, whatever the Behavior, a
+  note under Language reads "Choose a preferred subtitle language. Without one,
+  only forced subtitles can appear.", and is read out with that row. Below the tracks, a quiet
   non-interactive note reads `"Follows
   Roku Settings › Accessibility › Captions."`.
 - **Account & Server** (*Servers, accounts, and sign-in*): active server info
