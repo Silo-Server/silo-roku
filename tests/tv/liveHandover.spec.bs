@@ -1,0 +1,169 @@
+import "pkg:/source/platform/topics.bs"
+import "pkg:/source/tests/helpers/liveScreen.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+
+namespace tests
+    ' The streams around a change of channel: none is left behind, and none is
+    ' waited for that no wait can free (docs/spec.md section 5.12).
+    @suite("live player hand-over")
+    class TvLiveHandoverTests extends tests.TvLiveSuite
+
+        ' c1 chosen over c0, answered as starting, and ready at the next read.
+        function changed() as Object
+            node = m.playing()
+            m.switchTo("c1")
+            tests.scene.answer(m.startOf("c1"), m.session("c1", "starting"))
+            node.callFunc("probePass", 1000)
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c1"), m.session("c1", "ready"))
+            return node
+        end function
+
+        @describe("the session before")
+
+        @it("is released too when the player closes before Video has come for the new one")
+        sub _()
+            node = m.changed()
+            node.callFunc("surfClose")
+            m.assertEqual(m.released(), ["grant-c1", "grant-c0"])
+        end sub
+
+        @it("is released when the new one ends before that")
+        sub _()
+            m.changed()
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.TV_SESSION_ENDED, sessionId: "grant-c1", reason: "stopped_by_admin" })
+            m.assertTrue(util.contains(m.released(), "grant-c0"))
+        end sub
+
+        @it("is the server's to end once the new one shows a picture")
+        sub _()
+            node = m.changed()
+            node.callFunc("probeVideo", { state: "playing" })
+            node.callFunc("surfClose")
+            m.assertEqual(m.released(), ["grant-c1"])
+        end sub
+
+        @it("is released at once when another channel is chosen before that")
+        sub _()
+            m.changed()
+            m.switchTo("c2")
+            m.assertEqual(m.released(), ["grant-c0"])
+            m.assertEqual(m.startOf("c2").request.body.replace_session_id, "grant-c1")
+        end sub
+
+        @it("takes back a start that has not been sent when the player closes")
+        sub _()
+            node = m.chosen()
+            start = m.startOf("c0")
+            node.callFunc("surfClose")
+            m.assertTrue(util.contains(tests.scene.withdrawn(), start.handle.requestId))
+        end sub
+
+        @it("asks once more for a start whose answer got lost as the player closed, and stops what it brings")
+        sub _()
+            node = m.chosen()
+            start = m.startOf("c0")
+            node.callFunc("surfClose")
+            tests.scene.fail(start)
+            again = m.startOf("c0")
+            m.assertEqual(again.request.body, start.request.body, "the same attempt")
+            m.assertEqual(m.global.streamStop.getChild(0).status, "", "what starts next goes on waiting")
+            tests.scene.answer(again, m.session("c0", "starting"))
+            m.assertEqual([m.released(), m.global.streamStop.getChild(0).status], [["grant-c0"], "ok"])
+        end sub
+
+        @it("asks no more than that")
+        sub _()
+            node = m.chosen()
+            start = m.startOf("c0")
+            node.callFunc("surfClose")
+            tests.scene.fail(start)
+            tests.scene.fail(m.startOf("c0"))
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session"), [])
+            ' Another channel's start tells the server to end the one before.
+            m.chosen()
+            start = m.startOf("c0")
+            m.switchTo("c1")
+            m.assertNotInvalid(m.startOf("c1"))
+            tests.scene.fail(start)
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session"), [])
+        end sub
+
+        @describe("a pause")
+
+        @it("that gives the session up starts no other in the same moment")
+        sub _()
+            node = m.playing()
+            node.callFunc("pressKey", "rewind")
+            node.callFunc("probeSettle")
+            node.callFunc("probeVideo", { state: "buffering" })
+            node.callFunc("pressKey", "play")
+            before = m.waiting("/api/v2/tv/channels/c0/session").Count()
+            node.callFunc("probePass", 31000)
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c0/session").Count(), before)
+        end sub
+
+        @it("works on a channel without a rewind, and goes on at live")
+        sub _()
+            node = m.chosen()
+            tests.scene.answer(m.startOf("c0"), m.session("c0", "ready", { timeshift_window_seconds: 0 }))
+            node.callFunc("probeVideo", { state: "playing", duration: 0, position: 1 })
+            node.callFunc("pressKey", "play")
+            m.assertEqual([node.callFunc("probeLive").control, node.callFunc("probeLive").hud.paused], ["pause", true])
+            node.callFunc("pressKey", "play")
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ready", { timeshift_window_seconds: 0 }))
+            m.assertEqual([node.callFunc("probeLive").control, node.callFunc("probeLive").hud.paused], ["play", false])
+        end sub
+
+        @describe("the captions' panel")
+
+        @it("ends a change of channel under way, and keeps the remote")
+        sub _()
+            node = m.playing()
+            node.callFunc("pressKey", "down")
+            node.callFunc("pressKey", "options")
+            m.lineupRead()
+            node.callFunc("probeSettle")
+            m.assertEqual(node.callFunc("probeLive").channel, "c0")
+            m.assertTrue(node.findNode("sheetLayer").isInFocusChain())
+        end sub
+
+        @describe("a stream limit")
+
+        @it("is no reason to ask again when the channel is too heavy to convert")
+        sub _()
+            node = m.playing()
+            m.switchTo("c1")
+            m.switchTo("c2")
+            m.refuseWith(m.startOf("c2"), 409, "tv_stream_limit_reached", "conversion_too_slow")
+            m.assertEqual(node.callFunc("probeLive").channel, "c0", "back to what was playing")
+            node.callFunc("probePass", 1000)
+            m.assertEqual(m.waiting("/api/v2/tv/channels/c2/session").Count(), 0)
+        end sub
+
+        @it("waits for the start a scheduled channel left unfinished, but not for long")
+        sub _()
+            node = m.opened()
+            m.guide = node
+            tests.scene.answer(m.one("/api/v2/tv/capabilities"), { revision: "r", state: "available", allowed: true, supported_modes: ["live"], timeshift_window_seconds: 300 })
+            tests.scene.answer(m.one("/api/v2/tv/channels"), m.liveLineup())
+            node.callFunc("surfStart", { id: "c1", number: "2", name: "Channel c1", live: true, unfinished: true })
+            tests.scene.answer(m.one("/api/v2/playback/capabilities"), { installation_id: "device" })
+            m.refuseWith(m.startOf("c1"), 409, "tv_stream_limit_reached", "account")
+            m.assertFalse(node.callFunc("probeLive").failed)
+            node.callFunc("probePass", 1000)
+            node.callFunc("probeStrayOver")
+            m.refuseWith(m.startOf("c1"), 409, "tv_stream_limit_reached", "account")
+            m.assertTrue(node.callFunc("probeLive").failed)
+        end sub
+
+        @describe("the player")
+
+        @it("is the same one to the server on every page")
+        sub _()
+            m.chosen()
+            first = m.startOf("c0").request.body.player_instance_id
+            m.chosen()
+            m.assertEqual(m.startOf("c0").request.body.player_instance_id, first)
+        end sub
+    end class
+end namespace
