@@ -118,6 +118,8 @@ SHARDS = [
     # The headless runner retains each channel player until the shard exits.
     ("player-lineup", ["player/channelLineup.spec.bs"]),
     ("player-steps", ["player/channelSteps.spec.bs"]),
+    # The rows and buttons of a film or an episode; each case builds a player.
+    ("player-hud", ["player/hud.spec.bs"]),
     ("player-programs", ["player/channelProgramChange.spec.bs", "player/filmBack.spec.bs"]),
     ("player-logo", ["player/channelLogo.spec.bs"]),
     # The runner retains every Settings page a case opens.
