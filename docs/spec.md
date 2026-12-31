@@ -2050,7 +2050,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     Under it stand the time played, the chapter's name, and the time left.
   - Buttons: named capsules, 66 px tall and 14 px apart: Pause or Play,
     "Return to E1" (below), Subtitles, Audio (with more than one track),
-    Playback, and Next episode for an episode, which opens Up Next. There are
+    Playback, and Next episode for an episode, which opens Up Next; in a
+    shuffle of films it is named Pick Another. There are
     no skip or Close buttons. One button may stand in the corner at the right:
     Skip Intro, Skip Recap, or Skip Credits, else "Return to 18:50".
   - Rows under the buttons, Info always last. A row that has focus lifts the
@@ -2061,14 +2062,16 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     - Next Episodes (the episodes after this one, up to 12), else On Deck:
       a picture on a solid strip with a play symbol, "E3" ("S2 E1" outside
       the season playing), the length, and the title, so that it is not taken
-      for Chapters. Neither shows in a Watch Party or a shuffle.
+      for Chapters. An unwatched episode's own picture is hidden as on its
+      cards elsewhere, when the profile asks for it. Neither shows in a Watch Party or a shuffle.
     - Info: the description beside Video, Audio, Subtitles, and Playback. OK
       opens full Info.
     - A name that needs more room gets two lines on a picture card and four on
       a text card; a longer one rolls up inside its card after 1.5 s of focus.
   - Showing and hiding: Up, Down, and OK open the controls on Pause, and that
     press moves nothing else. Up from the buttons is the timeline, Down from
-    it the button left last, and Down from the buttons the first row. They
+    it the button left last, and Down from the buttons the first row. A row
+    opens at what plays each time the controls open. They
     hide 5 s after the last key under the same conditions as on a channel.
     With the picture paused and the controls hidden, a chip at the top right
     says Paused.
@@ -2090,7 +2093,7 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     under an even 55% shade, 1600 by 660 px, with Stats as its third column;
     Chapters and Info are not in the Playback menu.
   - The buffering card (below) does not take focus as it appears; Up from the
-    timeline reaches it.
+    timeline reaches it. It waits while a button stands in the corner.
   - Chapter pictures: the watch details carry each chapter's picture with an
     address good for 15 minutes. While the controls show and pictures are
     missing, the player reads the details again every 10 s, until three reads
