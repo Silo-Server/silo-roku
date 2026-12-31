@@ -2983,7 +2983,8 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Info's row names the button that opens full details ("Select") | No hint; OK on the row opens them | The button is called OK on a Roku remote, and the row's highlight already shows it can be opened |
 | New chapter pictures arrive over the playback control socket (`chapter_thumbnail_ready`) | The player reads the title's details again (section 5.7) | Roku has no such socket before OS 16, and opening it would make the app answer remote commands |
 | The chapter pictures near the current one load a few seconds into every title | Only on the standard memory tier; elsewhere they load when the controls open | Memory on 512 MB devices |
-| The channel list has a side menu, and Right shows a channel's schedule | Today's list | To build: it follows in its own change |
+| The channel list's search has one line of letters | Roku's keyboard at the right of the list, with the picture small above it | Certification asks for Roku's own keyboard, which is a block |
+| The list's type of program is the guide's filter too | It lasts until the viewer leaves the player | The guide on Roku has no type filter yet |
 | A live channel's Playback menu has aspect, a sleep timer, and Stats | Stats alone | Roku has no aspect to choose, and the sleep timer is not built (section 3.3) |
 | The player has a bottom-240 px gradient ending at black 55%, with a shadow behind the title footer | A bottom-600 px gradient ending at black 94%, reaching 72–76% behind the series, title, and episode tag | Covers Roku's fixed title block and preserves muted-text contrast over bright video without additional text nodes |
 | A start or a stall shows only the centred spinner | Roku's own states also show by name in a capsule at the top right: "Stopping…", "Playback progress is pending…", and "Loading subtitles…" (until the content's first frame, section 9.7); a notice waits while the spinner or the capsule shows | The player's durable stop and sidecar downloads have no tvOS counterpart, and a notice that came during a stall expired unseen behind it (hardware run 23; assumption AG-262) |
@@ -3350,7 +3351,7 @@ header uses the channel's colour or slate, as there.
 broadcast as it happens, while it is on (`is_live`), else Premiere
 (`is_premiere`), else New (`is_new`). `source/tv/mark.bs` has the rule and
 `components/tv/programMark.bs` draws it: on the cards here and on Home, on the
-program in focus and its details, in the player's channel list, and
+program in focus and its details, and
 beside the live player's title. A long title gives way to it. A
 guide cell shows it only when the whole title fits as well. The live player
 never adds Live to a title, since its own mark says that of the picture. The
@@ -3808,19 +3809,35 @@ the rules in `source/tv/live.bs`.
   the timeline picks a moment, and a held Left or Right runs along it at up to 32
   times (`playback.controls.stepRate`); then nothing seeks until OK, and Back
   drops it.
-- **Channels** opens at the playing station with the picture beside it.
-  The waveform marks it independently of focus. The channel list uses the
-  page's filter and search, including on a visit from Home, and a filter or
-  search chosen in it becomes the page's afterwards. For a channel not in
-  the channel list, it opens where the page was. The times of programs a
-  search found are in the guide's zone. Left from a row reaches the filter
-  and search controls. Search opens the native keyboard and moves the
-  results below Roku’s keyboard notice. Clear empties the field for another
-  search, Cancel ends the search, and Done returns to the picture.
-  The filter's panel also offers up to seven stations watched before this one,
-  live and scheduled, during the visit. They are forgotten when
-  `lineup_revision` changes, since a station among them may be hidden or gone by
-  then.
+- **Channels** opens the list (`TvDrawer`) at the left with the picture beside it,
+  on the station playing. A row has the station's number, name and star,
+  "Watching" or the time left, what is on and how far that is. The highlighted
+  one says "Schedule" beside an arrow: Right puts the station's next five
+  programs in the list's place, and Left or Back returns. OK there watches what
+  is on now. Under the picture is what the highlighted station shows, its
+  description, and the next two programs. Once the viewer rests on a station for
+  0.4 s it is read by itself for them (`GET /tv/on-now?channel_id=&upcoming=5`).
+  - At the left edge is a rail with an icon for each part of the side menu. Left
+    widens it over the list: Search, Recent, Favorites, All channels, Program
+    type, then the collections and the groups by name. A section of more than ten
+    has one entry that opens them as a list that can be searched, beside the one
+    in use. OK applies an entry; Right and Back change nothing, and nothing is
+    read before OK (`TvDrawerMenu.bs`).
+  - Program type narrows any of the lists, and a search too, to one of the eight
+    the server knows (`program_kind`). It stands under the heading.
+  - A group, a collection or Favorites chosen here is the guide's filter too. A
+    search, Recent and the type are kept until the viewer leaves the player, also
+    from one channel to the next (`tvListState`). The first list of a visit gives
+    way to all channels where the guide's filter leaves out the one playing. The
+    "All channels" card in the rows opens the list in that group without them. For
+    a channel in no list it opens where the page was.
+  - One who opens the list with its button reads above the picture that a held Up
+    or Down does the same, until a hold has opened it three times or the menu's
+    last entry, Hide tips, is chosen. This Roku counts that for each profile and
+    server (`tv.prefs`).
+  - Search opens Roku's keyboard at the right, and what is found shows in the
+    list as it is typed. Cancel gives the list back as it was. The times of
+    programs a search found are in the guide's zone.
 - Audio Guide says the channel and its program after a tune, each channel
   named by a step, and after a rewind the distance behind live that the
   controls show. Nothing is said twice in a row, and a button that shows by
@@ -4002,8 +4019,8 @@ the tune's answer.
 - **The keyboard.** tvOS has one line of letters across the top. Roku's own
   keyboard, which certification asks for (voice entry, the phone's keyboard), is
   a block. It stands at the left, as in Silo's Search, and what is found at its
-  right. In a player's channel list it stands over the picture, which is shown
-  small above it.
+  right. In a player's channel list it stands at the right, under the picture,
+  which is shown small.
 - **No swipes.** A moment is picked with Left and Right alone.
 - **More keys.** `*` opens the menu too, and the captions in the live player.
   Rewind, Fast Forward, Replay, Play and a Roku TV's channel keys work at once,
@@ -4016,9 +4033,6 @@ the tune's answer.
 - **A source that went to a higher rank** (`outranked`) says that the live
   stream limit was reached, as the server's document asks; Apple TV says that the
   channel stopped.
-- The history in the player's filter leaves out what the filter hides, as on
-  Apple TV, only while the list holds all of its channels: a long lineup is read
-  in parts, and Roku doesn't know the rest.
 - Home closes an app without telling it (AG-572), so a live session outlives
   it until the server has heard nothing for 45 s.
 - "Next", and the program's start and end, come from the channel's own On Now item

@@ -43,8 +43,8 @@
   channels.png, guide.png, star.png, on_now.png, collections.png
                           Live TV's 36 px station list, schedule grid, favorite,
                           On Now tiles and stacked cards (rectangle.stack.fill)
-  waveform.png, channel_up.png, channel_down.png
-                          playing station and station change controls
+  channel_up.png, channel_down.png
+                          station change controls
   seek_back.png, seek_forward.png
                           the rate chips' double triangles (backward.fill,
                           forward.fill), 40x28
@@ -202,11 +202,6 @@ def schedule():
                  cut=tuple(lambda x, y, l=l, r=r, top=top:
                            in_rounded_rect(x, y, l, top, r, top + 10, 1)
                            for l, r in ((7, 17), (21, 41)) for top in (15, 29)))
-
-
-def waveform():
-    return glyph(36, *(lambda x, y, cx=cx, h=h: near_segment(x, y, (cx, 24 - h), (cx, 24 + h), 2.6)
-                       for cx, h in ((6, 5), (15, 12), (24, 19), (33, 10), (42, 4))))
 
 
 def channel_arrow(up):
@@ -486,7 +481,6 @@ def images():
     yield "guide.png", schedule()
     yield "on_now.png", on_now()
     yield "collections.png", stack()
-    yield "waveform.png", waveform()
     yield "channel_up.png", channel_arrow(True)
     yield "channel_down.png", channel_arrow(False)
     yield "star.png", favorite()
