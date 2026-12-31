@@ -2090,7 +2090,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     pick in that time still leads back to the first title. Neither shows in a
     Watch Party.
   - A menu opens above its button. Full Info stands alone over the picture
-    under an even 55% shade, 1600 by 660 px, with Stats as its third column;
+    under an even 55% shade, 1600 by 660 px: the name, facts, and description
+    at the left, the File row and every stat at the right. OK closes it too.
     Chapters and Info are not in the Playback menu.
   - The buffering card (below) does not take focus as it appears; Up from the
     timeline reaches it. It waits while a button stands in the corner.
