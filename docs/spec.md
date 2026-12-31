@@ -2036,9 +2036,9 @@ The player's chrome follows tvOS (D9; silo-apple#1449's menus beside the
 timeline), keeping Roku's caption modes in the Subtitles menu (criterion
 4.8).
 
-- **Controls over a film or an episode** (`TitleHud`), as silo-apple's one
-  player HUD (silo-apple#1692), which Android TV shares (silo-android#1680).
-  A TV channel keeps the overlay under this one until it takes these over.
+- **Controls** (`TitleHud`), as silo-apple's one player HUD
+  (silo-apple#1692), which Android TV shares (silo-android#1680, #1681). A TV
+  channel has the same ones; section 5.12 says what is its own.
   - Layout: x 80 to 1840. At the top left the title, or an episode's series
     title, with a line of facts under it ("S1 · E4 · The Old Church · 48m",
     or "2024 · 1h 42m"); at the top right the time of day over when the title
@@ -2107,64 +2107,6 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     in a row bring nothing; and before the addresses run out. Text cards
     become picture cards only while no row has focus. On the standard memory
     tier the pictures around the current chapter load 5 s into the title.
-- **Controls overlay on a TV channel** (`ControlsOverlay`). Where the points
-  below differ from the ones above, they describe a channel.
-  - Gradient: covers the bottom 600 px, clear to black 94% with cubic
-    ease-out coverage. It reaches about 72% behind the series line and 76%
-    behind the title and episode tag, keeping all three readable over bright
-    video without changing their size or placement (5.9).
-  - Layout: left-aligned on the tvOS safe area, x 160 to 1760. Top to bottom:
-    - on an episode, the series title in 20 px Medium at 65%;
-    - the title in 36 px SemiBold, with "S1 · E2" in 20 px Regular at 60%
-      10 px after it on the same line (a movie shows its title only);
-    - the scrubber;
-    - the time row;
-    - the buttons.
-  - Scrubber: 7 px tall, 12 px while scrubbing, white at 24% (35% focused,
-    48% scrubbing) with the played part white. A 30 px knob shows while the
-    scrubber is focused, or 42 px with an 8 px white 55% ring while
-    scrubbing. Every intro, recap, credits, and preview range (section 9.8)
-    is a band in TheIntroDB's segment colours, which every Silo client
-    shares: intro #51A2FF, recap #FF8904, credits #C27AFF, preview
-    #00D3F2, at 34% (45% while the scrubber is focused or scrubbing). A
-    band covers its range's share of the runtime, clipped to the track,
-    over the played part and under the knob and preview card, so a range
-    stays visible once the playhead passes it; overlapping ranges are each
-    drawn, and there are no bands while the runtime is unknown. Each
-    chapter start after the first is a tick, as tvOS draws it: 3 px wide
-    (4 px while scrubbing), 14 px taller than the track, white 85%, over
-    the played part.
-  - Time row: elapsed on the left and "−12:34" on the right, both white,
-    28 px SemiBold with monospaced digits. While the viewer scrubs or the rate
-    ladder runs, both follow the position being chosen and change with it;
-    cancelling returns them to the playing position.
-  - Buttons: 66 px tall, 10 px apart.
-    - Left: skip back, play/pause, and skip forward, circles with no
-      labels.
-    - Right: Up Next (a circle, while it has something to show: a next
-      episode or an On Deck item, or either still loading); the menu
-      buttons, capsules with a glyph and the menu's name in 24 px SemiBold
-      (19 px of padding, the glyph 10 px before the name): Audio (with more
-      than one audio track), Subtitles (always on Roku; 5.9), and Playback;
-      and Close (a circle).
-    - At rest they are black 35% with a 1 px white 22% ring; focused, they are
-      pure white with a black glyph and name, without scaling. The open
-      menu's button rests on white 22%.
-  - Focus: the controls open with focus on the scrubber.
-  - While a menu is open the controls stay in view with nothing focused
-    (no knob on the scrubber); the title block keeps clear of the menu's
-    widest panel (tvOS's `trailingClearance`: 650 px for Audio, 700 for
-    Subtitles, 1120 for Playback) and hides under the Chapters strip; the
-    skip pills are covered, their timers held, as under Up Next. The
-    controls hide under Info. Opening a menu drops a seek being chosen,
-    merged skips, Replay's step, and a hold still timing.
-  - Captions: Roku's are hidden while the controls show and return as they
-    hide (5.9).
-  - Showing and hiding: a title starts on black behind the spinner, with
-    the controls hidden and only Back working; from its first frame keys
-    show them, and Left and Right skip. A stall later neither shows nor
-    hides them. They hide 5 seconds after the last key unless playback is
-    paused, buffering, or seeking, a seek is pending, or a panel is open.
 - **Status and notices.**
   - A start, a stall, or a reconnection's reload shows the 128 px spinner
     (5.8) without text, centred on the picture (Up Next's frame while it
@@ -2296,28 +2238,16 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     on (section 5.9).
 - **Remote keys.**
 
-  Over a film or an episode the keys not named here do what the table says:
-
   | Roku key | Controls hidden | Controls shown |
   | --- | --- | --- |
-  | Up / Down / OK | Show the controls on Pause; OK takes the corner's button while one shows | Move focus; OK activates, and on the timeline picks a spot |
-  | Left / Right | Skip, with the timeline alone | On the timeline skip, else move focus |
-  | Play/Pause | Pause and show the controls; resume without them | Toggle |
-  | Back | Hide the timeline standing alone, else leave | From a row to the buttons, else hide the controls, also while paused |
-
-  On a TV channel:
-
-  | Roku key | Controls hidden | Controls shown |
-  | --- | --- | --- |
-  | Left / Right | Skip back / forward on release (the profile's values, default 10 s / 30 s); hold 300 ms for the rate ladder | On the scrubber, skip and hold as when hidden; elsewhere, move focus |
-  | OK | Show controls | Activate the focused button; on the scrubber, commit a pending seek, else toggle play/pause |
-  | Up | Show controls | Move focus |
-  | Down | Open Info at the top of the screen | From the scrubber, move focus to the buttons; on the buttons, nothing (5.9) |
+  | Up / Down | Show the controls on Pause; on a channel held 0.5 s, the channel list | Move focus; on a channel held, the list |
+  | OK | The corner's button while one shows, else the controls on Pause | Activate; on the timeline, pick a spot |
+  | Left / Right | Skip on release (the profile's values, default 10 s / 30 s), with the timeline alone; hold 300 ms for the rate ladder | On the timeline the same; elsewhere, move focus |
   | `*` (Options) | Roku's caption and audio overlay: the `Video` node keeps focus (implementation plan section 6.10) | Open the Playback menu on a Roku player that passes the key on; a Roku TV opens its own menu instead (section 5.9) |
-  | Play/Pause | Toggle | Toggle; while a seek is pending, commit it and resume |
+  | Play/Pause | Pause and show the controls; resume without them; on a channel twice within 0.4 s, the channel before | Toggle; while a seek is pending, commit it and resume |
   | Replay | Skip back by the skip-back value clamped to 10–25 s (criterion 4.9) | Same |
-  | Rewind / Fast-forward | Show the controls on the scrubber and start the rate ladder; each press steps up | Start the rate ladder; each press steps up |
-  | Back | See below | See below |
+  | Rewind / Fast-forward | Show the controls on the timeline and start the rate ladder; each press steps up | Start the rate ladder; each press steps up |
+  | Back | Hide the timeline standing alone, else leave | From a row to the buttons, else hide the controls, also while paused |
 
   Rapid skips merge into one seek 200 ms after the last. Holds are timed from
   the press and release Roku reports, never from key repeats. Play that
@@ -2335,10 +2265,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   over the scrubber's 56 pt box): a 36 px white capsule with a black glyph
   and "2×" in 18 px Bold. Rewind and Fast-forward show the controls and
   run the ladder on the scrubber, as a Left or Right press does (section
-  5.9). A hold of Left or Right with the controls hidden runs the ladder
-  without them and shows tvOS's top-centre indicator: the 480 px thumbnail
-  at y 180, the direction, rate, and time in a chip under it, a 520 px
-  progress line, and the keys' hint.
+  5.9). A hold of Left or Right with the
+  controls hidden runs the ladder on the timeline standing alone.
 - **Seek previews.** While the viewer scrubs, with Left/Right or at any
   rate-ladder speed, a 340 px card shows above the scrubber, centred on the
   scrub point and kept within the scrubber's ends. The card holds the
@@ -3055,7 +2983,8 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Info's row names the button that opens full details ("Select") | No hint; OK on the row opens them | The button is called OK on a Roku remote, and the row's highlight already shows it can be opened |
 | New chapter pictures arrive over the playback control socket (`chapter_thumbnail_ready`) | The player reads the title's details again (section 5.7) | Roku has no such socket before OS 16, and opening it would make the app answer remote commands |
 | The chapter pictures near the current one load a few seconds into every title | Only on the standard memory tier; elsewhere they load when the controls open | Memory on 512 MB devices |
-| A film's controls and a TV channel's are the same | A channel keeps its own overlay for now | To build: the channels and the channel list follow in their own changes |
+| The channel list has a side menu, and Right shows a channel's schedule | Today's list | To build: it follows in its own change |
+| A live channel's Playback menu has aspect, a sleep timer, and Stats | Stats alone | Roku has no aspect to choose, and the sleep timer is not built (section 3.3) |
 | The player has a bottom-240 px gradient ending at black 55%, with a shadow behind the title footer | A bottom-600 px gradient ending at black 94%, reaching 72–76% behind the series, title, and episode tag | Covers Roku's fixed title block and preserves muted-text contrast over bright video without additional text nodes |
 | A start or a stall shows only the centred spinner | Roku's own states also show by name in a capsule at the top right: "Stopping…", "Playback progress is pending…", and "Loading subtitles…" (until the content's first frame, section 9.7); a notice waits while the spinner or the capsule shows | The player's durable stop and sidecar downloads have no tvOS counterpart, and a notice that came during a stall expired unseen behind it (hardware run 23; assumption AG-262) |
 | The hold indicator's thumbnail has radius 20 corners and a 1 px white 18% outline; its hint names Siri Remote gestures | Square corners without the outline; the hint names Roku keys ("← → Speed, OK Play, Back Cancel") | Over video Roku can round an image only with a `MaskGroup`, which does not clip on devices without OpenGL (plan section 4.6); a square outline would cross rounded art |
@@ -3066,7 +2995,6 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Focused pills grow (Play Next Up 1.085×, Keep Watching and Back 1.06×, Skip Recap and Skip Credits 1.025×, the failure screen's buttons 1.055×) | They change fill and width only | Section 5.2's pill rule: only the Sort pill, first-run buttons, fields, and Skip Intro scale; the owner's call is open (audit U3, assumption AG-265) |
 | The failure screen shows one message at the top of the safe area, as coded | A 30 px title over the message, the stack centred on the screen | Roku's failure copy is a title and a message (`playback.player.errorCopy`), as its other errors are; centred, the stack stays clear of overscan (assumption AG-266) |
 | Info's NOW PLAYING column ends with the chapter; Stats shows buffer, network, and engine figures; Info and Stats page with Down and Up | NOW PLAYING adds a File row (container, the plan's bitrate, size) after the chapter; Stats shows the plan's source and the `Video` node's state; the pages do not take focus, and the overview takes the whole lines left, the last ending in an ellipsis | Roku's player reports neither tvOS's buffer and network figures nor an engine name; the device runs read the file facts; with the overview clamped Info fits its 380 px panel. Regrouping the stats (silo-roku#82) is separate work |
-| Down from the transport row opens Info (`TVPlayerTransportCluster.onMoveCommand`) | On a TV channel, Down opens Info only while the controls are hidden; on the buttons it does nothing | Silo's choice for both TV apps (the Android TV port of silo-apple#1449 does the same): Info stays one key away from playback, and a stray Down on the buttons does not cover the controls |
 | Every chapter card in view shows its preview | The cards in view load at most three preview sheets at once on the standard memory tier and one elsewhere, nearest the focused card first (`playback.trickplay.chapterSheets`); a card whose sheet is left out, fails, or has expired URLs shows its number | Roku's `Poster` decodes a whole sprite sheet (up to 1600 px) for each tile it shows; the budget keeps the strip within a low-memory Roku's texture memory |
 | The HUD's lists scroll natively and end on part of a row at the menu's edge; a picker centres the checked row | Menus and pickers show whole rows only, a menu scrolling a row's top to its own (its section's header with its first row) and a picker a row at a time, opening with the checked row near its middle | Hardware run 26: a row or line cut at the panel's edge read as a fault (decision AG-292 (1); assumptions AG-294, AG-295) |
 | Subtitles draw under the controls: the controls and their gradient cover a cue while they show | Roku's captions are hidden while the controls show (under a menu too, but not under Info or Up Next), and return as they hide; content within 3 s of its first frame is left as it is | Roku draws captions above the UI at a place of its own, so a cue crossed the scrubber and the time row (hardware run 26). The node's own `suppressCaptions`, which Roku documents for UI drawn where captions are, hides them without touching the caption mode or the subtitle selected (assumption AG-293) |
@@ -3088,7 +3016,6 @@ Roku as it is, and the work package that builds the change deletes the row.
 | One intro, credits, recap, and preview per file (Android TV) | Every `marker_segments` range, each skipped or drawn on its own | Section 9.8; the server's collection replaces the single markers |
 | The scrubber has rounded ends and a buffered range | A square track with the played range | The ladder's 100 ms tick only moves `Rectangle`s |
 | A chapter row's number is 20 pt rounded SemiBold and its time 20 pt; the playing chapter's glyph is SF Symbols' `play.fill` | Both 22 px SemiBold, the setting value's style; the player's own play glyph, 18 px | Roku ships no rounded face, and the panel's existing styles keep the font set small (assumption AG-432) |
-| A seek session started with the controls hidden shows only the top-centre hold indicator | Only a held Left or Right does; Rewind and Fast-forward show the controls and scan on the scrubber, with the 340 px preview card over the scrub point | Testers read the indicator's 480 px thumbnail as small next to the scrubber that Left and Right bring up, and the transport keys are the Roku remote's usual way to scan |
 | Holding Left or Right on the focused scrubber starts a fixed-rate auto-seek; OK there commits a scrub and then toggles play/pause | The same 300 ms hold and rate ladder as with the controls hidden; OK commits, or toggles when nothing is pending | Section 5.7's key table; Roku documents no key repeats for a held key |
 | No Replay key | Replay skips back by the skip-back value clamped to 10–25 s, with "Instant replay" captions for the replayed span once its seek commits; a Replay that Back cancels, or whose merged seek lands past where it was pressed, shows none | Certification criteria 4.8 and 4.9 (implementation plan section 6.10) |
 | Scrub previews come from the server's sprite sheets or, without them, from frames the player cuts from the stream | The server's sheets only; a title without them shows the time and "Previews aren't available for this title" | Roku apps cannot read frames from the `Video` node |
@@ -3790,8 +3717,8 @@ the rules in `source/tv/live.bs`.
   none sent since, is asked for once more in the same way, and the session it
   gives is stopped. Going back after a refused change counts as
   a change. Any other `replaced` is final.
-- Up and Down over the picture, in the guide's order (Down is the next channel),
-  the channel keys, or the arrows in the controls, count presses and tune the channel they
+- The channel keys of a Roku TV's remote count presses, in the guide's order
+  (Channel Up is the next channel), and tune the channel they
   reach 300 ms after the last. The neighbours come from the profile's full
   lineup, read with `around` as soon as a picture shows and then page by page
   with `offset`, ahead of a held key and across the lineup's ends. From a
@@ -3803,16 +3730,13 @@ the rules in `source/tv/live.bs`.
   After a refusal the presses count from the channel that refused and pass
   over the one still playing, so one dead channel never blocks the way, until
   a new channel plays, the viewer picks one another way, or a minute passes.
-  After a press on an arrow in the controls the selection stays on it, also
-  from a scheduled channel to a live one and back: there OK repeats the step
-  until the picture, which brings the controls with the arrow selected. The
+  The
   new channel's name shows from the press to the picture, and presses made
   while one player closes count in the next. Without
   a connection the change is kept: the controls say "Reconnecting to the
   channel" with the new channel's name, or without one while it is not known,
   and the channel is tuned when the server answers. Scheduled channels step
-  the same way (`components/tv/channelWalk.bs`). In a lineup with no other
-  channel the arrows are left out.
+  the same way (`components/tv/channelWalk.bs`).
 - **Nothing the viewer paused plays again by itself.** A session that ends
   during a pause is not started again until Play, however it ended, unless
   the viewer may no longer watch it (`access_changed`, `profile_changed`,
@@ -3826,35 +3750,53 @@ the rules in `source/tv/live.bs`.
   picture once it is there.
 - **Leaving closes the channel.** A channel is on only while its player is
   on screen, live or scheduled, and nothing plays behind the page (Apple's
-  silo-apple#1661). Back, Close and the player's Guide button all stop
+  silo-apple#1661). Back and the Guide button of a channel that failed stop
   the stream and release the server's session at once. Focus returns to the
   last watched channel, including after channel changes in the player and
   when the page must load another part of the lineup for it. A channel the
   profile hides from its lists (`listed: false`) is in none of them, so the
   page keeps its place and does not ask for one around it. When the page's
   filter leaves the channel out, the server answers 404 and the page reads
-  its own place again. Back and Close keep the page's view and time; the
+  its own place again. Back keeps the page's view and time; the
   Guide button opens the guide on that channel, at now. Watching the
   channel again tunes it again. A phone's Stop closes a live channel as Back
   does. While the picture plays with the controls visible, Back hides them
-  first, as on Apple TV. While a channel is paused, tuning or failed, Back
-  leaves at once.
-- **The remote.** After a tune the channel's banner shows for four seconds and
-  leaves the remote with the picture: Up and Down change the channel, Left lists
-  the channels, Right or OK opens the controls, and Back closes the channel. The
-  controls hide four seconds after the last press, but not while the channel is
-  paused or a moment is being picked, nor with Audio Guide on. Their row is Skip
-  back, Pause, Skip forward, Go to live while behind, the channel arrows, Full
-  Guide, Channels, Captions where the stream has any, and Close. A button that can
-  do nothing now is dimmed and keeps its place. Pause is selected first, or
-  Channels while nothing plays. Guide is never preselected, since pressing it
-  closes the channel. A failed channel has Try again where Pause was, and Up and
-  Down still change it.
-- **The rewind bar** stands above that row: Up reaches it and Down returns. Left
-  and Right move by the profile's own steps. Presses add up into one seek, sent
-  0.6 s after the last. OK opens the bar, and a held Left or Right runs along it
-  at up to 32 times (`playback.controls.stepRate`); then nothing seeks until OK,
-  and Back drops it. The label over the knob says how far behind live it is.
+  first, as on Apple TV, also while it is paused. While a channel tunes or has
+  failed, Back leaves at once.
+- **The controls** are section 5.7's, on live and scheduled channels alike.
+  After a tune the channel's logo, name and program show at the top alone.
+  - At the top: the program, and under it LIVE or how far behind it is, after
+    Paused while it is, the channel, and the program's times. The clock and the
+    program's end are in the zone of the guide.
+  - Buttons: Pause, Channels, Subtitles (Captions on a live channel, where the
+    stream has any), Audio (scheduled), and Playback. Go to live stands in the
+    corner of the controls while behind, never over the picture alone. There is
+    no Guide button, because it closes the channel; a channel that failed or
+    waits for a program has one, beside Channels and, on live, Try again.
+  - Timeline: on a scheduled channel the program, with a red mark where the
+    channel is now; on a live one what the server keeps of it, up to live.
+    Without a rewind it is how far the program is. A skip that has nowhere to go
+    says "Live" or "Rewind isn't available" for three seconds. Picking a spot
+    does not pause, which would put the viewer behind.
+  - Rows: Recent Channels (the last seven, without the one playing), "More in"
+    the channel's group (ten on either side, opening at the one playing, with an
+    "All channels" card at an end the group goes on past, which opens the list
+    there), and Info. What was read is good until the first program in it ends,
+    at most ten minutes. A channel nobody can play is left out of the first row.
+  - Holding OK on a card for half a second opens its panel: the program, its
+    description, the next two programs, and Watch, Add to or Remove from
+    favorites, and in the first row Remove from Recent.
+  - The history is kept on this Roku for each profile and server, twenty
+    channels by ID (`tv.prefs`), for the four profiles that watched last.
+  - The controls hide five seconds after the last press, but not while the
+    channel is paused or a moment is being picked, nor with Audio Guide on. A
+    button that can do nothing now is dimmed and keeps its place. Channels is
+    selected first while nothing plays.
+- **Rewinding.** Left and Right move by the profile's own steps: the first press
+  goes at once, those within 0.35 s of each other add up to one more seek. OK on
+  the timeline picks a moment, and a held Left or Right runs along it at up to 32
+  times (`playback.controls.stepRate`); then nothing seeks until OK, and Back
+  drops it.
 - **Channels** opens at the playing station with the picture beside it.
   The waveform marks it independently of focus. The channel list uses the
   page's filter and search, including on a visit from Home, and a filter or
@@ -3930,7 +3872,7 @@ the tune's answer.
   plays behind it by the difference.
 
 - A channel just opened or stepped to keeps its card, with its name, the
-  program and the channel buttons, until its first picture, as on Apple TV.
+  program and its buttons, until its first picture, as on Apple TV.
   The next program on the same channel shows none. A change of channel shows the
   card at once. Why a live channel was refused stands in the middle of the picture
   for eight seconds.
@@ -3950,11 +3892,9 @@ the tune's answer.
   asks again when the lineup changes.
 - While a channel tunes, the card shows its tile and name, its current title
   when the guide or On Now has read it, and the same buttons as the cards
-  below. The arrow that chose the channel stays selected, else Channels.
+  below, with Channels selected.
 - `unavailable` identifies the station and tunes again after
-  `retry_after_seconds`. Channels starts focused. Left reaches Guide,
-  then the next and previous station buttons when another station is
-  available. Back returns to the page that opened playback.
+  `retry_after_seconds`. Channels starts focused, with Guide at its right. Back returns to the page that opened playback.
   Guide is selected instead while the next program is more than ten
   minutes away, until the viewer moves. On a card with nothing to play before the next program ("Nothing playing right
   now" or a refused program), a line from the channel's On Now item names that
@@ -4018,21 +3958,16 @@ the tune's answer.
   first picture with the controls shown, and Play joins the channel where it
   is by then, or resumes from a place the viewer chose in that program. Play
   before the picture, Go to live and another channel end the pause.
-- Scheduled files use the library transport, with a red mark where the channel is
-  now and what has yet to air dimmed. The controls open on Play/Pause. Above the
-  title stand the station, the program's time, Live while the picture is, and
-  what follows.
 - The channel list advances on its own: when a visible program ends, its row
   shows the following program from the same read, and the tuned channel's row
   follows the program the player shows. A program end triggers a refresh at
   most every 20 s; otherwise the list refreshes every 30 s (`TvDrawer`).
-- With the controls hidden, Up, Down, Left and Right do what they do in the live
-  player; a held Left or Right scans, as in a film. The channel keys
+- The channel keys
   step the lineup after 300 ms. Opening Channels cancels a pending step. A
   selection that needs a live session returns to the guide to start it. A
   phone's Stop while this player closes ends that change, and so does any
   other screen that opens in its place: the guide then starts nothing.
-  Before the first frame OK opens Channels too. A channel keeps the name it
+  Before the first frame OK, Up and Down open Channels too. A channel keeps the name it
   was chosen with when the lineup does not list it.
 - Off in channel mode: Up Next and auto-play next, Skip Intro, Skip Recap,
   Skip Credits and the marker bands, the resume position, the track
@@ -4065,9 +4000,6 @@ the tune's answer.
 - **Captions** in the live player are Roku's, whose mode is the TV's own setting:
   the button opens Roku's modes instead of switching them on and off.
 - **No blur or shadows.** Panels are nearly opaque, and nothing fades.
-- **When it ends.** The scheduled player's time left says when its program ends
-  ("−12:34 · Ends 9:30 PM"), in the guide's zone. Apple TV says it for a film too;
-  Roku's film player does not yet.
 - **Audio, Subtitles and Playback** in the scheduled player show their picture
   alone when a language's names don't fit the row.
 - **A source that went to a higher rank** (`outranked`) says that the live
