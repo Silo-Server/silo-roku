@@ -4503,7 +4503,10 @@ The first release consumes:
   profile chose on a detail page (section 8.5);
 - `GET /api/v2/settings/values/effective` for the profile's preferences;
 - `GET /api/v2/settings/contract/capabilities` for whether the server
-  serves the episode spoiler settings (section 5.6);
+  serves the episode spoiler settings (section 5.6), and in Settings for
+  whether it saves several settings in one write (section 5.8.1);
+- `PUT /api/v2/settings/values/batch` for a subtitle language and Always on
+  together (section 5.8.1);
 - `GET /api/v2/theme/branding` for server branding;
 - `GET /api/v2/capabilities/personal-lists` for whether Watchlist and
   Favorites show;
@@ -4612,7 +4615,10 @@ playback for this device (sending `DELETE` at `profile_device` for Playback
 keys only). App language writes at `profile` scope after clearing any stale
 `profile_device` override; the three subtitle track controls write at `profile`
 scope first and clear any stale `profile_device` override only after the
-profile write succeeds (leaving series and library exceptions intact). Title
+profile write succeeds (leaving series and library exceptions intact). Always
+on with a language chosen for it (section 5.8.1) is the exception: one
+`PUT /api/v2/settings/values/batch` holds both `profile` writes and the
+`profile_device` clears, each entry with its own scope. Title
 art, video skip intervals, the
 spoiler settings, and metadata language use `profile`, as required by their
 resolution order or allowed scopes. The fixed bottom caption bar shows concise
