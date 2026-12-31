@@ -19,7 +19,7 @@
 # The commit defaults to the pin below; fetch it in the checkout first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pinned=e12f8dfe64b8ded28ae81898fcfd5919dc03fdaf
+pinned=98c7625a6e9cc46d96d44c3e81b9793549f1c18c
 server=${1:?usage: scripts/sync-fixtures.sh <silo-server checkout> [commit]}
 commit=${2:-$pinned}
 
