@@ -1,3 +1,5 @@
+import "pkg:/components/tv/liveGuide.bs"
+import "pkg:/components/tv/streamStop.bs"
 import "pkg:/source/api/client.bs"
 import "pkg:/source/control/policy.bs"
 import "pkg:/source/control/protocol.bs"
@@ -10,6 +12,8 @@ import "pkg:/source/nav/routes.bs"
 import "pkg:/source/nav/stack.bs"
 import "pkg:/source/api/request.bs"
 import "pkg:/components/theme/helpers.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/time.bs"
 import "pkg:/source/util/i18n.bs"
 import "pkg:/source/util/instant.bs"
 import "pkg:/source/util/log.bs"
@@ -38,12 +42,14 @@ sub controlInit()
     m.controlTimer = m.top.findNode("controlTimer")
     m.controlTimer.observeField("fire", "onControlTick")
     m.controlPollTimer = m.top.findNode("controlPollTimer")
+    m.controlStopTimer = m.top.findNode("controlStopTimer")
     m.controlLaunchTimer = m.top.findNode("controlLaunchTimer")
     m.remoteNotice = m.top.findNode("remoteNotice")
     m.remoteNoticeTimer = m.top.findNode("remoteNoticeTimer")
     m.remoteNoticeTimer.observeField("fire", "onRemoteNoticeTimer")
     #if handoff
         m.controlPollTimer.observeField("fire", "onControlPoll")
+        m.controlStopTimer.observeField("fire", "controlBorrow")
         m.controlLaunchTimer.observeField("fire", "onControlLaunchTimeout")
     #end if
 end sub
@@ -597,7 +603,12 @@ sub controlApply(data as Object)
     player = controlPlayer()
     outcome = invalid
     if player <> invalid then outcome = player.callFunc("remoteCommand", command)
-    if player = invalid and command.name = "stop" and util.text(command.sessionId) = "" then outcome = { ok: true, code: "" }
+    if player = invalid and command.name = "stop" and util.text(command.sessionId) = ""
+        ' A live channel has no session or state on the phone, as on tvOS:
+        ' Stop is all a phone can do with it.
+        controlStopPlayer()
+        outcome = { ok: true, code: "" }
+    end if
     if command.name = "stop" and util.isObject(outcome) and util.isTrue(outcome.ok) then controlWithdrawTransition()
     if not util.isObject(outcome)
         outcome = { ok: false, code: "player_not_ready", message: "The Roku player is not ready yet." }
@@ -695,26 +706,33 @@ sub controlOffer(data as Object)
 end sub
 
 ' What an offer would replace without consent (section 7.2), as the
-' cancel's nowPlaying, or invalid. Only a title under another profile
-' needs it, and only a phone that can ask.
+' cancel's nowPlaying, or invalid. Only a title or a live channel under
+' another profile needs it, and only a phone that can ask.
 function controlConsentNeeded(data as Object) as Dynamic
     player = controlPlayer()
-    if player = invalid then return invalid
-    entry = player.entry
+    guide = liveGuide()
+    if player = invalid and guide = invalid then return invalid
+    params = {}
+    if player <> invalid then params = player.entry.params
     offer = data.payload
-    borrowed = nav.player.identityOf(entry.params)
+    borrowed = nav.player.identityOf(params)
     profileName = ""
     controllerName = ""
     playingProfile = ""
     if borrowed <> invalid
         playingProfile = borrowed.profile
-        profileName = util.text(entry.params.profileName)
-        controllerName = util.text(entry.params.controller)
+        profileName = util.text(params.profileName)
+        controllerName = util.text(params.controller)
     else if util.isObject(m.apiSession.profile)
         playingProfile = m.apiSession.profile.id
         profileName = m.apiSession.profile.name
     end if
-    snapshot = player.callFunc("remoteState")
+    if player <> invalid
+        snapshot = player.callFunc("remoteState")
+    else
+        channel = guide.callFunc("surfChannel")
+        snapshot = { contentId: channel.id, title: tv.player.channelLabel(channel) }
+    end if
     contentId = util.text(snapshot.contentId)
     confirmed = silocontrol.policy.confirmationCovers(contentId, offer.replaceConfirmed, offer.replacingContentId)
     if not silocontrol.policy.needsReplaceConfirmation(true, playingProfile = offer.profileId, confirmed, util.contains(data.controller.features, "replace_confirmation")) then return invalid
@@ -773,7 +791,7 @@ end function
         handle.observeField("status", "onControlHandoffStarted")
         m.remote.starts = m.remote.starts + 1
         startKey = "s" + m.remote.starts.ToStr()
-        m.remote.handoff = { controllerId: data.id, requestId: data.payload.requestId, data: data, handoffId: "", startKey: startKey, handle: handle, interval: 3, deadline: invalid, borrowing: false, polling: false, hinted: false, wake: false }
+        m.remote.handoff = { controllerId: data.id, requestId: data.payload.requestId, data: data, handoffId: "", startKey: startKey, handle: handle, interval: 3, deadline: invalid, approved: false, borrowing: false, polling: false, hinted: false, wake: false }
         apiSend({ session: "handoffStart", deviceName: controlDeviceName(), startKey: startKey }, handle)
         log.info("silocontrol", "handoff started")
     end sub
@@ -806,7 +824,7 @@ end function
     sub controlApproved(data as Object)
         pending = m.remote.handoff
         if pending = invalid or pending.controllerId <> data.id or pending.requestId <> data.payload.requestId then return
-        if pending.handoffId = "" or pending.borrowing or pending.hinted then return
+        if pending.handoffId = "" or pending.approved or pending.hinted then return
         pending.hinted = true
         controlTransitionProgress(pending.controllerId, pending.requestId)
         if pending.polling
@@ -831,7 +849,7 @@ end function
 
     sub onControlPoll()
         pending = m.remote.handoff
-        if pending = invalid or pending.handoffId = "" or pending.polling or pending.borrowing then return
+        if pending = invalid or pending.handoffId = "" or pending.polling or pending.approved then return
         if controlClockMs() > pending.deadline
             controlFailHandoff("Profile handoff expired.")
             return
@@ -884,7 +902,17 @@ end function
             controlFailHandoff(i18n.text("watchParty.player.notAllowed"))
             return
         end if
-        ' Approved: what plays goes first, then the identity goes in.
+        pending.approved = true
+        pending.sessionExpiresAt = util.text(body.sessionExpiresAt)
+        controlBorrow()
+    end sub
+
+    ' Approved: what plays goes first, then the identity goes in. A TV
+    ' channel's stream has stopped by then (streamStop.bs, which calls this
+    ' again), since it can count against the same limit as the phone's title.
+    sub controlBorrow()
+        pending = m.remote.handoff
+        if pending = invalid or not pending.approved or pending.borrowing then return
         nowPlaying = controlConsentNeeded(pending.data)
         if nowPlaying <> invalid
             controlSend(pending.controllerId, silocontrol.protocol.handoffCancel(pending.requestId, "replace_confirmation_required", "Someone started a title on this Roku.", nowPlaying), true)
@@ -892,8 +920,19 @@ end function
             return
         end if
         controlTransitionProgress(pending.controllerId, pending.requestId)
-        pending.sessionExpiresAt = util.text(body.sessionExpiresAt)
         controlStopPlayer()
+        now = tv.time.wallMs()
+        ' One wait for all of it: a start that is answered meanwhile brings a
+        ' stop of its own.
+        if pending.stopUntil = invalid then pending.stopUntil = now + TITLE_STOP_WAIT_MS
+        until = streamStopWait(now, "controlBorrow", TITLE_STOP_WAIT_MS)
+        if until <> invalid and until > pending.stopUntil then until = pending.stopUntil
+        if until <> invalid and until > now
+            m.controlStopTimer.duration = (until - now) / 1000
+            m.controlStopTimer.control = "start"
+            return
+        end if
+        m.controlStopTimer.control = "stop"
         handle = api.newHandle(CONTROL_OWNER)
         handle.observeField("status", "onControlBorrowed")
         pending.handle = handle
@@ -953,6 +992,7 @@ end function
         controlCancelTransition(pending.controllerId, pending.requestId)
         m.remote.handoff = invalid
         m.controlPollTimer.control = "stop"
+        m.controlStopTimer.control = "stop"
         if pending.handle <> invalid then pending.handle.unobserveField("status")
         ' A start still in flight is withdrawn by its key.
         if pending.handoffId <> ""
@@ -1034,10 +1074,18 @@ sub controlBroadcast(text as String)
     controlCommand({ kind: "broadcast", text: text })
 end sub
 
-' Closes the player on top as Back does, final progress included.
+' Closes the player on top, or the live channel on the guide, as Back does,
+' final progress included.
 sub controlStopPlayer()
     player = controlPlayer()
-    if player <> invalid then player.callFunc("remoteCommand", { name: "stop" })
+    guide = liveGuide()
+    if player <> invalid
+        player.callFunc("remoteCommand", { name: "stop" })
+    else if guide <> invalid
+        guide.callFunc("surfClose")
+        ' The page took focus back from a layer that still covers it.
+        controlHoldTransition()
+    end if
 end sub
 
 function controlClockMs() as Integer

@@ -1,0 +1,198 @@
+import "pkg:/source/platform/topics.bs"
+import "pkg:/source/tests/helpers/liveScreen.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tv/ui.bs"
+
+namespace tests
+    ' A live channel that ends from elsewhere: live channels are withdrawn, or
+    ' the events socket says that its session is over (docs/spec.md section
+    ' 5.12).
+    @suite("live player ended from elsewhere")
+    class TvLiveEndsTests extends tests.TvLiveSuite
+
+        function starts(id as String) as Integer
+            return m.waiting("/api/v2/tv/channels/" + id + "/session").Count()
+        end function
+
+        @describe("live channels withdrawn alone")
+
+        ' A capability answer, as the scene's own read keeps it.
+        sub modes(list as Object)
+            tv.ui.remember(tv.ui.currentKey(), { ok: true, status: 200, body: { state: "available", allowed: true, supported_modes: list } }, tv.ui.ask(), true)
+        end sub
+
+        @it("close the live player, stop its session, and leave the guide on its channel")
+        sub _()
+            node = m.playing()
+            m.modes(["scheduled", "live"])
+            m.assertTrue(node.callFunc("probeLive").open)
+            m.modes(["scheduled"])
+            m.assertFalse(node.callFunc("probeLive").open)
+            m.assertEqual(m.released(), ["grant-c0"])
+            m.assertEqual(tests.scene.nav(), [])
+            view = node.callFunc("probeView")
+            m.assertEqual([view.focusChannel, view.gridFocused], ["c0", true])
+        end sub
+
+        @it("close a sheet over the player with it")
+        sub _()
+            node = m.playing()
+            node.callFunc("pressKey", "options")
+            m.assertNotInvalid(node.callFunc("probeView").sheet)
+            m.modes(["scheduled"])
+            view = node.callFunc("probeView")
+            m.assertInvalid(view.sheet)
+            m.assertTrue(view.gridFocused)
+        end sub
+
+        @describe("a session that the events socket says is over")
+
+        sub ended(id as String, reason = invalid as Dynamic)
+            m.top.callFunc("publishPersonalChange", { type: platform.topic.TV_SESSION_ENDED, sessionId: id, reason: reason })
+        end sub
+
+        @it("starts again at once over what is buffered")
+        sub _()
+            node = m.playing()
+            m.ended("grant-c0", "server_stopping")
+            view = node.callFunc("probeLive")
+            m.assertEqual([view.playing, view.control, m.starts("c0")], [true, "play", 1])
+        end sub
+
+        @it("is ignored when it is another one's")
+        sub _()
+            m.playing()
+            sent = tests.scene.sent().Count()
+            m.ended("grant-of-another", "stopped_by_admin")
+            m.ended("", "stopped_by_admin")
+            m.assertEqual(tests.scene.sent().Count(), sent)
+        end sub
+
+        @it("is final for the reasons a heartbeat's end is, and the heartbeat still out changes nothing")
+        sub _()
+            node = m.playing()
+            node.callFunc("probePass", 15000)
+            beat = m.one("/api/v2/tv/sessions/grant-c0/heartbeat")
+            m.ended("grant-c0", "stopped_by_admin")
+            sent = tests.scene.sent().Count()
+            m.refuse(beat, 410, "tv_session_ended")
+            m.assertEqual(tests.scene.sent().Count(), sent)
+            view = node.callFunc("probeVideo", { state: "buffering" })
+            m.assertEqual([view.failed, view.hud.cover.title, m.starts("c0")], [true, "The channel stopped", 0])
+        end sub
+
+        @it("is read for what an unfinished start was refused for, or when no reason came")
+        sub _()
+            node = m.playing()
+            m.ended("grant-c0")
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 1)
+            node = m.chosen()
+            tests.scene.answer(m.startOf("c0"), m.session("c0", "starting"))
+            m.ended("grant-c0", "refused")
+            refusal = { type: "tv_stream_limit_reached", code: "source" }
+            tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), m.session("c0", "ended", { end_reason: "refused", refusal: refusal }))
+            view = node.callFunc("probeLive")
+            m.assertEqual([view.failed, view.hud.cover.title], [true, "No stream is free"])
+        end sub
+
+        @it("is not read again when it was held for a refused change")
+        sub _()
+            node = m.playing()
+            m.switchTo("c1")
+            m.ended("grant-c0", "expired")
+            m.refuseWith(m.startOf("c1"), 409, "tv_stream_limit_reached", "source")
+            m.assertEqual([node.callFunc("probeLive").channel, m.starts("c0")], ["c0", 1])
+            m.assertEqual(m.waiting("/api/v2/tv/sessions/grant-c0").Count(), 0)
+        end sub
+
+        @it("keeps the picture of a paused channel, and asks for nothing")
+        sub _()
+            node = m.playing()
+            node.callFunc("pressKey", "play")
+            node.callFunc("probeVideo", { state: "paused" })
+            m.ended("grant-c0", "expired")
+            view = node.callFunc("probePass", 60000)
+            m.assertEqual([view.failed, view.control, m.starts("c0")], [false, "pause", 0])
+        end sub
+
+        @it("closes a paused channel the profile may no longer watch, and Play does not start it")
+        sub _()
+            for each reason in ["access_changed", "profile_changed", "signed_out"]
+                node = m.playing()
+                node.callFunc("pressKey", "play")
+                node.callFunc("probeVideo", { state: "paused" })
+                m.ended("grant-c0", reason)
+                view = node.callFunc("probeLive")
+                m.assertEqual([view.failed, view.control, view.hud.cover.title], [true, "stop", "The channel stopped"], reason)
+                node.callFunc("pressKey", "play")
+                node.callFunc("probePass", 1000)
+                m.assertEqual(m.starts("c0"), 0, reason)
+            end for
+        end sub
+
+        @it("says the stream limit was reached when a higher-ranked stream took the connection, and starts nothing")
+        sub _()
+            node = m.playing()
+            m.ended("grant-c0", "outranked")
+            view = node.callFunc("probeVideo", { state: "buffering" })
+            m.assertEqual([view.failed, view.hud.cover.title, m.starts("c0")], [true, "No stream is free", 0])
+            m.assertTrue(Instr(1, view.hud.cover.body, "source is already playing as many channels") > 0, view.hud.cover.body)
+        end sub
+
+        @it("says a channel too heavy to convert has to be converted, not that someone must stop watching")
+        sub _()
+            node = m.chosen()
+            m.refuseWith(m.startOf("c0"), 409, "tv_stream_limit_reached", "conversion_too_slow", 600)
+            view = node.callFunc("probeLive")
+            m.assertTrue(view.failed)
+            m.assertTrue(Instr(1, view.hud.cover.body, "must be converted to play here") > 0, view.hud.cover.body)
+        end sub
+
+        @describe("left while its start has no answer")
+
+        ' The streams that whatever plays next still waits for.
+        function closing() as Integer
+            count = 0
+            if not m.global.hasField("streamStop") or m.global.streamStop = invalid then return 0
+            for each sent in m.global.streamStop.getChildren(-1, 0)
+                if sent.status = "" then count = count + 1
+            end for
+            return count
+        end function
+
+        @it("still counts as a stream until that start is answered and its session stopped")
+        sub _()
+            for each created in [true, false]
+                if m.global.hasField("streamStop") then m.global.streamStop = invalid
+                node = m.chosen()
+                start = m.startOf("c0")
+                node.callFunc("onHide")
+                m.assertEqual(m.closing(), 1, "the start is out")
+                if created
+                    tests.scene.answer(start, m.session("c0", "starting"))
+                    m.assertEqual([m.closing(), m.released()], [1, ["grant-c0"]], "now its stop is")
+                    tests.scene.answer(m.one("/api/v2/tv/sessions/grant-c0"), {})
+                else
+                    m.refuseWith(start, 409, "tv_stream_limit_reached", "source")
+                end if
+                m.assertEqual(m.closing(), 0)
+            end for
+        end sub
+
+        @describe("a failure that no other try can help")
+
+        @it("has no Try again, selects Channels, and Play does nothing")
+        sub _()
+            node = m.chosen()
+            m.refuseWith(m.startOf("c0"), 422, "tv_unsupported_source")
+            hud = node.callFunc("probeLive").hud
+            m.assertNotEqual(hud.buttons[0].key, "retry")
+            m.assertEqual(hud.selected, "channels")
+            node.callFunc("pressKey", "play")
+            m.assertEqual(m.starts("c0"), 0)
+            ' The viewer can still pick it again.
+            m.switchTo("c0")
+            m.assertEqual(m.starts("c0"), 1)
+        end sub
+    end class
+end namespace

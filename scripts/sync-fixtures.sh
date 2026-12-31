@@ -19,7 +19,7 @@
 # The commit defaults to the pin below; fetch it in the checkout first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pinned=9871bcd0a2e7a4decb460280fbac0919e74d637d
+pinned=dbc9f0ab927baf69103bb3500f6e9f51e843448b
 server=${1:?usage: scripts/sync-fixtures.sh <silo-server checkout> [commit]}
 commit=${2:-$pinned}
 
@@ -53,7 +53,7 @@ OPERATIONS = {
 # Browse, search, and detail (source/catalog/), and the player's seek-bar
 # previews (source/playback/trickplay.bs); their parameters are kept too.
 CATALOG = {
-    "listUserLibraries", "listHomeSections", "getHomeSectionItems", "listLibrarySections", "getLibrarySectionItems",
+    "listUserLibraries", "listHomeSections", "getHomeLayout", "getHomeSectionItems", "listLibrarySections", "getLibrarySectionItems",
     "listCatalogItems", "getCatalogSearchCapabilities", "getCatalogItem", "listSeriesSeasons", "listSeasonEpisodes",
     "getWatchState", "getBranding", "getWatchTrickplay",
     # Detail supporting content: person metadata and recommendations.
@@ -98,6 +98,7 @@ SETTINGS = [
     "playback.subtitle_language", "playback.subtitle_fallback_language", "playback.subtitle_mode", "playback.show_forced_subtitles",
     "catalog.metadata_language",
     "ui.theme_music_enabled", "ui.theme_music_loop",
+    "tv.live_buffer_seconds", "tv.on_screen_logos",
 ]
 MANIFEST = "contracts/settings/v1/manifest.json"
 MANIFEST_OUT = "settings/manifest.json"
