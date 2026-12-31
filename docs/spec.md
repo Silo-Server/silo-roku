@@ -250,8 +250,6 @@ item is built, tvOS first where both have it (section 5.1).
 
 Planned:
 
-- a sleep timer in the video player (Android TV; tvOS sets one only in its
-  audio player);
 - the marker on AI-translated subtitle tracks (Android TV);
 - profile editing (Android TV); profile creation has shipped (section 3.2).
 
@@ -2094,6 +2092,14 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     the controls show, and plays the first title where it was left; a second
     pick in that time still leads back to the first title. Neither shows in a
     Watch Party, and the first goes when another version starts.
+  - The sleep timer: Playback has a Sleep Timer row before Stats, with Off, 5,
+    15, 30, 45 min, 1 hour, and 2 hours. While it runs, the row and a capsule
+    with a moon under the clock count it down. It then pauses what plays, or
+    what still loads as soon as that plays; an Up Next countdown stops, and a
+    shuffle goes no further. In a Watch Party it leaves the party, which closes
+    the player. It runs on through the next episode or channel, also between a
+    live channel and one that plays the library, and ends when the viewer leaves
+    the player (`components/player/SleepTimer.bs`).
   - A menu opens above its button. Full Info stands alone over the picture
     under an even 55% shade, 1600 by 660 px: the name, facts, and description
     at the left, the File row and every stat at the right. OK closes it too.
@@ -2170,7 +2176,7 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     which open in the menu's place; PICTURE, the Quality row; and PLAYBACK,
     Auto-play next for an episode outside a Watch Party, and Stats, which
     opens in the menu's place. Chapters, Info, and Stats lead with their
-    glyph. tvOS's Aspect, Speed, and Sleep timer have no Roku counterpart
+    glyph. tvOS's Aspect and Speed have no Roku counterpart
     (5.9).
     - Quality shows only when the plan offers a choice beyond Auto and
       source aliases, else a line naming the quality. Its value is the
@@ -2985,7 +2991,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The chapter pictures near the current one load a few seconds into every title | Only on the standard memory tier; elsewhere they load when the controls open | Memory on 512 MB devices |
 | The channel list's search has one line of letters | Roku's keyboard at the right of the list, with the picture small above it | Certification asks for Roku's own keyboard, which is a block |
 | The list's type of program is the guide's filter too | It lasts until the viewer leaves the player | The guide on Roku has no type filter yet |
-| A live channel's Playback menu has aspect, a sleep timer, and Stats | Stats alone | Roku has no aspect to choose, and the sleep timer is not built (section 3.3) |
+| A live channel's Playback menu has aspect, a sleep timer, and Stats | A sleep timer and Stats | Roku has no aspect to choose |
 | The player has a bottom-240 px gradient ending at black 55%, with a shadow behind the title footer | A bottom-600 px gradient ending at black 94%, reaching 72–76% behind the series, title, and episode tag | Covers Roku's fixed title block and preserves muted-text contrast over bright video without additional text nodes |
 | A start or a stall shows only the centred spinner | Roku's own states also show by name in a capsule at the top right: "Stopping…", "Playback progress is pending…", and "Loading subtitles…" (until the content's first frame, section 9.7); a notice waits while the spinner or the capsule shows | The player's durable stop and sidecar downloads have no tvOS counterpart, and a notice that came during a stall expired unseen behind it (hardware run 23; assumption AG-262) |
 | The hold indicator's thumbnail has radius 20 corners and a 1 px white 18% outline; its hint names Siri Remote gestures | Square corners without the outline; the hint names Roku keys ("← → Speed, OK Play, Back Cancel") | Over video Roku can round an image only with a `MaskGroup`, which does not clip on devices without OpenGL (plan section 4.6); a square outline would cross rounded art |
@@ -3002,7 +3008,6 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The Playback menu has Speed (0.75× to 2×) and Aspect (Fit, Fill, Stretch), kept in `player.playback_speed` and `player.video_gravity` | No Speed or Aspect rows: video plays at 1× and fits the screen, as Roku draws it. Without a choice of quality PICTURE shows the quality as a line. A phone's `set_playback_speed` and `set_video_gravity` are refused ([`silocontrol.md`](silocontrol.md) section 6.5) | Roku documents no playback-rate control and no scaling or cropping for the `Video` node (developer documentation and Roku OS 12.0–15.3 release notes, read 2026-10-28). Its one rate field, `playbackSpeed`, is undocumented: Roku switched it off for every app in 2024 and says not every device can play at other speeds, and other channels report models that stop at 2× (assumption AG-433). The node keeps the picture's shape inside its rectangle, so Stretch cannot be drawn; Fill would rest on a node larger than the screen, which nobody has shown to crop on hardware and which screenshots cannot show, since they never capture the video plane (assumption AG-434) |
 | The Subtitles button shows only with tracks or a way to search for or make subtitles | It always shows | The Subtitles menu holds Roku's caption mode, the only switch for captions carried in the video stream (CEA-608/708), which no subtitle inventory lists (criterion 4.8) |
 | A downloaded subtitle is registered on the playing stream at once, at a stream URL the player builds, and selected without a reload | The player asks the server for a plan that lists it (a `track_change` keeping the selection), then chooses its row; the title reloads at the position to carry the new sidecar (section 9.7) | The client never builds a stream URL (AGENTS.md), and content on the `Video` node never takes another track (hardware run 19) |
-| The Playback menu has a Sleep timer | No Sleep timer row | The sleep timer is planned but not built (section 3.3) |
 | The Subtitles menu has OPTIONS (AI Subtitles…, Search Subtitles…), Timing (delay, sync to audio, reset), and Style (appearance, brightness) | OPTIONS holds Search Subtitles… alone, and there is no Timing or Style | Subtitle translation, sync, and delay wait on the owner (section 3.3); Roku draws captions in the viewer's system caption style |
 | A search result's score is a badge coloured by tier (70 and up green, 40 amber, else red) over "Match" | "88% match" leads the result's second line | The panel reuses the menus' text rows; `playback.subtitleSearch.scoreTier` keeps tvOS's tiers for a badge later |
 | The language list is the app's whole playback-language catalog | 43 languages, the ones the client's strings name | The client names no others (`language.*` in `locale/`); a search takes any language the server knows, so the list can grow with the strings |
