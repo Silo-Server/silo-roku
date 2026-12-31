@@ -1694,7 +1694,8 @@ their existing HD/FHD assets.
     into an HDR video) reads
     "Auto · None", and the player's Auto does not ask for it again
     (`playback.refusedSubtitles`); with a fallback subtitle language set,
-    both pass over it and take what plays without it (section 8.5); nothing in the watch projection says so
+    both pass over it and take what plays without it (section 8.5), and
+    the player asks for that at once when the refusal comes; nothing in the watch projection says so
     before the first plan.
   - Changing the version keeps an audio or subtitle choice the new version
     has at the same ordinal and otherwise goes back to Auto; Auto stays
