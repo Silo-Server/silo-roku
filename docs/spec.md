@@ -2059,7 +2059,7 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     - Chapters: cards with the server's chapter picture, else the seek
       preview at its start, else its number. With no pictures at all the cards
       are text. It opens on the chapter playing.
-    - Next Episodes (the episodes after this one, up to 12), else On Deck:
+    - Next Episodes (the episodes after this one, also of the next season, up to 10), else On Deck:
       a picture on a solid strip with a play symbol, "E3" ("S2 E1" outside
       the season playing), the length, and the title, so that it is not taken
       for Chapters. An unwatched episode's own picture is hidden as on its
@@ -2083,7 +2083,9 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     and presses within 0.35 s of each other add up to one more seek. Holding
     runs the rate ladder on that timeline.
   - Picking a spot: OK on the timeline holds the picture still, Left and
-    Right move the spot, OK or Play goes there, and Back drops it.
+    Right move the spot, OK or Play goes there, and Back drops it. The
+    buttons and rows are gone meanwhile. A Watch Party member who may not
+    seek cannot pick one, and has no Chapters.
   - Going back: after a jump of more than 30 s (a spot picked, the rate
     ladder, or a chapter) "Return to 18:50" stands in the corner for 6 s with
     a fill running over it, and stays while it has focus. A skip pill has the
@@ -3047,6 +3049,8 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The Details table has no Genres row | Genres is a row (Android TV) | The metadata line shows only the first two genres |
 | A detail page visited lately paints at once from a cache of 20 pages and refreshes quietly | Every visit reads the page again, painting the card's seed meanwhile | Implementation plan section 4.8 bounds the metadata kept on 512 MB devices |
 | Rewind and fast-forward skip (Android TV) | Rewind and fast-forward drive the rate ladder | Roku remote convention |
+| While a spot is picked, a line under the timeline says what Select and Back do | No line: the timeline stands alone | The text is not among Roku's translations yet |
+| An episode of a series named by date shows its date in the player's rows | Its number, as everywhere in this app | Roku has no names by date yet |
 | Subtitles move up to stay above the player's controls | Silo's own (Chinese, Japanese, and Korean text) move up; the ones Roku draws hide while the controls or the timeline show, and return after | An app cannot move the captions Roku draws (the owner's choice, 2026-12-30) |
 | Info's row names the button that opens full details ("Select") | No hint; OK on the row opens them | The button is called OK on a Roku remote, and the row's highlight already shows it can be opened |
 | New chapter pictures arrive over the playback control socket (`chapter_thumbnail_ready`) | The player reads the title's details again (section 5.7) | Roku has no such socket before OS 16, and opening it would make the app answer remote commands |

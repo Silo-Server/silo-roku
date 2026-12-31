@@ -11,6 +11,7 @@ import "pkg:/source/playback/media.bs"
 import "pkg:/source/playback/nextEpisode.bs"
 import "pkg:/source/playback/options.bs"
 import "pkg:/source/playback/upNext.bs"
+import "pkg:/source/catalog/episodeRange.bs"
 import "pkg:/source/util/i18n.bs"
 import "pkg:/source/util/values.bs"
 
@@ -21,7 +22,8 @@ import "pkg:/source/util/values.bs"
 '
 ' m.hud: { rows: what the rows were last given, to give them only what is
 ' new; chapter: the chapter playing when they were; left: the title left
-' for this one, { itemId, name, position, since }, invalid for none; since is
+' for this one, { itemId, fileId, pinned, seriesId, seriesTitle, title, season,
+' episode, last, position, since }, invalid for none; since is
 ' when this title's first picture came; playedAt: the same for any title;
 ' picturesAt, readAt: when the chapters' addresses came, and when they were
 ' last asked for; reads: how many times that brought nothing new }.
@@ -46,10 +48,11 @@ const PICTURE_READ_MS = 10000
 const PICTURE_READS = 3
 const PICTURE_AGE_MS = 720000
 ' How far up Silo's own subtitles move for the controls, for the timeline
-' alone, and for a row with focus.
+' alone, and for a row with focus; and further while a preview stands over it.
 const CAPTION_LIFT = 250
 const LIFT_ALONE = 130
 const LIFT_ROWS = 508
+const LIFT_PREVIEW = 260
 
 function hudOn() as Boolean
     return not channelPlayer()
@@ -113,11 +116,15 @@ sub hudRows()
     nextName = ""
     if isShuffling() and m.intent.kind <> "episode" then nextName = i18n.text("upNext.pickAnother")
     if m.overlay.nextName <> nextName then m.overlay.nextName = nextName
+    hudNameLeft()
+    seeks = true
+    if inParty() then seeks = util.isTrue(m.party.sync.canSeek)
+    if m.controls.seeks <> seeks then dispatchControls({ type: "content", seeks: seeks })
     rows = []
     position = m.overlay.position
     playing = playback.chapters.at(m.chapters, position)
     m.hud.chapter = playing
-    if type(m.chapters) = "roArray" and m.chapters.Count() > 0 then rows.Push(chapterRow(playing))
+    if type(m.chapters) = "roArray" and m.chapters.Count() > 0 and seeks then rows.Push(chapterRow(playing))
     if not inParty()
         following = followingRow()
         if following <> invalid then rows.Push(following)
@@ -166,7 +173,7 @@ function followingRow() as Dynamic
     cards = []
     if not isShuffling() and m.following.Count() > 0
         for each entry in m.following
-            cards.Push({ tag: hudEpisode(entry.seasonNumber, entry.episodeNumber, playingSeason()), title: entry.card.title, length: entry.card.runtimeLabel, picture: entry.card.artUri, hidden: hudHides(entry.card) })
+            cards.Push({ tag: hudEpisode(entry.seasonNumber, entry.episodeNumber, playingSeason(), entry.card.episodeEnd), title: entry.card.title, length: entry.card.runtimeLabel, picture: entry.card.artUri, hidden: hudHides(entry.card) })
         end for
         return { id: ROW_NEXT, title: i18n.text("tv.player.nextEpisodes"), kind: "titles", start: 0, cards: cards }
     end if
@@ -184,7 +191,7 @@ function followingRow() as Dynamic
         tag = ""
         name = entry.card.title
         if LCase(entry.card.itemType) = "episode"
-            tag = hudEpisode(entry.card.seasonNumber, entry.card.episodeNum, -1)
+            tag = hudEpisode(entry.card.seasonNumber, entry.card.episodeNum, -1, entry.card.episodeEnd)
             if entry.card.caption <> "" then name = entry.card.caption
         end if
         cards.Push({ tag: tag, title: name, length: entry.card.runtimeLabel, picture: entry.card.artUri, hidden: hudHides(entry.card) })
@@ -199,9 +206,11 @@ function hudHides(card as Object) as Boolean
     return catalog.spoilers.hidesArt(card, spoilerSettings())
 end function
 
-' "E3", or "S2 E1" outside the season playing; "" without a number.
-function hudEpisode(season as Integer, episode as Integer, playing as Integer) as String
+' "E3", or "S2 E1" outside the season playing, or "S1E3–E4" for a file of
+' several; "" without a number.
+function hudEpisode(season as Integer, episode as Integer, playing as Integer, last = -1 as Integer) as String
     if episode < 0 then return ""
+    if last > episode and season >= 0 then return i18n.text("catalog.episodeRangeTag", catalog.episodeRange.values(season, episode, last))
     number = i18n.text("calendar.episodeShort", { episode: episode })
     if season < 0 or season = playing then return number
     return i18n.text("calendar.seasonShort", { season: season }) + " " + number
@@ -221,6 +230,16 @@ function infoRow() as Object
     if util.isObject(m.watch) then overview = util.text(m.watch.overview)
     return { id: ROW_INFO, title: i18n.text("options.tabInfo"), kind: "info", start: 0, cards: [{ overview: overview, facts: facts }] }
 end function
+
+' A plan, a track, the caption mode or a subtitle's loading changed: Info
+' under the controls says so.
+sub hudCheckInfo()
+    if not hudOn() or m.closed or m.intent = invalid or m.state = invalid or not m.controls.shown then return
+    text = FormatJson(infoRow())
+    if text = m.hud.info then return
+    m.hud.info = text
+    hudRows()
+end sub
 
 ' With the controls up, the chapter playing moves on.
 sub hudTick()
@@ -245,10 +264,12 @@ end sub
 sub hudReadPictures(now as Dynamic)
     if not m.controls.shown or not m.titlePlayed or type(m.chapters) <> "roArray" or m.chapters.Count() = 0 then return
     missing = false
+    pictured = false
     for each chapter in m.chapters
-        if chapter.picture = "" then missing = true
+        if chapter.picture = "" then missing = true else pictured = true
     end for
-    stale = not missing and now - m.hud.picturesAt >= PICTURE_AGE_MS
+    ' The addresses there are run out, whatever still lacks one.
+    stale = pictured and now - m.hud.picturesAt >= PICTURE_AGE_MS
     if not stale and (not missing or m.hud.reads >= PICTURE_READS) then return
     if m.hud.readAt > 0 and now - m.hud.readAt < PICTURE_READ_MS then return
     m.hud.readAt = now
@@ -275,13 +296,22 @@ sub hudTakePictures(read as Object, fresh as Boolean)
             end if
         end for
     end if
+    if fresh then m.hud.picturesAt = m.env.now()
     if not found
         m.hud.reads = m.hud.reads + 1
         return
     end if
-    m.hud.reads = 0
-    if fresh then m.hud.picturesAt = m.env.now()
+    if not fresh then m.hud.reads = 0
     hudRows()
+end sub
+
+' The chapters are another file's: their addresses came just now, and those
+' without one are looked for anew.
+sub hudNewPictures()
+    if not hudOn() or m.hud = invalid then return
+    m.hud.picturesAt = m.env.now()
+    m.hud.readAt = 0
+    m.hud.reads = 0
 end sub
 
 ' --- What a card does ------------------------------------------------------------------
@@ -325,9 +355,14 @@ end sub
 ' second pick within its time keeps.
 sub hudLeave()
     if m.hud.left = invalid
-        name = hudEpisode(-1, util.integerOr(m.intent.episodeNumber, -1), -1)
-        if m.intent.kind <> "episode" or name = "" then name = m.overlay.title
-        m.hud.left = { itemId: m.itemId, name: name, position: m.overlay.position, since: invalid }
+        gone = { itemId: m.itemId, fileId: "", pinned: util.isTrue(m.intent.pinned), seriesId: "", seriesTitle: util.text(m.intent.seriesTitle), title: m.overlay.title, season: -1, episode: -1, position: m.overlay.position, since: invalid }
+        if util.isObject(m.version) then gone.fileId = util.text(m.version.file_id)
+        if util.isObject(m.watch) then gone.seriesId = util.text(m.watch.series_id)
+        if m.intent.kind = "episode"
+            gone.season = util.integerOr(m.intent.seasonNumber, -1)
+            gone.episode = util.integerOr(m.intent.episodeNumber, -1)
+        end if
+        m.hud.left = gone
     end if
     m.hud.left.since = invalid
     m.hud.keeps = true
@@ -338,13 +373,21 @@ sub hudForgetLeft()
     hudNameLeft()
 end sub
 
+' "E1", "S1 E8" from another season, or the title of another series or film.
 sub hudNameLeft()
     text = ""
     gone = m.hud.left
-    ' A long name leaves room for the other buttons.
     if gone <> invalid
-        name = gone.name
-        if Len(name) > 24 then name = Left(name, 23).Trim() + "…"
+        name = ""
+        same = not util.isObject(m.watch) or util.text(m.watch.series_id) = gone.seriesId
+        ' Until the title now is known, the season says nothing.
+        season = playingSeason()
+        if season < 0 then season = gone.season
+        if same then name = hudEpisode(gone.season, gone.episode, season)
+        if name = "" then name = gone.seriesTitle
+        if name = "" then name = gone.title
+        ' A long name leaves room for the other buttons.
+        if Len(name) > 18 then name = Left(name, 17).Trim() + "…"
         text = i18n.text("player.returnToTitle", { title: name })
     end if
     if m.overlay.returnTitle = text then return
@@ -359,7 +402,7 @@ sub hudReturn()
     m.hud.left = invalid
     m.upNext.finished = true
     dispatchControls({ type: "hide" })
-    m.advance = { itemId: left.itemId, carry: { autoPlay: m.autoplayNext, replay: false }, seasonNumber: -1, auto: false, replay: left.position, foreign: false }
+    m.advance = { itemId: left.itemId, carry: { autoPlay: m.autoplayNext, replay: false }, seasonNumber: -1, auto: false, replay: left.position, fileId: left.fileId, pinned: left.pinned, foreign: false }
     if not m.done then dispatch({ type: "back" })
     advanceWhenDone()
 end sub
@@ -373,6 +416,8 @@ sub hudReset()
     m.hud = newHud()
     m.hud.left = left
     m.following = []
+    ' A time in the title before is nowhere in this one.
+    dispatchControls({ type: "fileChanged" })
     m.wayBackSince = -1
     m.overlay.setFields({ warm: false, rows: [], returnTo: {} })
     hudNameLeft()
@@ -391,6 +436,7 @@ sub hudPreview()
         m.preview.translation = [x, m.overlay.timelineY - PREVIEW_OVER]
     end if
     if m.preview.active <> active then m.preview.active = active
+    hudLiftCaptions()
 end sub
 
 ' Roku draws its own captions where it likes, so they hide under the controls
@@ -407,6 +453,8 @@ sub hudLiftCaptions()
     else if m.overlay.alone
         y = -LIFT_ALONE
     end if
+    ' The picture of the spot being chosen stands higher.
+    if m.preview.active and (m.overlay.shown or m.overlay.alone) and playback.trickplay.isParsed(m.preview.manifest) then y = y - LIFT_PREVIEW
     if m.controls.upNext then return
     if m.captionPainter.translation[1] <> y then m.captionPainter.translation = [0, y]
 end sub
