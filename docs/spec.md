@@ -2758,8 +2758,9 @@ Settings and retains its seven-row scrolling window.
   under "Choose a subtitle language", without None. Choosing one saves the
   language and Always on in one request (`PUT /api/v2/settings/values/batch`),
   which stores both or neither; closing the list changes nothing. Focus returns
-  to Behavior either way. A server that does not report
-  `supports_batched_writes` saves Always on alone. While Always on has no
+  to Behavior either way. A server that answers without
+  `supports_batched_writes` saves Always on alone; until it answers, the list
+  still opens. While Always on has no
   language, a note under Behavior reads "Choose a preferred subtitle language.
   Without one, no subtitles are shown." Below the tracks, a quiet
   non-interactive note reads `"Follows
