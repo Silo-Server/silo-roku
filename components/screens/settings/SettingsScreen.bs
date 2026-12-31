@@ -66,6 +66,10 @@ const LAUNCH_ROW = "launch.profile"
 const RESET_PLAYBACK_ROW = "playback.resetForDevice"
 const LOGO_HDR_ROW = "tv.logoHdrBrightness"
 const SUBTITLES_NOTE_ID = "subtitles.rokuCaptionsNote"
+const LANGUAGE_NOTE_ID = "subtitles.chooseLanguageNote"
+' The space above a note between two rows, and what it adds to the rows' own
+' gap below.
+const ROW_NOTE_GAP = 10
 const PRIVACY_URL = "https://siloserver.org/privacy"
 const PRIVACY_HOST = "siloserver.org/privacy"
 
@@ -82,9 +86,14 @@ sub init()
     m.released = false
     m.picker = invalid
     m.pickerKind = ""
+    ' Whether the server saves several settings in one write, until it
+    ' answers that it does not (onCapabilities), and whether the menu closing
+    ' now opens the subtitle language list (Always on).
+    m.batchWrites = true
+    m.askLanguage = false
     m.dialog = invalid
     m.aboutOverlay = invalid
-    ' Active sequential write queue ({ steps, index, handle, anyCommitted,
+    ' Active sequential write queue ({ reread, steps, index, handle, anyCommitted,
     ' appLanguageTouched, metadataLanguageTouched }), or invalid when idle.
     m.writeQueue = invalid
     m.pendingSave = false
@@ -94,6 +103,7 @@ sub init()
     m.rowSections = []
     m.rowMeta = []
     m.subtitlesNote = invalid
+    m.languageNote = invalid
     m.hasResetRow = false
     ' The effective values of the TV rows that show, by key, and this Roku's
     ' own logo brightness over HDR.
@@ -508,6 +518,20 @@ sub onContract(event as Object)
     m.first = first
     clampFocus()
     loadValues()
+    send(catalog.spoilers.capabilitiesRequest(), "onCapabilities")
+end sub
+
+' On a server without batched writes (before December 2026), Always on saves on
+' its own and Language's note says what is missing. With no answer it still asks: the
+' save then either stores both settings or fails with a notice.
+sub onCapabilities(event as Object)
+    if m.released then return
+    result = api.resultOf(event.getRoSGNode())
+    if result.ok
+        m.batchWrites = util.isObject(result.body) and util.isTrue(result.body.supports_batched_writes)
+    else if result.status = 404
+        m.batchWrites = false
+    end if
 end sub
 
 sub loadValues()
@@ -694,6 +718,8 @@ end function
 sub readFailed()
     m.busy = false
     m.failed = true
+    ' This error replaces a failed save's, and goes once a retry succeeds.
+    m.keepErrorNotice = false
     if m.pendingSave
         notice("settings.refreshFailed", true)
     else
@@ -729,6 +755,7 @@ sub showCategory()
     m.rowSections = []
     m.rowMeta = []
     m.subtitlesNote = invalid
+    m.languageNote = invalid
     m.hasResetRow = false
     m.connectionRows = []
     m.shownTvRows = tvRows()
@@ -819,6 +846,9 @@ sub showCategory()
         note = group.createChild("Label")
         note.setFields({ id: SUBTITLES_NOTE_ID, font: theme.font(theme.textStyle.SETTINGS_BODY, 1.2), wrap: true, maxLines: 2, color: DETAIL_COLOR, width: ROW_WIDTH - 48, text: i18n.text("settings.subtitles.rokuCaptionsNote") })
         m.subtitlesNote = note
+        note = group.createChild("Label")
+        note.setFields({ id: LANGUAGE_NOTE_ID, font: theme.font(theme.textStyle.SETTINGS_BODY, 1.2), wrap: true, maxLines: 2, color: DETAIL_COLOR, width: ROW_WIDTH - 48, visible: false, text: i18n.text("settings.subtitles.chooseLanguageNote") })
+        m.languageNote = note
     else if m.category = "server"
         accountsRows(group)
     else if m.category = "support"
@@ -904,6 +934,7 @@ sub paint()
     y = 40
     previous = ""
     lastBottom = 40
+    noteVisible = false
     for i = 0 to m.rows.Count() - 1
         row = m.rows[i]
         section = ""
@@ -921,7 +952,13 @@ sub paint()
             row.node.visible = y + ROW_HEIGHT <= PANE_HEIGHT
             row.section.visible = heading
             if row.node.visible then lastBottom = y + ROW_HEIGHT
-            y = y + ROW_PITCH
+            space = noteSpace(i)
+            if space > 0
+                m.languageNote.translation = [24, y + ROW_HEIGHT + ROW_NOTE_GAP]
+                noteVisible = row.node.visible
+                if row.node.visible then lastBottom = lastBottom + space
+            end if
+            y = y + ROW_PITCH + space
             previous = section
         else
             row.node.visible = false
@@ -956,6 +993,7 @@ sub paint()
         end for
         fitRow(row)
     end for
+    if m.languageNote <> invalid then m.languageNote.visible = noteVisible
     if m.subtitlesNote <> invalid
         m.subtitlesNote.translation = [24, lastBottom + 18]
         m.subtitlesNote.visible = lastBottom + 80 <= PANE_HEIGHT
@@ -1030,6 +1068,14 @@ sub settleFocus()
     end while
 end sub
 
+' The height the note under row i adds: Language's, while no subtitle language
+' applies and subtitles are not off; 0 for any other row.
+function noteSpace(i as Integer) as Integer
+    if m.languageNote = invalid or i >= m.rowMeta.Count() or m.rowMeta[i].key <> settings.SUBTITLE_LANGUAGE_KEY then return 0
+    if settings.subtitlesOff(m.values) or not settings.lacksSubtitleLanguage(m.values) then return 0
+    return ROW_NOTE_GAP + Int(m.languageNote.boundingRect().height) + ROW_NOTE_GAP
+end function
+
 function lastVisible(first as Integer) as Integer
     y = 40
     previous = ""
@@ -1044,9 +1090,10 @@ function lastVisible(first as Integer) as Integer
                 y = y + 18
             end if
         end if
-        if y + ROW_HEIGHT > PANE_HEIGHT then return last
+        space = noteSpace(i)
+        if y + ROW_HEIGHT + space > PANE_HEIGHT then return last
         last = i
-        y = y + ROW_PITCH
+        y = y + ROW_PITCH + space
         previous = section
     end for
     return last
@@ -1132,7 +1179,9 @@ sub announce()
         row = m.rows[m.at]
         badge = ""
         if row.customBadge.visible then badge = row.customBadge.text
-        speak(util.speech.sentences([row.title.text, row.value.text, badge, m.top.findNode("footer").text]))
+        note = ""
+        if noteSpace(m.at) > 0 then note = m.languageNote.text
+        speak(util.speech.sentences([row.title.text, row.value.text, badge, note, m.top.findNode("footer").text]))
     else
         row = m.rail[m.railAt]
         detail = ""
@@ -1294,6 +1343,15 @@ sub openControlPicker(control as Object)
     openPickerNode(settings.rowTitle(control, m.copy), settings.isServerTitle(control, m.copy), m.options, "onPicked")
 end sub
 
+' The Language row's list, opened by choosing Always on without a subtitle
+' language. Choosing one saves both; closing it changes nothing.
+sub openAlwaysLanguagePicker()
+    control = settings.findControl(m.controls, settings.SUBTITLE_LANGUAGE_KEY)
+    m.pickerKind = "alwaysLanguage"
+    m.options = settings.subtitleLanguagePicker(control, m.values[control.key], m.copy)
+    openPickerNode(i18n.text("settings.subtitles.chooseLanguageTitle"), false, m.options, "onPicked")
+end sub
+
 sub openThemeMusicPicker()
     m.pickerKind = "themeMusic"
     m.options = settings.themeMusicPicker(m.values, m.copy)
@@ -1423,7 +1481,15 @@ end function
 
 sub startWrites(steps as Object)
     if steps.Count() = 0 then return
+    ' Live TV access changing under an open list starts a read. It must not end
+    ' during the save, so it is dropped, and the values are read afterwards.
+    reread = m.busy
+    if reread
+        api.cancel(m.readRequest)
+        m.readRequest = invalid
+    end if
     m.writeQueue = {
+        reread: reread,
         steps: steps,
         index: 0,
         handle: invalid,
@@ -1471,7 +1537,16 @@ sub onPicked(event as Object)
     end if
     ' New values can disable the row under its open menu (settleFocus).
     if meta.kind <> "control" or isDisabled(m.at) then return
+    if m.pickerKind = "alwaysLanguage"
+        startWrites([writeStep(settings.alwaysOnRequest(m.controls, m.values, option.wire), false)])
+        return
+    end if
     control = meta.control
+    if control.key = settings.SUBTITLE_MODE_KEY and util.text(option.wire) = "always" and m.batchWrites and settings.lacksSubtitleLanguage(m.values)
+        ' The list opens once this menu has closed (onPickerClosed).
+        m.askLanguage = true
+        return
+    end if
     item = m.values[control.key]
     if option.reset and not settings.isOwn(control, item) then return
     if not option.reset and settings.isOwn(control, item) and settings.same(settings.authored(item), option.wire) then return
@@ -1500,16 +1575,16 @@ sub onWriteStep(event as Object)
     result = api.resultOf(handle)
     ok = result.ok or (entry.allow404 and result.status = 404)
     if not ok
-        hadPartial = m.writeQueue.anyCommitted
+        reread = m.writeQueue.anyCommitted or m.writeQueue.reread
         touchedAppLang = m.writeQueue.appLanguageTouched
         touchedMetaLang = m.writeQueue.metadataLanguageTouched
         m.writeQueue = invalid
         m.busy = false
         notice("settings.saveFailed", true)
-        ' If an earlier step already mutated server state, or access to Live
-        ' TV changed meanwhile, re-read effective values so the UI stays honest
-        ' while preserving the error notice.
-        if hadPartial or not playback.values.equal(tvAccess(), m.tvAccess)
+        ' If an earlier step already mutated server state, the save dropped a
+        ' read, or access to Live TV changed meanwhile, re-read effective values
+        ' so the UI stays honest while preserving the error notice.
+        if reread or not playback.values.equal(tvAccess(), m.tvAccess)
             if touchedMetaLang then metadataLanguageChanged()
             if touchedAppLang then m.top.getScene().callFunc("languageChanged")
             m.keepErrorNotice = true
@@ -1536,6 +1611,9 @@ end sub
 
 sub onPickerClosed()
     closePicker()
+    ask = m.askLanguage
+    m.askLanguage = false
+    if ask then openAlwaysLanguagePicker()
 end sub
 
 sub closePicker()

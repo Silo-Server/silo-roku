@@ -120,6 +120,8 @@ SHARDS = [
     ("player-steps", ["player/channelSteps.spec.bs"]),
     ("player-programs", ["player/channelProgramChange.spec.bs", "player/filmBack.spec.bs"]),
     ("player-logo", ["player/channelLogo.spec.bs"]),
+    # The runner retains every Settings page a case opens.
+    ("settings-always-on", ["settings/alwaysOn.spec.bs"]),
     ("screens", ["library", "people", "personal", "search", "calendar"]),
     # With the screens above, the settings specs sat at the heap limit.
     ("settings", ["settings"]),

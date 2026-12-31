@@ -105,7 +105,6 @@ namespace playback.options
     ' The values of playback.subtitle_mode (settings manifest), and what
     ' initialTracks leaves for afterStart.
     const MODE_AUTO = "auto"
-    const MODE_ALWAYS = "always"
     const MODE_OFF = "off"
     const RULE_PICK = "pick"
     const RULE_OFF = "off"
@@ -1121,10 +1120,12 @@ namespace playback.options
     ' Android TV's subtitle preference cascade: the watch projection's
     ' effective_subtitle_* (which hold a series' own choice), then the
     ' effective settings, then the manifest defaults (mode auto, forced
-    ' subtitles shown). A blank language is no preference, as Android TV
-    ' reads it. { language, fallbackLanguage, mode, showForced, signature }:
-    ' signature is the projection's effective_subtitle_track_signature, the
-    ' track the viewer last chose on the item or its series, or invalid.
+    ' subtitles shown). A blank language from the projection is the None
+    ' chosen for the profile, library or series, which the settings, read
+    ' without the title, must not replace.
+    ' { language, fallbackLanguage, mode, showForced, signature }: signature
+    ' is the projection's effective_subtitle_track_signature, the track the
+    ' viewer last chose on the item or its series, or invalid.
     ' fallbackLanguage is the projection's
     ' effective_subtitle_fallback_language, and only beside a language of
     ' its own: without one there is nothing to fall back from. The settings
@@ -1136,7 +1137,9 @@ namespace playback.options
         if util.isObject(detail.effective_subtitle_track_signature) then signature = detail.effective_subtitle_track_signature
         fallback = ""
         if firstText([detail.effective_subtitle_language]) <> "" then fallback = firstText([detail.effective_subtitle_fallback_language])
-        out = { language: firstText([detail.effective_subtitle_language, prefs.subtitleLanguage]), fallbackLanguage: fallback, mode: LCase(firstText([detail.effective_subtitle_mode, prefs.subtitleMode])), showForced: true, signature: signature }
+        language = detail.effective_subtitle_language
+        if not util.isString(language) then language = prefs.subtitleLanguage
+        out = { language: util.text(language).Trim(), fallbackLanguage: fallback, mode: LCase(firstText([detail.effective_subtitle_mode, prefs.subtitleMode])), showForced: true, signature: signature }
         if out.mode = "" then out.mode = MODE_AUTO
         if util.isBoolean(detail.effective_show_forced_subtitles)
             out.showForced = detail.effective_show_forced_subtitles
@@ -1358,11 +1361,10 @@ namespace playback.options
     ' entries, with the reading that no choice is off: mode off chooses the
     ' forced track in the audio's language when forced subtitles are shown,
     ' else nothing; then the track best matching the signature the viewer
-    ' last chose (signatureMatch); without a language only mode always
-    ' chooses, the best of all; with the audio already in the language, mode
-    ' auto chooses only that language's forced track, when forced subtitles
-    ' are shown; otherwise the best track in the language, else, with forced
-    ' subtitles shown, the best forced track. With a fallback language set,
+    ' last chose (signatureMatch); without a language, or in mode auto with the
+    ' audio already in it, only that forced track; otherwise the best track in
+    ' the language, else that forced track. Unlike tvOS, it never falls back to
+    ' a track in any language (spec section 5.9). With a fallback language set,
     ' the very track last chosen (savedTrack) comes before a similar one, and
     ' where the fallback is in use (activeFallback), so do its best track, or
     ' its best full one beside forced ones in the language; mode auto over
@@ -1373,12 +1375,10 @@ namespace playback.options
     function autoSubtitle(entries as Object, prefs as Object, audioLanguage as String, refusals = [] as Object) as Dynamic
         entries = playableEntries(entries, prefs, refusals)
         mode = util.text(prefs.mode)
-        showForced = util.isTrue(prefs.showForced)
-        if mode = MODE_OFF
-            audio = languageKey(audioLanguage)
-            if not showForced or audio = "" then return invalid
-            return bestSubtitle(entries, audio, true)
-        end if
+        audio = languageKey(audioLanguage)
+        forced = invalid
+        if util.isTrue(prefs.showForced) and not isUntagged(audio) then forced = bestSubtitle(entries, audio, true)
+        if mode = MODE_OFF then return forced
         target = languageKey(util.text(prefs.language))
         if fallbackLanguage(prefs) <> ""
             saved = savedTrack(entries, prefs.signature)
@@ -1386,7 +1386,7 @@ namespace playback.options
         end if
         fallback = activeFallback(entries, prefs, audioLanguage)
         if fallback <> ""
-            if mode = MODE_AUTO and languageKey(audioLanguage) = fallback
+            if mode = MODE_AUTO and audio = fallback
                 entries = forcedSubtitles(entries)
             else
                 pool = entries
@@ -1399,16 +1399,9 @@ namespace playback.options
             matched = signatureMatch(entries, prefs.signature)
             if matched <> invalid then return matched
         end if
-        if target = ""
-            if mode <> MODE_ALWAYS then return invalid
-            return bestSubtitle(entries, "", false)
-        end if
-        if mode = MODE_AUTO and languageKey(audioLanguage) = target
-            if showForced then return bestSubtitle(entries, target, true)
-            return invalid
-        end if
+        if target = "" or (mode = MODE_AUTO and audio = target) then return forced
         found = bestSubtitle(entries, target, false)
-        if found = invalid and showForced then found = bestSubtitle(entries, "", true)
+        if found = invalid then return forced
         return found
     end function
 
@@ -1457,6 +1450,7 @@ namespace playback.options
     ' language and the watch projection leaves it blank, so both read alike.
     function savedTrack(entries as Object, signature as Dynamic) as Dynamic
         if not util.isObject(signature) then return invalid
+        if isUnnamed(signature) then return untaggedMatch(entries, signature)
         wanted = LCase(util.text(signature.label).Trim())
         first = invalid
         for each entry in entries
@@ -1488,8 +1482,10 @@ namespace playback.options
     ' signature's language and 2 for a label containing its label, which
     ' only count with one of them, and 1 each for its forced flag, its
     ' hearing-impaired flag, and its codec; the highest score wins, the
-    ' first on a tie. The entry, or invalid.
+    ' first on a tie. A signature with neither a language nor a real title
+    ' (isUnnamed) goes to untaggedMatch instead. The entry, or invalid.
     function signatureMatch(entries as Object, signature as Object) as Dynamic
+        if isUnnamed(signature) then return untaggedMatch(entries, signature)
         language = languageKey(util.text(signature.language))
         label = LCase(util.text(signature.label).Trim())
         codec = LCase(util.text(signature.codec))
@@ -1517,7 +1513,79 @@ namespace playback.options
         return found
     end function
 
-    ' The first entry in the language ("" for any), forced ones only when
+    ' Whether a signature has neither a language nor a real title to find its
+    ' track by.
+    function isUnnamed(signature as Object) as Boolean
+        return isUntagged(signature.language) and isUntitled(labelKey(signature.label))
+    end function
+
+    ' The track for such a signature: one without a language that has its
+    ' source and format, where it names them, and its forced flag, the best
+    ' by untaggedRank, then one that reads as hearing impaired, by its flag or
+    ' label, just as the signature does, then the first. The entry, or
+    ' invalid.
+    function untaggedMatch(entries as Object, signature as Object) as Dynamic
+        source = util.text(signature.source)
+        codec = catalog.pickers.subtitleCodecName(util.text(signature.codec))
+        found = invalid
+        best = 0
+        for each entry in entries
+            sameTraits = (source = "" or util.text(entry.source) = source) and (codec = "" or catalog.pickers.subtitleCodecName(util.text(entry.codec)) = codec) and util.isTrue(entry.forced) = util.isTrue(signature.forced)
+            if sameTraits and isUntagged(entry.language)
+                rank = untaggedRank(entry, signature) * 2
+                if rank > 0 and hearingImpaired(entry) = hearingImpaired(signature) then rank = rank + 1
+                if rank > best
+                    found = entry
+                    best = rank
+                end if
+            end if
+        end for
+        return found
+    end function
+
+    ' How well an entry fits such a signature, 0 for not at all. With its
+    ' hearing-impaired flag: 5 for its label, 3 for no real title, 2 for
+    ' another title. Without it, since clients save the flag as the file has
+    ' it or as each reads the label: 4 for the same file name, and 1 for the
+    ' same number, which the server repeats for each flag.
+    function untaggedRank(entry as Object, signature as Object) as Integer
+        key = labelKey(entry.label)
+        sameLabel = key = labelKey(signature.label)
+        impaired = util.isTrue(signature.hearing_impaired)
+        if util.isTrue(entry.hearing_impaired) = impaired or hearingImpaired(entry) = impaired
+            if sameLabel then return 5
+            if isUntitled(key) then return 3
+            return 2
+        end if
+        if not sameLabel or key = "" then return 0
+        if catalog.pickers.isFileName(key) then return 4
+        return 1
+    end function
+
+    ' Whether a language names none; the web saves "unknown" for that.
+    function isUntagged(language as Dynamic) as Boolean
+        key = languageKey(util.text(language))
+        return key = "" or key = "unknown"
+    end function
+
+    ' A track's label folded for comparison; "" for none, or for the "und"
+    ' the server's inventory, or "unknown" the web, gives an untitled track
+    ' without a language.
+    function labelKey(label as Dynamic) as String
+        key = LCase(util.text(label).Trim())
+        if key = "und" or key = "unknown" then return ""
+        return key
+    end function
+
+    ' Whether a label (a labelKey) is no title another episode's track would
+    ' share: none, a file's name, or a number the web ("Track 3") or the
+    ' server ("und 2") gave the track.
+    function isUntitled(label as String) as Boolean
+        if label = "" or catalog.pickers.isFileName(label) then return true
+        return CreateObject("roRegex", "^((track|subtitle|und|unknown) )?[0-9]+$", "").IsMatch(label)
+    end function
+
+    ' The first entry in the language (a languageKey), forced ones only when
     ' asked, ranked as Android TV's autoSubtitlePreferenceOrder: one Roku
     ' shows without a burn-in, full dialogue before forced, plain before
     ' SDH, then embedded, external, and downloaded.
@@ -1525,7 +1593,7 @@ namespace playback.options
         found = invalid
         best = 0
         for each entry in entries
-            if (language = "" or languageKey(util.text(entry.language)) = language) and (not forcedOnly or util.isTrue(entry.forced))
+            if languageKey(util.text(entry.language)) = language and (not forcedOnly or util.isTrue(entry.forced))
                 score = subtitleScore(entry)
                 if found = invalid or score < best
                     found = entry

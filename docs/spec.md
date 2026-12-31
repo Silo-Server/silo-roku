@@ -2764,7 +2764,16 @@ Settings and retains its seven-row scrolling window.
   focused language row is disabled with no usable one above. All
   four write at `profile` scope first and automatically clear (`DELETE`) any
   stale `profile_device` override only after the profile write succeeds, while
-  leaving series and library exceptions untouched. Below the tracks, a quiet
+  leaving series and library exceptions untouched. Choosing Always on while no
+  subtitle language applies, from any scope, opens the Language row's list
+  under "Choose a subtitle language", without None. Choosing one saves the
+  language and Always on in one request (`PUT /api/v2/settings/values/batch`),
+  which stores both or neither; closing the list changes nothing. Focus returns
+  to Behavior either way. A server that answers without
+  `supports_batched_writes` saves Always on alone; until it answers, the list
+  still opens. While Behavior is Auto or Always on and no subtitle language
+  applies, a note under Language reads "Choose a preferred subtitle language. Without one,
+  only forced subtitles can appear.", and is read out with that row. Below the tracks, a quiet
   non-interactive note reads `"Follows
   Roku Settings › Accessibility › Captions."`.
 - **Account & Server** (*Servers, accounts, and sign-in*): active server info
@@ -2976,6 +2985,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The Subtitles menu has OPTIONS (AI Subtitles…, Search Subtitles…), Timing (delay, sync to audio, reset), and Style (appearance, brightness) | OPTIONS holds Search Subtitles… alone, and there is no Timing or Style | Subtitle translation, sync, and delay wait on the owner (section 3.3); Roku draws captions in the viewer's system caption style |
 | A search result's score is a badge coloured by tier (70 and up green, 40 amber, else red) over "Match" | "88% match" leads the result's second line | The panel reuses the menus' text rows; `playback.subtitleSearch.scoreTier` keeps tvOS's tiers for a badge later |
 | The language list is the app's whole playback-language catalog | 43 languages, the ones the client's strings name | The client names no others (`language.*` in `locale/`); a search takes any language the server knows, so the list can grow with the strings |
+| With no track in the subtitle language, forced subtitles fall back to a forced track in any language; Always on without a subtitle language plays the best track in any language | The fallback is a forced track in the audio's language, or none; Always on without a subtitle language does the same (`playback.options.autoSubtitle`) | Neither starts subtitles in a language that is neither the viewer's choice nor the audio's, and Show Forced Subtitles alone decides about that fallback in every mode |
 | The Subtitles menu's TRACKS holds the subtitle rows | TRACKS adds a Captions row under Subtitles, naming Roku's global caption mode and opening its picker: Off, On, On replay, and On mute (Roku TVs only); while a subtitle is burned into the video, or captions Off set one aside, only Off and On, and Off asks the server for the stream without it. On mute is checked whether the picker or Roku's own menu set it, and stays checked as the TV is muted and unmuted | Criterion 4.8 (plan section 6.10); burned-in pixels cannot follow a caption mode |
 | The remote's Menu or Settings key opens the player's options (Android TV) | The menus open from their buttons, and Info from Down with the controls hidden; `*` opens Playback on Roku players that pass it on, and on a Roku TV, `*` during playback opens Roku's own menu, whose Accessibility entry holds the caption setting | Roku TVs take `*` during full-screen playback whatever has focus (hardware run 6, assumption AG-117); Roku remotes have no Menu key |
 | The detail readout names the track the server's preferences choose | Under Auto, the readout names the audio the start plays on this Roku (the server's unconverted same-language swap) and reads "Auto · None" for a subtitle the server refused for the file this session, or with a fallback subtitle language set, what plays instead | tvOS and Android TV play TrueHD and draw bitmap subtitles themselves, so the server's choice is what they play; on Roku it was not (hardware run on the TCL, 2026-11-24) |
@@ -4506,7 +4516,10 @@ The first release consumes:
   profile chose on a detail page (section 8.5);
 - `GET /api/v2/settings/values/effective` for the profile's preferences;
 - `GET /api/v2/settings/contract/capabilities` for whether the server
-  serves the episode spoiler settings (section 5.6);
+  serves the episode spoiler settings (section 5.6), and in Settings for
+  whether it saves several settings in one write (section 5.8.1);
+- `PUT /api/v2/settings/values/batch` for a subtitle language and Always on
+  together (section 5.8.1);
 - `GET /api/v2/theme/branding` for server branding;
 - `GET /api/v2/capabilities/personal-lists` for whether Watchlist and
   Favorites show;
@@ -4583,7 +4596,7 @@ playback keys the existing TV apps honor:
 | --- | --- |
 | `player.video_skip_back_seconds`, `player.video_skip_forward_seconds` | Left/Right and Replay skip step |
 | `playback.audio_language` | Before settings manifest revision 35, No preference and Original language (`x-silo-original`) are distinct. From revision 35, Original language writes null. Stored `x-silo-original` and legacy `original` select that same row. Use Profile Setting removes the device override. Under Auto, a server with per-codec channel ceilings chooses the track. Otherwise Roku uses the version's `effective_audio_track_index`, then the preferred language's best mix (section 9.7). With no matching language or an original language preference, the watch projection lacks the item's original language, so Roku ranks playable defaults, playable mixes, defaults, then other mixes without favoring English. An explicit detail pick sends `audio_track_index` because the watch projection provides no track ID. |
-| `playback.subtitle_mode`, `playback.subtitle_language`, `playback.show_forced_subtitles` | The client picks the initial subtitle track from the first plan's subtitle inventory (section 9.7) |
+| `playback.subtitle_mode`, `playback.subtitle_language`, `playback.show_forced_subtitles` | The client picks the initial subtitle track from the first plan's subtitle inventory (section 9.7). When the title has no track in the subtitle language and forced subtitles are shown, that is the forced track in the audio's language, or none; never a forced track in an unrelated language. Without a subtitle language, or with None chosen for the library or series, Auto and Always on, like Off, show only that forced track, or none. A track chosen by hand still wins. One with neither a language nor a title, or with only a file name or a number for one, is found by its source, format, and flags, in the order of `playback.options.untaggedRank` |
 | `playback.subtitle_fallback_language` | The language Auto and Always on use when the preferred subtitle language has no track the Roku can show, or only forced ones while the fallback language has a full track (SDH counts as full). In Auto, audio already in the fallback language never uses it: with no track in the preferred language it gets no full subtitles, and one that has only forced tracks keeps them. It does nothing with subtitles Off or without a preferred language, and a remembered track still wins over both. With a fallback set, no full track in the preferred language, and in Auto audio in another language than that, only the very track remembered comes before the fallback: the same source, language, format, flags, and any label it had. A similar one plays, as without a fallback, when the fallback has no track to use. A track the server refused for the file this session counts as missing. Playback and the detail page both read it only as the watch projection's `effective_subtitle_fallback_language`, which applies series and library values, so they name the same track |
 | `playback.preferred_quality`, `playback.max_bitrate_kbps` | `quality_preference` and `bandwidth_cap_kbps` sent with start; the cap goes with every later start and replan too, and a quality chosen in the Playback menu replaces the preference for that title |
 | `playback.intro_skip_mode` | Skip button versus automatic skip (`playback.auto_skip_intro` is deprecated) |
@@ -4616,7 +4629,10 @@ playback for this device (sending `DELETE` at `profile_device` for Playback
 keys only). App language writes at `profile` scope after clearing any stale
 `profile_device` override; the four subtitle track controls write at `profile`
 scope first and clear any stale `profile_device` override only after the
-profile write succeeds (leaving series and library exceptions intact). Title
+profile write succeeds (leaving series and library exceptions intact). Always
+on with a language chosen for it (section 5.8.1) is the exception: one
+`PUT /api/v2/settings/values/batch` holds both `profile` writes and the
+`profile_device` clears, each entry with its own scope. Title
 art, video skip intervals, the
 spoiler settings, and metadata language use `profile`, as required by their
 resolution order or allowed scopes. The fixed bottom caption bar shows concise
