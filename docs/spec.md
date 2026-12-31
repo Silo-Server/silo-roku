@@ -2433,7 +2433,9 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   leaves the player); a restart short of the prompt
   window counts down at the real end, even with the window at 0, unless
   the viewer had turned the countdown off before the source stopped (as on
-  tvOS after Silo-Server/silo-apple#765).
+  tvOS after Silo-Server/silo-apple#765). A video that
+  finishes before it plays from a seek's target counts as stopped at that
+  target, whatever position Roku reports.
   Play/Pause is Play Next Up.
   Auto-play needs the profile's `playback.auto_play_next`, Roku's autoplay
   setting, and the panel's toggle, which writes `playback.auto_play_next`
