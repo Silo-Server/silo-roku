@@ -3787,7 +3787,7 @@ the rules in `source/tv/live.bs`.
   - Holding OK on a card for half a second opens its panel: the program, its
     description, the next two programs, and Watch, Add to or Remove from
     favorites, and in the first row Remove from Recent.
-    A broadcast's description, there and in Info, is asked for once
+    A broadcast's description, there, in Info and beside the list, is asked for once
     (`GET /tv/programs/{id}`), since the lists leave it out.
   - Recent Channels asks about older ones until seven can be watched. A channel
     without a group, as one that plays the library, goes by the first collection
