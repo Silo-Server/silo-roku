@@ -1,0 +1,154 @@
+import "pkg:/source/tests/helpers/channelSession.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tv/events.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' The next program's watch details, read ahead of the slot's end.
+    @suite("reading a channel's next program ahead")
+    class ChannelPreloadTests extends tests.ChannelSessionSuite
+
+        ' prog-1 playing with its slot ending a minute from now, and On Now
+        ' naming prog-2 (movie-8) right after it, or starting late seconds on.
+        function airing(late = 0 as Integer) as Object
+            node = m.opened()
+            m.endsAt = tv.time.secondsOf(tv.time.wallMs()) + 60
+            m.names("prog-1", "4217", "movie-7", m.endsAt - 1800, m.endsAt)
+            m.watchable("movie-7", ["4217"])
+            m.started("s-1")
+            node.callFunc("probePlaying")
+            m.onNow(late)
+            return node
+        end function
+
+        ' The tune waiting names a program from first to last.
+        sub names(programId as String, fileId as String, itemId as String, first as Integer, last as Integer)
+            now = tv.time.wallMs()
+            body = tests.tvData.onAir(programId, fileId, last * 1000#, 1, now)
+            body.media_item_id = itemId
+            body.program.start_at = tv.time.formatSeconds(first)
+            body.program.end_at = tv.time.formatSeconds(last)
+            tests.scene.answer(m.one("/api/v2/tv/channels/c1/tune"), body)
+        end sub
+
+        sub onNow(late = 0 as Integer)
+            item = tests.tvData.onNowWire("c1", "2", m.endsAt - 1800, m.endsAt)
+            item.now.program.id = "prog-1"
+            item.next.program = { id: "prog-2", channel_id: "c1", start_at: tv.time.formatSeconds(m.endsAt + late), end_at: tv.time.formatSeconds(m.endsAt + 1800), title: "Two", media_item_id: "movie-8" }
+            tests.scene.answer(m.one("/api/v2/tv/on-now"), { items: [item], server_time: tv.time.formatSeconds(tv.time.secondsOf(tv.time.wallMs())), lineup_revision: "rev" })
+        end sub
+
+        ' How often movie-8's details were asked for.
+        function reads() as Integer
+            count = 0
+            for each path in tests.scene.paths()
+                if util.text(path) = "/api/v2/watch/movie-8" then count = count + 1
+            end for
+            return count
+        end function
+
+        @describe("before a slot ends")
+
+        @it("reads them once, eight seconds before the slot ends, with one session, and starts from them")
+        sub _()
+            node = m.airing()
+            node.callFunc("probeClock", m.endsAt - 9)
+            m.assertEqual(m.reads(), 0)
+            node.callFunc("probeClock", m.endsAt - 8)
+            node.callFunc("probeClock", m.endsAt - 7)
+            m.assertEqual(m.reads(), 1)
+            m.assertEqual(m.one("/api/v2/watch/movie-8").request.lane, "prefetch")
+            m.watchable("movie-8", ["4218"])
+            m.assertEqual(m.trail(), ["start"], "nothing starts before the tune names it")
+            node.callFunc("probeClock", m.endsAt + 2)
+            m.names("prog-2", "4218", "movie-8", m.endsAt, m.endsAt + 1800)
+            m.assertEqual(m.trail(), ["start", "stop s-1"])
+            m.stopped()
+            m.assertEqual(m.trail(), ["start", "stop s-1", "start"])
+            m.assertEqual([m.starts()[1].intent.fileId, m.reads()], ["4218", 1])
+        end sub
+
+        @it("drops them when the tune names anything else, or they are late or old")
+        sub _()
+            for each other in ["program", "slot", "item", "file", "late", "old"]
+                node = m.airing()
+                node.callFunc("probeClock", m.endsAt - 6)
+                if other <> "late" then m.watchable("movie-8", ["4218"])
+                answered = 2
+                if other = "old" then answered = 25
+                node.callFunc("probeClock", m.endsAt + answered)
+                named = { program: "prog-2", file: "4218", item: "movie-8", s: m.endsAt }
+                if other = "program" then named.program = "prog-3"
+                if other = "slot" then named.s = m.endsAt - 5
+                if other = "item" then named.item = "movie-9"
+                if other = "file" then named.file = "4219"
+                m.names(named.program, named.file, named.item, named.s, m.endsAt + 1800)
+                m.stopped()
+                m.assertEqual(m.starts().Count(), 1, other + ": nothing starts from them")
+                waiting = m.waiting("/api/v2/watch/" + named.item)
+                m.assertInvalid(waiting[waiting.Count() - 1].request.lane, other + ": read as always")
+            end for
+        end sub
+
+        @it("asks again twenty seconds after a read of what follows failed, and then reads ahead")
+        sub _()
+            node = m.opened()
+            m.endsAt = tv.time.secondsOf(tv.time.wallMs()) + 60
+            m.names("prog-1", "4217", "movie-7", m.endsAt - 1800, m.endsAt)
+            m.watchable("movie-7", ["4217"])
+            m.started("s-1")
+            node.callFunc("probePlaying")
+            m.refuse(m.one("/api/v2/tv/on-now"), 503, "dependency_unavailable")
+            node.callFunc("probeAdvance", 19000)
+            m.assertEqual(m.waiting("/api/v2/tv/on-now").Count(), 0)
+            node.callFunc("probeAdvance", 1500)
+            m.assertEqual(m.waiting("/api/v2/tv/on-now").Count(), 1)
+            node.callFunc("probeAdvance", 20500)
+            m.assertEqual(m.waiting("/api/v2/tv/on-now").Count(), 1, "one at a time")
+            m.onNow()
+            m.assertEqual(node.callFunc("probeChannel").banner.next, "Next: Two")
+            node.callFunc("probeClock", m.endsAt - 6)
+            m.assertEqual(m.reads(), 1)
+        end sub
+
+        @it("reads nothing ahead of a gap, or for another account")
+        sub _()
+            node = m.airing(60)
+            node.callFunc("probeClock", m.endsAt - 6)
+            m.assertEqual(m.reads(), 0)
+            node = m.airing()
+            m.top.callFunc("sceneSession", { status: "signed_in", origin: "https://media.example.com", accountId: "other", profile: { id: "p-1" } })
+            node.callFunc("probeClock", m.endsAt - 6)
+            m.assertEqual(m.reads(), 0)
+        end sub
+
+        @it("cancels them when the channel changes, playback stops or the schedule changes, and then reads what follows now")
+        sub _()
+            for each cause in ["channel", "off", "schedule"]
+                node = m.airing()
+                m.lineup(3)
+                node.callFunc("probeClock", m.endsAt - 6)
+                asked = m.one("/api/v2/watch/movie-8")
+                if cause = "channel"
+                    node.callFunc("pressKey", "up")
+                    node.callFunc("probeAdvance", 400)
+                else if cause = "off"
+                    node.callFunc("probeTuner", { type: "off" })
+                else
+                    node.callFunc("probeFrame", { kind: tv.events.GUIDE_CHANGED, revision: "rev" })
+                end if
+                m.assertTrue(util.contains(m.top.callFunc("sceneLog").cancelled, asked.request.requestId), cause)
+                node.callFunc("probeAdvance", 1500)
+                m.assertEqual(m.reads(), 1, cause + ": not again before what follows is known")
+                if cause = "schedule"
+                    m.onNow()
+                    node.callFunc("probeAdvance", 0)
+                    m.assertEqual(m.reads(), 2)
+                end if
+            end for
+        end sub
+    end class
+end namespace

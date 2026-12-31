@@ -1,0 +1,671 @@
+import "pkg:/components/theme/helpers.bs"
+import "pkg:/components/theme/tv.bs"
+import "pkg:/components/tv/OnNowCard.bs"
+import "pkg:/components/tv/keyRepeat.bs"
+import "pkg:/components/tv/searchCheck.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/icons.bs"
+import "pkg:/source/tv/onNow.bs"
+import "pkg:/source/tv/prefs.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/view.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/speech.bs"
+import "pkg:/source/util/values.bs"
+
+' A row holds this many. The last button lists the rest.
+const ROW_LIMIT = 24
+const PAGES_READ = 5
+const CARD_WIDTH = 324
+const CARD_ART = 182
+const CARD_PITCH = 360
+const LATER_WIDTH = 340
+const LATER_HEIGHT = 178
+' How many cards of a row are drawn, the last cut off at the screen's edge.
+const SHOWN = 4
+' From the clip's left edge, so that a focused card has room to grow.
+const ROW_X = 28
+const ROW_TITLE_HEIGHT = 40
+const ROW_GAP = 28
+const HEAD_START = 720
+const HEAD_END = 1840
+' A long name is cut to no less than this.
+const SCOPE_ENOUGH = 320
+const HEAD_BUTTON = 66
+const HEAD_GAP = 20
+const VIEW_HEIGHT = 764
+
+sub init()
+    m.keyboard = m.top.findNode("keyboard")
+    m.keyboard.domain = "generic"
+    m.keyboard.translation = [80, 233]
+    entry = m.keyboard.textEditBox
+    ' The most the server takes.
+    entry.maxTextLength = 200
+    entry.clearOnDownKey = false
+    entry.voiceEnabled = true
+    entry.voiceEntryType = "generic"
+    entry.hintText = i18n.text("tv.player.channels")
+    m.top.findNode("title").setFields({ font: theme.font(theme.textStyle.LIVE_SEARCH_TITLE), text: i18n.text("tv.title") })
+    m.empty = m.top.findNode("empty")
+    m.empty.font = theme.font(theme.textStyle.LIVE_SEARCH_TITLE)
+    m.spinner = m.top.findNode("spinner")
+    m.head = m.top.findNode("head")
+    m.layer = m.top.findNode("rows")
+    m.keys = m.top.findNode("keys")
+    keyRepeatInit()
+    m.debounce = m.top.findNode("debounce")
+    m.debounce.observeField("fire", "commitText")
+    m.check = newSearchCheck("onAgain")
+    m.strings = i18n.table()
+    m.read = invalid
+    m.closed = false
+    m.everywhere = false
+    m.failed = false
+    ' The search's first page, with the items of those read on from it.
+    m.found = invalid
+    m.pages = 0
+    ' How often the search began anew because its pages no longer matched.
+    m.restarts = 0
+    m.answered = false
+    ' The rows found, [{ key, title, items, at, first }], and their nodes.
+    m.sections = []
+    m.pool = {}
+    m.buttons = {}
+    m.order = []
+    ' "keyboard", "head", "row" (then row says which) or "list"; and the head's
+    ' button.
+    m.zone = "keyboard"
+    m.row = 0
+    m.button = "cancel"
+    m.spoken = ""
+end sub
+
+sub open(config as Object)
+    m.config = config
+    m.initial = util.text(config.text)
+    m.top.query = m.initial
+    m.keyboard.text = m.initial
+    m.keyboard.textEditBox.cursorPosition = Len(m.initial)
+    m.keyboard.observeField("text", "onTyped")
+    m.keyboard.setFocus(true)
+    beginSearch()
+end sub
+
+sub closePage()
+    if m.closed then return
+    m.closed = true
+    keyRepeatStop()
+    m.debounce.control = "stop"
+    endSearchCheck(m.check)
+    if m.read <> invalid then api.cancel(m.read)
+    m.read = invalid
+end sub
+
+sub onTyped()
+    m.debounce.control = "stop"
+    if m.keyboard.text.Trim() = "" then commitText() else m.debounce.control = "start"
+end sub
+
+sub commitText()
+    if m.closed or m.keyboard.text.Trim() = m.top.query then return
+    m.top.query = m.keyboard.text.Trim()
+    beginSearch()
+end sub
+
+' ---- Reading
+
+' What was found stays up while the next answer is on its way.
+sub beginSearch()
+    endSearchCheck(m.check)
+    m.answered = false
+    m.failed = false
+    m.restarts = 0
+    sendSearch()
+    draw()
+end sub
+
+sub onAgain()
+    if not m.closed and m.read = invalid then sendSearch()
+end sub
+
+sub sendSearch()
+    if m.read <> invalid then api.cancel(m.read)
+    m.found = invalid
+    m.pages = 0
+    readPage("")
+end sub
+
+sub readPage(cursor as String)
+    filter = invalid
+    if not m.everywhere then filter = m.config.filter
+    request = tv.api.onNow(filter, true)
+    if m.top.query <> "" then request.query.q = m.top.query
+    if cursor <> "" then request.query.cursor = cursor
+    m.read = api.newHandle(m.config.owner)
+    m.read.observeField("status", "onFound")
+    api.send(request, m.read)
+end sub
+
+sub onFound(event as Object)
+    if m.closed or m.read = invalid or not m.read.isSameNode(event.getRoSGNode()) then return
+    result = api.resultOf(m.read)
+    m.read = invalid
+    if not result.ok
+        if tv.api.failureOf(result) = "disabled"
+            m.top.tvDisabled = true
+            return
+        end if
+        if m.found = invalid
+            if searchMissed(m.check) then return
+            ' What an earlier search found is not this one's.
+            m.failed = true
+            m.answered = true
+            m.sections = []
+            keepZone()
+            draw()
+            return
+        end if
+        if result.status = 400 and m.restarts < 2
+            ' The programs found changed meanwhile: from the first page again,
+            ' while what is shown stays.
+            m.restarts = m.restarts + 1
+            sendSearch()
+            return
+        end if
+        ' What was found so far stands when the rest cannot be read.
+    else if m.found = invalid
+        m.found = result.body
+        m.pages = 1
+        if readOn(m.found) then return
+    else if result.body.revision = m.found.revision and result.body.matches = m.found.matches
+        m.found.items.Append(result.body.items)
+        m.found.offsets = tv.time.mergeOffsets([m.found.offsets, result.body.offsets])
+        m.pages = m.pages + 1
+        if util.isTrue(result.body.partial) then m.found.partial = true
+        if readOn(result.body) then return
+    end if
+    ' All of it at once, so nothing moves under the viewer in between.
+    checkSearch(m.check, util.isTrue(m.found.partial))
+    m.answered = true
+    ' Late times can be past a change of the clocks the page has not read of.
+    if m.config.zone <> invalid and m.found.offsets.Count() > 0 then m.config.clock.shown = tv.time.zone(m.config.zone.setting, m.config.zone.device, tv.time.mergeOffsets([m.found.offsets]))
+    m.config.clock.now = tv.time.serverSeconds(tv.time.wallMs(), tv.time.offsetMs(m.found.serverTime, tv.time.wallMs()))
+    before = m.sections
+    m.sections = sorted(m.found.items)
+    keepPlaces(before)
+    keepRow(before)
+    m.found = invalid
+    keepZone()
+    draw()
+end sub
+
+' Channels found by name come before the programs, and can fill a page: true
+' when the page after such a one is being read.
+function readOn(page as Object) as Boolean
+    if m.top.query = "" or m.pages >= PAGES_READ or page.cursor = "" or page.items.Count() = 0 then return false
+    if util.text(page.items.Peek().channel.matchedTitle) <> "" then return false
+    readPage(page.cursor)
+    return true
+end function
+
+' By how each was found: the channel's name, call sign or number, the program
+' on air, or one that starts within a day.
+function sorted(items as Object) as Object
+    found = { channels: [], onNow: [], later: [] }
+    for each item in items
+        kind = "channels"
+        if util.isNumber(item.channel.matchedAt)
+            kind = "later"
+        else if util.text(item.channel.matchedTitle) <> ""
+            kind = "onNow"
+        end if
+        if found[kind].Count() < ROW_LIMIT then found[kind].Push(item)
+    end for
+    out = []
+    for each entry in [["channels", "tv.player.channels"], ["onNow", "tv.guide.onNow"], ["later", "tv.guide.later"]]
+        if found[entry[0]].Count() > 0 then out.Push({ key: entry[0], title: i18n.text(entry[1]), items: found[entry[0]], at: 0, first: 0 })
+    end for
+    return out
+end function
+
+' Each row stays on the channel it was on, as the server is asked again while
+' it looks on.
+sub keepPlaces(before as Object)
+    for each old in before
+        if old.at < old.items.Count()
+            id = old.items[old.at].channel.id
+            for each section in m.sections
+                at = -1
+                if section.key = old.key then at = tv.onNow.indexOf(section.items, id)
+                if at >= 0
+                    section.at = at
+                    section.first = old.first
+                end if
+            end for
+        end if
+    end for
+end sub
+
+' Focus stays on its row, or goes along with its channel to another one: rows
+' come and go as the server finds more.
+sub keepRow(before as Object)
+    if m.zone <> "row" or m.row >= before.Count() then return
+    old = before[m.row]
+    id = ""
+    if old.at < old.items.Count() then id = old.items[old.at].channel.id
+    same = -1
+    for i = 0 to m.sections.Count() - 1
+        section = m.sections[i]
+        if section.key = old.key
+            same = i
+            if tv.onNow.indexOf(section.items, id) >= 0
+                m.row = i
+                return
+            end if
+        end if
+    end for
+    for i = 0 to m.sections.Count() - 1
+        at = tv.onNow.indexOf(m.sections[i].items, id)
+        if at >= 0
+            m.row = i
+            m.sections[i].at = at
+            return
+        end if
+    end for
+    if same >= 0 then m.row = same
+end sub
+
+' Focus stays where it was as far as that is still there.
+sub keepZone()
+    if m.zone = "row" and m.row >= m.sections.Count() then m.zone = "list"
+end sub
+
+' ---- Drawing
+
+sub draw()
+    drawHead()
+    looking = not m.answered and m.sections.Count() = 0
+    checking = m.answered and m.sections.Count() = 0 and m.check.checking
+    m.spinner.running = looking or checking
+    m.empty.visible = m.answered and m.sections.Count() = 0
+    if m.empty.visible
+        m.empty.text = i18n.text("search.empty")
+        if checking then m.empty.text = i18n.text("tv.search.checkingPrograms")
+        if m.failed then m.empty.text = i18n.text("search.error")
+    end if
+    for each key in m.pool
+        m.pool[key].group.visible = false
+    end for
+    y = 0
+    top = 0
+    bottom = 0
+    for i = 0 to m.sections.Count() - 1
+        height = drawSection(m.sections[i], y, m.zone = "row" and m.row = i)
+        if m.zone = "row" and m.row = i
+            top = y
+            bottom = y + height
+        end if
+        y = y + height + ROW_GAP
+    end for
+    if m.sections.Count() = 0 then y = 420
+    drawListButton(y)
+    if m.zone = "list"
+        top = y
+        bottom = y + 110
+    end if
+    ' The row in focus is shown whole.
+    scroll = 0
+    if bottom > VIEW_HEIGHT - 40 then scroll = bottom - VIEW_HEIGHT + 40
+    if top < scroll then scroll = top
+    m.layer.translation = [0, -scroll]
+end sub
+
+function drawSection(section as Object, y as Integer, focused as Boolean) as Integer
+    nodes = m.pool[section.key]
+    if nodes = invalid
+        group = m.layer.createChild("Group")
+        title = group.createChild("Label")
+        title.setFields({ font: theme.font(theme.textStyle.LIVE_SEARCH_ROW), height: ROW_TITLE_HEIGHT, vertAlign: "center", translation: [ROW_X - 8, 0], text: section.title })
+        nodes = { group: group, cards: [] }
+        m.pool[section.key] = nodes
+    end if
+    nodes.group.setFields({ visible: true, translation: [0, y] })
+    if section.at < section.first then section.first = section.at
+    if section.at > section.first + 2 then section.first = section.at - 2
+    tallest = 0
+    for i = 0 to SHOWN - 1
+        index = section.first + i
+        if i >= nodes.cards.Count()
+            if index >= section.items.Count() then exit for
+            if section.key = "later" then nodes.cards.Push(newLater(nodes.group)) else nodes.cards.Push(tv.onNowCard.create(nodes.group, m.top.lowTier, false, CARD_WIDTH, CARD_ART))
+        end if
+        node = nodes.cards[i]
+        node.group.visible = index < section.items.Count()
+        if node.group.visible
+            lit = focused and index = section.at
+            item = section.items[index]
+            if section.key = "later"
+                drawLater(node, item, lit)
+            else
+                tv.onNowCard.draw(node, tv.onNow.card(item, m.config.clock, m.strings, m.config.baseUrl))
+                tv.onNowCard.highlight(node, lit)
+            end if
+            node.group.translation = [ROW_X + i * CARD_PITCH, ROW_TITLE_HEIGHT + 20]
+            if node.height > tallest then tallest = node.height
+            if lit then speakItem(item, section.key)
+        end if
+    end for
+    return ROW_TITLE_HEIGHT + 20 + tallest + 12
+end function
+
+' A later program: the program leads, since the channel shows something else.
+function newLater(parent as Object) as Object
+    group = parent.createChild("Group")
+    fill = group.createChild("Poster")
+    fill.setFields({ uri: "pkg:/images/player/rounded_20_fill_$$RES$$.9.png", width: LATER_WIDTH, height: LATER_HEIGHT, translation: [-8, 0], blendColor: theme.color.WHITE })
+    time = laterLine(group, theme.textStyle.LIVE_META, 20, 30)
+    title = laterLine(group, theme.textStyle.LIVE_CARD_TITLE, 58, 0)
+    title.setFields({ vertAlign: "top", wrap: true, maxLines: 2, lineSpacing: 0 })
+    tile = group.createChild("TvChannelTile")
+    tile.setFields({ size: 30, translation: [12, 133] })
+    name = laterLine(group, theme.textStyle.LIVE_FACT, 133, 30)
+    name.setFields({ translation: [50, 133], width: LATER_WIDTH - 78 })
+    group.scaleRotateCenter = [LATER_WIDTH \ 2 - 8, LATER_HEIGHT \ 2]
+    return { group: group, fill: fill, time: time, title: title, tile: tile, name: name, height: LATER_HEIGHT }
+end function
+
+function laterLine(group as Object, style as String, y as Integer, height as Integer) as Object
+    node = group.createChild("Label")
+    node.setFields({ font: theme.font(style), width: LATER_WIDTH - 40, height: height, vertAlign: "center", translation: [12, y] })
+    return node
+end function
+
+sub drawLater(node as Object, item as Object, lit as Boolean)
+    channel = item.channel
+    clock = m.config.clock
+    ink = theme.color.WHITE
+    opacity = 0.08
+    scale = 1
+    if lit
+        ink = theme.color.ON_FOCUS
+        opacity = 1
+        scale = theme.tv.CARD_FOCUS_SCALE
+    end if
+    node.fill.opacity = opacity
+    node.group.scale = [scale, scale]
+    node.time.setFields({ text: tv.time.startText(clock.shown, channel.matchedAt, clock.now, clock.clock24, m.strings), color: ink, opacity: 0.72 })
+    node.title.setFields({ text: util.text(channel.matchedTitle), color: ink })
+    node.tile.model = tv.brand.tile(channel, m.config.baseUrl)
+    node.name.setFields({ text: tv.player.displayName(channel), color: ink, opacity: 0.82 })
+end sub
+
+' ---- The buttons
+
+' Above the rows: what is searched where the page is narrowed, then Clear
+' search and Cancel at the right.
+sub drawHead()
+    title = m.top.findNode("title")
+    title.visible = true
+    if drawButtons(title, false) then return
+    ' A long name, or a language with long words: Clear search keeps its cross
+    ' alone, and then the title goes too.
+    if drawButtons(title, true) then return
+    title.visible = false
+    drawButtons(title, true)
+end sub
+
+' True when the name of what is searched has the room it needs, or enough.
+function drawButtons(title as Object, bare as Boolean) as Boolean
+    for each key in m.buttons
+        m.buttons[key].group.visible = false
+    end for
+    m.order = []
+    fits = true
+    x = HEAD_END - placeButton("cancel", i18n.text("common.cancel"), "", HEAD_END)
+    if m.top.query <> "" then x = x - HEAD_GAP - placeButton("clear", i18n.text("search.clear"), "clear", x - HEAD_GAP, HEAD_END, bare)
+    if m.config.filter <> invalid
+        ' Up to those two. A collection can have a long name.
+        icons = { scope: "check", everywhere: "all" }
+        if m.everywhere then icons = { scope: "filter", everywhere: "check" }
+        x = x - HEAD_GAP
+        first = HEAD_START
+        if title.visible then first = first + HEAD_GAP + Int(title.boundingRect().width)
+        room = x - first - HEAD_GAP - placeButton("everywhere", i18n.text("tv.guide.all"), icons.everywhere, x)
+        scope = placeButton("scope", m.config.scope, icons.scope, x, room)
+        left = x - room - HEAD_GAP - m.buttons.everywhere.width
+        m.buttons.scope.group.translation = [left, 0]
+        m.buttons.everywhere.group.translation = [left + scope + HEAD_GAP, 0]
+        m.order.Append(["scope", "everywhere"])
+        fits = scope < room or room >= SCOPE_ENOUGH
+    end if
+    if m.top.query <> "" then m.order.Push("clear")
+    m.order.Push("cancel")
+    return fits
+end function
+
+' Up to x at the right, no wider than room, bare without its word. Gives the
+' width.
+function placeButton(key as String, text as String, icon as String, x as Integer, room = 1840 as Integer, bare = false as Boolean) as Integer
+    node = headButton(key, m.head)
+    word = text
+    if bare then word = ""
+    node.label.setFields({ width: 0, text: word })
+    sides = 61
+    if icon <> "" then sides = sides + 38
+    width = Int(node.label.boundingRect().width) + sides
+    if width > room
+        width = room
+        if width < sides then width = sides
+        node.label.width = width - sides
+    end if
+    node.width = width
+    paintButton(node, icon, x - width, 0, width, m.zone = "head" and m.button = key, text)
+    return width
+end function
+
+function headButton(key as String, parent as Object) as Object
+    node = m.buttons[key]
+    if node <> invalid then return node
+    group = parent.createChild("Group")
+    fill = group.createChild("Poster")
+    icon = group.createChild("Poster")
+    icon.setFields({ width: 28, height: 28 })
+    label = group.createChild("Label")
+    label.setFields({ font: theme.font(theme.textStyle.LIVE_META), height: HEAD_BUTTON, vertAlign: "center" })
+    node = { group: group, fill: fill, icon: icon, label: label, width: 0 }
+    m.buttons[key] = node
+    return node
+end function
+
+sub paintButton(node as Object, icon as String, x as Integer, y as Integer, width as Integer, lit as Boolean, text as String)
+    grows = 0
+    ink = theme.color.WHITE
+    fill = { blendColor: theme.color.WHITE, opacity: 0.18, uri: "pkg:/images/player/capsule_66_fill_$$RES$$.9.png" }
+    if lit
+        grows = 4
+        ink = theme.color.ON_FOCUS
+        fill = { blendColor: "0xF2F2F2FF", opacity: 1, uri: "pkg:/images/player/capsule_74_fill_$$RES$$.9.png" }
+        say(text)
+    end if
+    fill.Append({ width: width + 2 * grows, height: HEAD_BUTTON + 2 * grows, translation: [-grows, -grows] })
+    node.fill.setFields(fill)
+    node.group.setFields({ visible: true, translation: [x, y] })
+    left = 30
+    node.icon.visible = icon <> ""
+    if node.icon.visible
+        node.icon.setFields({ uri: tv.icons.uri(icon), blendColor: ink, translation: [left, 19] })
+        left = left + 38
+    end if
+    node.label.setFields({ color: ink, translation: [left, 0] })
+end sub
+
+' Below the rows: the page's own view, narrowed to the search.
+sub drawListButton(y as Integer)
+    node = headButton("list", m.layer)
+    text = i18n.text("tv.guide.guide")
+    icon = "guide"
+    if m.config.view = tv.prefs.VIEW_ON_NOW
+        text = i18n.text("tv.view.onNow")
+        icon = "onNow"
+    end if
+    node.label.setFields({ width: 0, text: text })
+    width = Int(node.label.boundingRect().width) + 61 + 38 + 30
+    paintButton(node, icon, ROW_X - 8, y + 10, width, m.zone = "list", text)
+    if node.arrow = invalid
+        node.arrow = node.group.createChild("Poster")
+        node.arrow.setFields({ width: 20, height: 20, uri: tv.icons.uri("later") })
+    end if
+    node.arrow.setFields({ translation: [width - 48, 23], blendColor: node.label.color })
+end sub
+
+' ---- The audio guide
+
+sub speakItem(item as Object, kind as String)
+    channel = item.channel
+    parts = [tv.player.channelLabel(channel)]
+    if kind = "later"
+        parts.Unshift(tv.onNow.matchText(channel, m.config.clock, m.strings))
+    else if item.on <> invalid
+        parts.Push(util.text(item.on.p.title))
+    end if
+    say(util.speech.sentences(parts))
+end sub
+
+sub say(text as String)
+    if text = m.spoken then return
+    m.spoken = text
+    if m.audioGuide = invalid then m.audioGuide = CreateObject("roAudioGuide")
+    if m.audioGuide <> invalid then m.audioGuide.Say(text, true, true)
+end sub
+
+' ---- The remote
+
+sub finish(choice as Object)
+    choice.Append({ query: m.keyboard.text.Trim(), everywhere: m.everywhere })
+    closePage()
+    m.top.choice = choice
+end sub
+
+sub toKeyboard()
+    m.zone = "keyboard"
+    m.keyboard.setFocus(true)
+    draw()
+end sub
+
+' From the keyboard's edge into what was found.
+sub toResults()
+    commitText()
+    m.keys.setFocus(true)
+    m.zone = "head"
+    m.button = m.order[m.order.Count() - 1]
+    toRow(0)
+    draw()
+end sub
+
+function onKeyEvent(key as String, press as Boolean) as Boolean
+    keyRepeatTrack(key, press)
+    if not press or m.closed then return true
+    if key = "back"
+        finish({ kind: "cancel" })
+        return true
+    end if
+    if m.zone = "keyboard"
+        if key = "right" or key = "play" then toResults()
+        return true
+    end if
+    if m.zone = "row"
+        row = m.row
+        rowKey(key)
+        if m.zone = "row" and not m.closed and (key = "left" or key = "right" or m.row <> row) then keyRepeatArm(key, m.keys)
+    else if m.zone = "head"
+        headKey(key)
+    else if key = "up"
+        m.zone = "head"
+        toRow(m.sections.Count() - 1)
+    else if key = "left"
+        toKeyboard()
+        return true
+    else if key = "OK"
+        finish({ kind: "list" })
+        return true
+    end if
+    if not m.closed and m.zone <> "keyboard" then draw()
+    return true
+end function
+
+' A held key goes on along the row, or from row to row, and stops at the end.
+sub keyRepeated(key as String, _steps as Integer)
+    if m.zone <> "row" or m.sections.Count() = 0 then return
+    section = m.sections[m.row]
+    if key = "left" and section.at > 0
+        section.at = section.at - 1
+    else if key = "right" and section.at < section.items.Count() - 1
+        section.at = section.at + 1
+    else if key = "up" and m.row > 0
+        m.row = m.row - 1
+    else if key = "down" and m.row < m.sections.Count() - 1
+        m.row = m.row + 1
+    else
+        return
+    end if
+    draw()
+end sub
+
+' Focus on a row, where one was found.
+sub toRow(index as Integer)
+    if m.sections.Count() = 0 then return
+    m.zone = "row"
+    m.row = index
+end sub
+
+sub rowKey(key as String)
+    section = m.sections[m.row]
+    if key = "left"
+        if section.at > 0 then section.at = section.at - 1 else toKeyboard()
+    else if key = "right"
+        if section.at < section.items.Count() - 1 then section.at = section.at + 1
+    else if key = "up"
+        if m.row > 0 then m.row = m.row - 1 else m.zone = "head"
+    else if key = "down"
+        if m.row < m.sections.Count() - 1 then m.row = m.row + 1 else m.zone = "list"
+    else if key = "OK"
+        channel = section.items[section.at].channel
+        if section.key = "later"
+            ' Tuning now would show another program.
+            finish({ kind: "program", channel: channel, at: channel.matchedAt })
+        else
+            finish({ kind: "watch", channel: channel })
+        end if
+    end if
+end sub
+
+sub headKey(key as String)
+    if key = "left" or key = "right"
+        for i = 0 to m.order.Count() - 1
+            if m.order[i] = m.button
+                if key = "right" and i + 1 < m.order.Count() then m.button = m.order[i + 1]
+                if key = "left"
+                    if i > 0 then m.button = m.order[i - 1] else toKeyboard()
+                end if
+                exit for
+            end if
+        end for
+    else if key = "down"
+        m.zone = "list"
+        toRow(0)
+    else if key = "OK"
+        if m.button = "cancel"
+            finish({ kind: "cancel" })
+        else if m.button = "clear"
+            ' The button leaves with the text.
+            m.button = "cancel"
+            m.keyboard.text = ""
+            commitText()
+        else
+            m.everywhere = m.button = "everywhere"
+            beginSearch()
+        end if
+    end if
+end sub

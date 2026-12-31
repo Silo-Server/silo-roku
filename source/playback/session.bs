@@ -57,9 +57,12 @@ import "pkg:/source/playback/intent.bs"
 ' commands for playback.jobs.
 '
 ' The host keeps the reducer until it emits "done": after Back during a start,
-' it still has to stop the session the server accepts. A host destroyed
-' before that leaves the start to ApiTask, which stops the session itself
-' (playback.worker).
+' it still has to stop the session the server accepts. A start that was not
+' sent yet is dropped instead ("dropStart"). A host destroyed before that
+' leaves the start to ApiTask, which stops the session itself
+' (playback.worker). Back, and a TV channel that goes on to another program or
+' channel, leave it there too once the server gave no clear answer ("back"
+' with orphanStart), since they would otherwise wait for every replay.
 namespace playback.session
     const PROTOCOL_VERSION = 3
     ' "Playback progress is pending…" shows after this many failed posts in a row.
@@ -143,6 +146,8 @@ namespace playback.session
         if util.isNumber(context.loads) and context.loads > 0 then loads = Int(context.loads)
         return {
             phase: "idle",
+            ' While leaving: an unanswered start goes to ApiTask (leave).
+            orphansStart: false,
             identity: context.identity,
             installationId: context.installationId,
             features: features,
@@ -232,7 +237,7 @@ namespace playback.session
         else if t = "outputContext"
             onOutputContext(state, event, env, out)
         else if t = "back"
-            onViewerBack(state, env, out)
+            onViewerBack(state, event, env, out)
         else if t = "identityChange"
             onIdentityChange(state, env, out)
         else if t = "retry"
@@ -244,6 +249,9 @@ namespace playback.session
             ' start. Never hides a card without an output.
             playback.buffering.setMode(state.buffering, event.mode)
             out.Push({ type: "bufferingPill", pill: playback.bufferingQuality.pill(state.buffering.controller, Int(env.now())) })
+        else if t = "networkChanged"
+            ' The device moved to another network.
+            playback.buffering.networkChanged(state.buffering)
         else if t = "bufferingAnswer"
             ' {answer}: select_lower, select_keep, select_restore, or back on
             ' the buffering card.
@@ -486,8 +494,11 @@ namespace playback.session
         if state.phase = "active" then requestOutputChange(state, env, out)
     end sub
 
-    sub onViewerBack(state as Object, env as Object, out as Object)
+    ' {orphanStart}: whether a start without a clear answer is left to
+    ' ApiTask instead of waited for.
+    sub onViewerBack(state as Object, event as Object, env as Object, out as Object)
         if state.phase = "starting"
+            state.orphansStart = util.isTrue(event.orphanStart)
             leave(state, env, out, "back")
         else if state.phase = "active" or state.phase = "error"
             endSession(state, env, out, "back")
@@ -591,6 +602,9 @@ namespace playback.session
             restart(state, env, out, { refreshCapabilities: true })
         else if kind = "notFound"
             showError(state, env, out, { reason: "not_found", retryable: false })
+        else if kind = "unsent"
+            ' The channel's program ended before the start could go out.
+            showError(state, env, out, { reason: "slot_over", retryable: false })
         else if playback.values.isText(event.reason)
             showError(state, env, out, { reason: event.reason, retryable: true })
         else
@@ -656,11 +670,12 @@ namespace playback.session
             ' The server ended a session left paused past the administrator's
             ' limit: leave as for an administrator's stop, saying why.
             endSession(state, env, out, "paused_timeout")
+        else if kind = "gone"
+            ' The server ended the session and the app cannot tell why.
+            endSession(state, env, out, "session_gone")
         else if kind = "installationChanged"
             restart(state, env, out, { refreshCapabilities: true })
-        else if kind = "notFound"
-            restart(state, env, out, { sessionEnded: true })
-        else if kind = "conflict" or kind = "idempotencyConflict" or mutation.reconnect
+        else if kind = "notFound" or kind = "conflict" or kind = "idempotencyConflict" or mutation.reconnect
             restart(state, env, out, {})
         else if request.op = "seek_reanchor"
             seekFailed(state, request.position, playback.recovery.REANCHOR_FAILED, kind, env, out)
@@ -724,11 +739,13 @@ namespace playback.session
         else if kind = "notFound"
             ' The session ended (expiry, a server stop, a restart without Redis).
             ' Android counts this as a failed post; Roku starts again (plan section 5).
-            restart(state, env, out, { sessionEnded: true })
+            restart(state, env, out, {})
         else if kind = "ended"
             endSession(state, env, out, "session_ended")
         else if kind = "pausedTimeout"
             endSession(state, env, out, "paused_timeout")
+        else if kind = "gone"
+            endSession(state, env, out, "session_gone")
         else if kind = "installationChanged"
             restart(state, env, out, { refreshCapabilities: true })
         else
@@ -751,7 +768,7 @@ namespace playback.session
         end if
         a = state.attempt
         if a = invalid or not playback.values.isText(a.sessionId)
-            restart(state, env, out, { sessionEnded: true })
+            restart(state, env, out, {})
             return
         end if
         probe = { load: state.plan.load, sequence: invalid }
@@ -777,7 +794,7 @@ namespace playback.session
     ' post sends the probe's.
     function settleEndProbe(state as Object, a as Object, kind as String, env as Object, out as Object) as Boolean
         probe = a.endProbe
-        if state.plan = invalid or state.plan.load <> probe.load or kind = "notFound" or kind = "ended" or kind = "pausedTimeout" or kind = "installationChanged"
+        if state.plan = invalid or state.plan.load <> probe.load or kind = "notFound" or kind = "ended" or kind = "pausedTimeout" or kind = "gone" or kind = "installationChanged"
             ' A newer load replaced the failed one, or the server answered.
             a.endProbe = invalid
             return false
@@ -799,7 +816,7 @@ namespace playback.session
             return true
         end if
         out.Push({ type: "log", level: "info", message: "the server did not end the session the media did; starting again", fields: { kind: kind } })
-        restart(state, env, out, { sessionEnded: true })
+        restart(state, env, out, {})
         return true
     end function
 
@@ -906,6 +923,10 @@ namespace playback.session
         else if event.state = "finished" and plan.failedLoad <> plan.load
             ' A Video node reports finished right after an error (hardware
             ' evidence, harness defect 3); only a load that has not failed ends.
+            ' One that finishes before it plays from a seek's target stopped
+            ' there, though Roku may say 0 first (TCL 55R625, a seek to the
+            ' very end; assumption AG-672).
+            if p.seeking then p.position = p.seekedTo
             if util.isTrue(event.afterWrite) and not atEnd(state)
                 stoppedByClient(state, env, out)
             else if state.party
@@ -1517,6 +1538,7 @@ namespace playback.session
             end if
             state.player.seeking = true
             state.player.position = playback.values.toDouble(target)
+            state.player.seekedTo = state.player.position
             ' Before the load plays the seek moves where it starts (the player
             ' sets PlayStart).
             if not plan.loadPlayed then plan.loadStart = decision.position
@@ -1568,7 +1590,15 @@ namespace playback.session
 
     sub send(state as Object, request as Object, env as Object, out as Object)
         if request.op = "play"
-            retire(state, env, out, not util.isTrue(request.sessionEnded))
+            ' Also a session the server answered 404 for: after its restart it
+            ' forgets the session but counts its stream until the stop, and
+            ' would refuse this start at the account's limit. One that is
+            ' really gone answers the stop 404 too, which ends the job. The
+            ' start names the session, so that it waits for the stop's answer
+            ' (playback.worker).
+            request.Delete("endedSession")
+            if state.attempt <> invalid and playback.values.isText(state.attempt.sessionId) then request.endedSession = state.attempt.sessionId
+            retire(state, env, out, true)
             beginAttempt(state, request, env, out)
             return
         end if
@@ -1694,6 +1724,7 @@ namespace playback.session
         command = { type: "start", fence: playback.values.copy(state.attempt.fence), playback_attempt_id: id, retry: false, intent: request.intent, quality_preference: state.quality, stereoAacRestart: state.attempt.stereoAacRestart, refreshCapabilities: util.isTrue(request.refreshCapabilities) }
         if util.isNumber(request.startPosition) then command.start_position = playback.values.roundMs(request.startPosition)
         if request.tracks <> invalid then command.selected_tracks = request.tracks
+        if playback.values.isText(request.endedSession) then command.ended_session = request.endedSession
         ' On Auto, the connection's speed reading the player had at the
         ' play (request.estimate); the server fills in its own otherwise.
         if state.quality = "auto" and util.isNumber(request.estimate)
@@ -1727,6 +1758,10 @@ namespace playback.session
             ' A replay would go out with the new identity's credentials.
             state.mutation = invalid
             if state.phase = "leaving" then finishLeaving(state, env, out)
+            return
+        end if
+        if state.phase = "leaving" and state.orphansStart
+            orphanStart(state, env, out)
             return
         end if
         if mutation.kind = "replan" and not mutation.reconnect and state.attempt.played
@@ -2035,7 +2070,6 @@ namespace playback.session
         apply(state, playback.buffering.feed(state.buffering, { type: "new_attempt" }, env.now()), env, out)
         request.stereoAacRestart = a.stereoAacRestart or util.isTrue(options.stereoAacRestart)
         request.refreshCapabilities = util.isTrue(options.refreshCapabilities)
-        request.sessionEnded = util.isTrue(options.sessionEnded)
         submit(state, request, env, out)
     end sub
 
@@ -2056,7 +2090,6 @@ namespace playback.session
         request.Delete("estimate")
         request.requestedAt = invalid
         request.restarts = 0
-        request.sessionEnded = false
         request.refreshCapabilities = false
         if state.plan <> invalid
             request.startPosition = state.player.position
@@ -2128,14 +2161,15 @@ namespace playback.session
     end function
 
     ' The viewer is gone or the session is over: stop it and finish. A session
-    ' the server ended (an administrator's stop, "session_ended", or paused
-    ' past the administrator's limit, "paused_timeout") is already stopped.
+    ' the server ended (an administrator's stop, "session_ended", paused
+    ' past the administrator's limit, "paused_timeout", or for a reason the
+    ' app was not told, "session_gone") is already stopped.
     ' "finished" says where the content stopped (source seconds) and whether
     ' that was short of its end (endedEarly).
     sub endSession(state as Object, env as Object, out as Object, reason as String)
         finished = invalid
         if reason = "finished" then finished = { type: "finished", position: state.player.position, early: endedEarly(state) }
-        retire(state, env, out, reason <> "session_ended" and reason <> "paused_timeout")
+        retire(state, env, out, reason <> "session_ended" and reason <> "paused_timeout" and reason <> "session_gone")
         state.mutation = invalid
         state.queued = invalid
         state.phase = "ended"
@@ -2148,9 +2182,9 @@ namespace playback.session
     end sub
 
     ' The viewer left during a start. The start in flight still has to answer,
-    ' so that a session it created can be stopped; a start waiting to be
-    ' replayed after an identity change is dropped instead, because the replay
-    ' would go out with the new identity's credentials.
+    ' so that a session it created can be stopped; one that was never sent is
+    ' dropped. So is a start waiting to be replayed after an identity change,
+    ' because the replay would go out with the new identity's credentials.
     sub leave(state as Object, env as Object, out as Object, reason as String)
         state.phase = "leaving"
         state.queued = invalid
@@ -2159,7 +2193,27 @@ namespace playback.session
         if mutation = invalid or (state.identityChanged and util.isNumber(mutation.retryAt))
             state.mutation = invalid
             finishLeaving(state, env, out)
+        else if state.orphansStart and mutation.tries > 0
+            orphanStart(state, env, out)
+        else if util.isNumber(mutation.retryAt) and mutation.bodyText = invalid
+            ' Its capabilities could not be read: it was never sent.
+            state.mutation = invalid
+            finishLeaving(state, env, out)
+        else
+            ' Only ApiTask knows whether it went out. One that did not is
+            ' dropped there, and answered "unsent" at once.
+            command = mutation.command
+            out.Push({ type: "dropStart", fence: command.fence, playback_attempt_id: command.playback_attempt_id })
         end if
+    end sub
+
+    ' The start got no clear answer, so nobody knows whether it created a
+    ' session. ApiTask replays it to find out, and stops the session.
+    sub orphanStart(state as Object, env as Object, out as Object)
+        command = state.mutation.command
+        state.mutation = invalid
+        out.Push({ type: "orphanStart", fence: command.fence, playback_attempt_id: command.playback_attempt_id })
+        finishLeaving(state, env, out)
     end sub
 
     ' After Back or an identity change during a start: stop what the start

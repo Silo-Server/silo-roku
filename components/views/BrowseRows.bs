@@ -1,5 +1,6 @@
 import "pkg:/components/theme/browse.bs"
 import "pkg:/components/theme/helpers.bs"
+import "pkg:/components/theme/tv.bs"
 import "pkg:/components/views/overlayKeys.bs"
 import "pkg:/components/views/pending.bs"
 import "pkg:/components/views/spoilers.bs"
@@ -10,9 +11,16 @@ import "pkg:/source/catalog/requests.bs"
 import "pkg:/source/catalog/rows.bs"
 import "pkg:/source/catalog/rowLimit.bs"
 import "pkg:/source/nav/focus.bs"
+import "pkg:/source/playback/values.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/onNow.bs"
+import "pkg:/source/tv/ui.bs"
 import "pkg:/source/platform/client.bs"
 import "pkg:/source/util/log.bs"
 import "pkg:/source/util/values.bs"
+
+' A failed refresh of an On Now row is tried again after this long.
+const TV_RETRY_SECONDS = 60
 
 sub init()
     m.list = m.top.findNode("list")
@@ -36,16 +44,29 @@ sub init()
     m.capabilityTimer.duration = catalog.rowLimit.CAPABILITY_WAIT_SECONDS
     m.capabilityTimer.observeField("fire", "onCapabilityTimeout")
     m.clock = CreateObject("roDateTime")
+    m.tvShelves = []
+    m.tvSettled = false
+    m.tvRowTimer = m.top.findNode("tvRowTimer")
+    m.tvRowTimer.observeField("fire", "onTvRowTimer")
+    m.tvPaused = false
     m.source = {}
     m.lowTier = false
+    m.limits = catalog.rowLimit.capability({})
     ' catalog.rows records, one per row of m.content, in order.
     m.rows = []
+    m.later = []
+    ' The error kind of the last row that failed since the layout arrived.
+    m.rowError = ""
+    ' The keys of rows removed since load (keepOut), and whether one has
+    ' cards again and waits for a refresh to rejoin the list (onProbe).
+    m.removed = {}
+    m.rejoining = false
     m.content = invalid
     ' Whether the list shows m.content: detach() takes it away under memory
     ' pressure, and answers arriving meanwhile change only m.content.
     m.attached = true
-    ' Requests sent: { handle, kind: "layout" | "row" | "capability", key,
-    ' refresh, layout, quiet, limit }.
+    ' Requests sent: { handle, kind: "layout" | "row" | "probe" | "capability", key,
+    ' refresh, layout, quiet, limited, included, homeLayout }.
     m.pending = []
     m.quietRefreshPending = false
     ' Counts the layouts applied; a row answer for an earlier one is dropped.
@@ -113,8 +134,11 @@ end sub
 function load(source as Object) as Boolean
     cancelPending()
     m.quietRefreshPending = false
+    m.removed = {}
+    m.rejoining = false
     m.capabilityTimer.control = "stop"
     m.source = source
+    m.tvPaused = false
     m.lowTier = util.isTrue(source.lowTier)
     ' The low tier marks focus with the 9-patch ring (plan section 4.6),
     ' which each card draws (RowContent.cardRing): RowList's floatingFocus
@@ -124,16 +148,25 @@ function load(source as Object) as Boolean
     m.top.state = "loading"
     ' Home's and a library's first rows wait for the server to say whether
     ' they can be short, once per server.
-    if not wholeRows() and knownItemLimit() = invalid
-        send(catalog.rowLimit.capabilityRequest(), { kind: "capability" }, "interactive")
-        m.capabilityTimer.control = "start"
-        return true
+    if not wholeRows()
+        m.serverKey = sessionOrigin()
+        if not m.global.hasField("sectionLimits") then m.global.addFields({ sectionLimits: {} })
+        m.limits = m.global.sectionLimits[m.serverKey]
+        if m.limits = invalid
+            m.limits = catalog.rowLimit.capability({})
+            send(catalog.rowLimit.capabilityRequest(), { kind: "capability" }, "interactive")
+            m.capabilityTimer.control = "start"
+            return true
+        end if
     end if
     sendLayout(false)
     return true
 end function
 
 function refresh() as Boolean
+    m.tvPaused = false
+    ' On Now goes on, also when the layout cannot be read.
+    scheduleTvRows()
     for each entry in m.pending
         if entry.kind = "layout" or entry.kind = "capability"
             m.quietRefreshPending = true
@@ -146,10 +179,12 @@ function refresh() as Boolean
 end function
 
 sub cancelQuietRefresh()
+    m.tvPaused = true
+    m.tvRowTimer.control = "stop"
     m.quietRefreshPending = false
     for i = m.pending.Count() - 1 to 0 step -1
         entry = m.pending[i]
-        if entry.kind = "layout" and entry.quiet
+        if entry.kind = "probe" or (entry.kind = "layout" and entry.quiet)
             api.cancel(entry.handle)
             m.pending.Delete(i)
         end if
@@ -157,36 +192,23 @@ sub cancelQuietRefresh()
 end sub
 
 sub sendLayout(quiet as Boolean)
-    limit = 0
-    if not wholeRows() then limit = itemLimit()
-    send(layoutRequest(limit), { kind: "layout", quiet: quiet, limit: limit }, "interactive")
+    request = layoutRequest()
+    entry = { kind: "layout", quiet: quiet }
+    if not wholeRows()
+        entry.homeLayout = request.map.kind = catalog.kind.HOME_LAYOUT
+        entry.included = request.query.include_items <> invalid
+        entry.limited = request.query.item_limit <> invalid
+    end if
+    send(request, entry, "interactive")
 end sub
 
-' The item_limit the open server takes (catalog.rowLimit.itemLimit), or
-' invalid before it has said: m.global.sectionItemLimit holds each
-' server's answer for the session ({ sessionOrigin(): max }, 0 for none).
-function knownItemLimit() as Dynamic
-    if not m.global.hasField("sectionItemLimit") then return invalid
-    known = m.global.sectionItemLimit
-    origin = sessionOrigin()
-    if not util.isObject(known) or not known.DoesExist(origin) then return invalid
-    return catalog.rowLimit.itemLimit(known[origin])
-end function
-
-function itemLimit() as Integer
-    limit = knownItemLimit()
-    if limit = invalid then return 0
-    return limit
-end function
-
-sub rememberItemLimit(max as Integer)
-    if not m.global.hasField("sectionItemLimit") then m.global.addFields({ sectionItemLimit: {} })
-    known = m.global.sectionItemLimit
-    known[sessionOrigin()] = max
-    m.global.sectionItemLimit = known
+sub rememberLimits()
+    known = m.global.sectionLimits
+    known[m.serverKey] = m.limits
+    m.global.sectionLimits = known
 end sub
 
-' The open server's key in m.global.sectionItemLimit: its origin, after a
+' The open server's key in m.global.sectionLimits: its origin, after a
 ' prefix, since a field's AA drops an empty key.
 function sessionOrigin() as String
     session = api.session.current()
@@ -195,18 +217,14 @@ function sessionOrigin() as String
     return "origin:" + origin
 end function
 
-' The capability answered: a failure counts as no item_limit, as Android
-' TV's does. The rows go out with what it said.
+' Even without a capability answer Home can ask for the layout alone.
 sub onCapability(result as Object)
     m.capabilityTimer.control = "stop"
-    max = 0
-    if result.ok and util.isObject(result.body) and util.isNumber(result.body.max) then max = result.body.max
-    rememberItemLimit(max)
+    if result.ok and util.isObject(result.body) then m.limits = result.body
+    rememberLimits()
     sendLayout(false)
 end sub
 
-' The capability took too long: these rows go out without item_limit, and
-' the server counts as offering none this session, as on Android TV.
 sub onCapabilityTimeout()
     if not capabilityPending() then return
     for i = m.pending.Count() - 1 to 0 step -1
@@ -215,7 +233,7 @@ sub onCapabilityTimeout()
             m.pending.Delete(i)
         end if
     end for
-    rememberItemLimit(0)
+    rememberLimits()
     sendLayout(false)
 end sub
 
@@ -239,15 +257,16 @@ sub refreshWhole()
     refresh()
 end sub
 
-function layoutRequest(limit as Integer) as Object
+function layoutRequest() as Object
     if wholeRows()
         ' send adds to the request, so each read gets its own copy.
         request = {}
         request.Append(m.source.request)
         return request
     end if
-    if m.source.surface = "library" then return catalog.rowLimit.capped(catalog.request.librarySections(util.text(m.source.libraryId), m.lowTier), limit)
-    return catalog.rowLimit.capped(catalog.request.homeSections(m.lowTier), limit)
+    if m.source.surface = "library" then return catalog.rowLimit.capped(catalog.request.librarySections(util.text(m.source.libraryId), m.lowTier), m.limits.sections)
+    if m.source.dev <> invalid or util.isTrue(m.limits.legacy) then return catalog.rowLimit.capped(catalog.request.homeSections(m.lowTier), m.limits.sections)
+    return catalog.request.homeLayout(m.lowTier, m.limits.included, m.limits.row)
 end function
 
 sub send(request as Object, entry as Object, lane as String)
@@ -264,24 +283,63 @@ sub onResult(event as Object)
     if entry.kind = "capability"
         onCapability(result)
     else if entry.kind = "layout"
-        ' A server that stopped taking item_limit after offering it is
-        ' read again without it, and offers none this session.
-        if entry.limit > 0 and catalog.rowLimit.refused(result)
-            rememberItemLimit(0)
-            sendLayout(entry.quiet)
-            return
-        end if
+        if not result.ok and not wholeRows() and retryLayout(entry, result) then return
         onLayout(result, handle.content, entry.quiet)
         if m.quietRefreshPending
             m.quietRefreshPending = false
             refresh()
         end if
+    else if entry.kind = "probe"
+        onProbe(entry, handle.content)
     else
         onRow(entry, result, handle.content)
     end if
 end sub
 
+' Drop optional parameters once if a server no longer accepts them.
+' With oversized included cards, fetch just the headers and let the
+' normal row loader isolate any individual row that cannot fit.
+function retryLayout(entry as Object, result as Object) as Boolean
+    if entry.homeLayout
+        if result.status = 404 or result.status = 405
+            m.limits.legacy = true
+        else if entry.included and (result.error.kind = "too_large" or catalog.rowLimit.refused(result, "include_items") or catalog.rowLimit.refused(result))
+            m.limits.included = 0
+            if catalog.rowLimit.refused(result) then m.limits.row = 0
+        else
+            return false
+        end if
+    else if entry.limited and catalog.rowLimit.refused(result)
+        m.limits.sections = 0
+    else
+        return false
+    end if
+    rememberLimits()
+    sendLayout(entry.quiet)
+    return true
+end function
+
+' known: the records of rows laid out again, which keep what they know.
+sub registerRow(row as Object, now as Integer, known = {} as Object)
+    row.lowTier = m.lowTier
+    row.cardRing = m.lowTier
+    row.observeField("artFailed", "onArtFailed")
+    ' One that left the list for a shelf and came back has lost its cards.
+    if row.sectionType <> "tvOnNow" and known[row.id] <> invalid and (hasCards(row) or known[row.id].state <> catalog.rowState.LOADED)
+        m.rows.Push(known[row.id])
+        return
+    end if
+    state = catalog.rowState.PENDING
+    if hasCards(row) then state = catalog.rowState.LOADED
+    record = catalog.rows.newRow(row.id, state, now)
+    ' On Now is read again with every layout, over the cards it has.
+    if row.sectionType = "tvOnNow" then record.loadedAt = 0
+    m.rows.Push(record)
+end sub
+
 sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
+    rejoining = m.rejoining
+    m.rejoining = false
     if not result.ok or content = invalid
         ' A quiet refresh that failed keeps the rows on screen; whole rows
         ' wait the stale time again before the next try.
@@ -299,26 +357,51 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
         return
     end if
     focused = invalid
+    previous = invalid
     if quiet then focused = focusKey()
+    ' setTvRows lays the same rows out again; its requests are its own.
+    again = m.content <> invalid and content.isSameNode(m.content)
+    ' On a card still to come, focus stays on its row.
+    if quiet and focused = invalid and m.source.surface = "home" and focusGoal().row < m.rows.Count() then focused = followKey(focusGoal().row)
+    if quiet and not again and m.source.surface = "home"
+        previous = m.content
+        ' A successful refresh supersedes any reads for the previous rows.
+        cancelPending()
+    end if
     m.layout = m.layout + 1
+    known = {}
+    if again
+        for each record in m.rows
+            ' Its read was cancelled (relayTv).
+            if record.state = catalog.rowState.LOADING then record.state = record.prior
+            known[record.key] = record
+        end for
+    end if
     m.rows = []
+    m.later = []
+    if not again then m.rowError = ""
+    if util.isObject(result.body) and type(result.body.later) = "roArray" then m.later = result.body.later
+    outside = []
+    if m.source.surface = "home"
+        loaded = takeTvRows(content, again)
+        outside = keepOut(content)
+        placeTvRows(content, loaded)
+        wanted = focused
+        if wanted = invalid then wanted = m.restoreKey
+        if wanted <> invalid then keepRow(content, util.text(wanted.row), previous)
+    end if
     now = nowSeconds()
     for i = 0 to content.getChildCount() - 1
-        row = content.getChild(i)
-        row.lowTier = m.lowTier
-        row.cardRing = m.lowTier
-        row.observeField("artFailed", "onArtFailed")
-        state = catalog.rowState.LOADED
-        if row.getChild(0).id = "" then state = catalog.rowState.PENDING
-        m.rows.Push(catalog.rows.newRow(row.id, state, now))
+        registerRow(content.getChild(i), now, known)
     end for
     m.content = content
+    if previous <> invalid then keepCards(previous)
     publishKeys()
     sizeRows()
     overlayPrefetchRows()
     if m.attached then showContent()
     if m.rows.Count() = 0
-        m.top.state = "empty"
+        if m.rowError <> "" then failRows() else m.top.state = "empty"
         return
     end if
     m.top.state = "ready"
@@ -330,7 +413,121 @@ sub onLayout(result as Object, content as Dynamic, quiet as Boolean)
         tryRestore(false)
     end if
     plan()
+    if not rejoining and not again then probe(outside)
 end sub
+
+' Rows a Home refresh finds that were removed since load, empty or
+' unreadable: they stay out, since rejoining the list only to leave it again
+' would move the viewer's focus, and later headers fill the list's budget.
+' Returns their keys, to read out of sight (probe).
+function keepOut(content as Object) as Object
+    keys = []
+    for i = content.getChildCount() - 1 to 0 step -1
+        row = content.getChild(i)
+        if m.removed.DoesExist(row.id)
+            if hasCards(row)
+                m.removed.Delete(row.id)
+            else
+                keys.Push(row.id)
+                content.removeChildIndex(i)
+            end if
+        end if
+    end for
+    while content.getChildCount() < catalog.rows.MAX_ROWS and m.later.Count() > 0
+        fields = m.later.Shift()
+        if m.removed.DoesExist(fields.id)
+            keys.Push(fields.id)
+        else
+            content.appendChild(catalog.rows.pendingRow(fields))
+        end if
+    end while
+    return keys
+end function
+
+' Keeps the row focus returns to within the list's budget. A row with cards
+' again can push it into the later headers: then the headers up to it join
+' the list, and as many rows leave, first those previous did not show, which
+' come back once focus is elsewhere, then the first without cards.
+sub keepRow(content as Object, key as String, previous as Dynamic)
+    at = -1
+    for i = 0 to m.later.Count() - 1
+        if m.later[i].id = key and not m.removed.DoesExist(key) then at = i
+    end for
+    if at < 0 then return
+    for i = 0 to at
+        fields = m.later.Shift()
+        if not m.removed.DoesExist(fields.id) then content.appendChild(catalog.rows.pendingRow(fields))
+    end for
+    shown = {}
+    if previous <> invalid
+        for each row in previous.getChildren(-1, 0)
+            shown[row.id] = true
+        end for
+    end if
+    for each newOnly in [true, false]
+        i = 0
+        while content.getChildCount() > catalog.rows.MAX_ROWS and i < content.getChildCount() - 1
+            row = content.getChild(i)
+            leaves = not hasCards(row)
+            if newOnly then leaves = previous <> invalid and not shown.DoesExist(row.id)
+            ' On Now waits for its first answer without cards.
+            if row.sectionType = "tvOnNow" then leaves = false
+            if leaves
+                content.removeChildIndex(i)
+            else
+                i = i + 1
+            end if
+        end while
+    end for
+end sub
+
+' Reads the rows keepOut left out, unless memory pressure sheds prefetch.
+sub probe(keys as Object)
+    if util.isTrue(platform.current().memory.shedPrefetch) then return
+    for each key in keys
+        send(rowRequest(key, m.limits.row), { kind: "probe", key: key }, "prefetch")
+    end for
+end sub
+
+' Once every probe has answered, a row that has cards again joins the list
+' with one more refresh, which puts focus back by key. That refresh does not
+' probe, so a row that keeps changing cannot refresh Home in a loop.
+sub onProbe(entry as Object, content as Dynamic)
+    if content <> invalid and content.getChildCount() > 0
+        m.removed.Delete(entry.key)
+        m.rejoining = true
+    end if
+    for each other in m.pending
+        if other.kind = "probe" then return
+    end for
+    if m.rejoining then refresh()
+end sub
+
+' A Home refresh answers only the first rows' cards. The others keep the
+' cards previous showed for them, marked stale, so they are read again near
+' focus without going blank, and stay if that read fails.
+sub keepCards(previous as Object)
+    shown = {}
+    for each row in previous.getChildren(-1, 0)
+        if hasCards(row) then shown[row.id] = row
+    end for
+    for i = 0 to m.rows.Count() - 1
+        row = m.content.getChild(i)
+        old = shown[row.id]
+        if m.rows[i].state = catalog.rowState.PENDING and old <> invalid and old.sectionType = row.sectionType
+            moveCards(row, old)
+            row.shape = old.shape
+            m.rows[i].state = catalog.rowState.LOADED
+            m.rows[i].loadedAt = 0
+        end if
+    end for
+end sub
+
+' Whether row holds cards rather than placeholders.
+function hasCards(row as Object) as Boolean
+    first = row.getChild(0)
+    return first <> invalid and first.id <> ""
+end function
 
 ' Each row's geometry for its cards' shape, with room around each card for
 ' the focus scale (theme.browse.rowLayout), set before the list shows it.
@@ -343,6 +540,15 @@ sub sizeRows()
     for i = 0 to m.content.getChildCount() - 1
         row = m.content.getChild(i)
         geometry = theme.browse.rowLayout(row.shape = catalog.shape.POSTER, m.lowTier)
+        if row.sectionType = "tvOnNow"
+            geometry.height = theme.browse.ROW_TITLE_HEIGHT + theme.browse.ROW_TITLE_GAP + theme.size.LANDSCAPE_HEIGHT + theme.tv.HOME_CAPTION + theme.browse.ROW_BOTTOM
+            ' RowList clips above the first row. Keep the focus fill inside it.
+            if m.lowTier
+                geometry.room = [0, 10]
+                geometry.itemSize[1] = geometry.itemSize[1] + 20
+                geometry.labelOffset[1] = geometry.labelOffset[1] - 10
+            end if
+        end if
         row.cardRoom = geometry.room
         sizes.Push(geometry.itemSize)
         spacings.Push(geometry.itemSpacing)
@@ -460,7 +666,7 @@ end sub
 function focusedCard() as Dynamic
     if m.content = invalid or not m.attached or not m.list.hasFocus() then return invalid
     card = cardAt(m.focusRow, m.focusItem)
-    if card = invalid or card.id = "" or isMore(card) or catalog.cards.isCollection(card) then return invalid
+    if card = invalid or card.id = "" or isMore(card) or catalog.cards.isCollection(card) or card.itemType = "tvOnNow" then return invalid
     return { card: card, sectionType: m.content.getChild(m.focusRow).sectionType }
 end function
 
@@ -495,21 +701,24 @@ sub loadRow(index as Integer, refreshArt as Boolean)
     if lane = "prefetch" and util.isTrue(platform.current().memory.shedPrefetch) then return
     record.prior = record.state
     record.state = catalog.rowState.LOADING
+    limit = 0
     if own <> invalid
         ' A row's own request (Requests' rows) is sent as it is.
         request = own
     else
-        if m.source.surface = "library"
-            request = catalog.request.librarySectionItems(util.text(m.source.libraryId), record.key, m.lowTier)
-        else
-            request = catalog.request.homeSectionItems(record.key, m.lowTier)
-        end if
-        request = catalog.rowLimit.cappedRow(request)
+        if m.source.surface <> "library" then limit = m.limits.row
+        request = rowRequest(record.key, limit)
     end if
-    send(request, { kind: "row", key: record.key, refresh: refreshArt, layout: m.layout }, lane)
+    send(request, { kind: "row", key: record.key, refresh: refreshArt, layout: m.layout, limited: limit > 0 }, lane)
 end sub
 
-'' A copy of the request row index loads its own items with
+' The request for one Home or library row's items.
+function rowRequest(key as String, limit as Integer) as Object
+    if m.source.surface = "library" then return catalog.rowLimit.cappedRow(catalog.request.librarySectionItems(util.text(m.source.libraryId), key, m.lowTier))
+    return catalog.rowLimit.cappedRow(catalog.request.homeSectionItems(key, m.lowTier, limit))
+end function
+
+' A copy of the request row index loads its own items with
 ' (RowContent.itemsRequest), or invalid.
 function ownRequest(index as Integer) as Dynamic
     if m.content = invalid or index >= m.content.getChildCount() then return invalid
@@ -526,6 +735,22 @@ sub onRow(entry as Object, result as Object, content as Dynamic)
     index = rowIndexOf(entry.key)
     if index < 0 then return
     record = m.rows[index]
+    isTv = m.content.getChild(index).sectionType = "tvOnNow"
+    if isTv
+        session = api.session.current()
+        if session = invalid or m.tvProfile <> tv.ui.currentKey() or m.source.tvOwner.account <> session.accountId then return
+    end if
+    if isTv and tv.api.failureOf(result) = "disabled"
+        tv.ui.disabled(m.tvProfile)
+        return
+    end if
+    if util.isTrue(entry.limited) and not wholeRows() and catalog.rowLimit.refused(result)
+        m.limits.row = 0
+        rememberLimits()
+        record.state = record.prior
+        loadRow(index, entry.refresh)
+        return
+    end if
     if result.ok and content <> invalid and content.getChildCount() > 0
         followed = followKey(index)
         replaceItems(m.content.getChild(index), content)
@@ -539,7 +764,12 @@ sub onRow(entry as Object, result as Object, content as Dynamic)
         record.state = catalog.rowState.LOADED
         record.loadedAt = nowSeconds()
         record.refreshed = entry.refresh
+        if isTv
+            record.due = record.loadedAt + result.body.refreshIn
+            scheduleTvRows()
+        end if
         if followed <> invalid then restoreFocus(followed)
+        if isTv and record.prior <> catalog.rowState.LOADED and comesOnTop(index) then jumpTo(index, 0)
         ' The hero's card was a placeholder, or the old copy of itself.
         ' While a jump is pending, a focused list reports focus anew
         ' (onJumpTimer); an unfocused one is going to the jump's card.
@@ -550,28 +780,95 @@ sub onRow(entry as Object, result as Object, content as Dynamic)
         end if
     else if not result.ok and result.error.kind = "cancelled"
         record.state = record.prior
-    else if record.prior = catalog.rowState.LOADED
-        ' A stale reload or a refresh that failed keeps the items it had.
+    else if not result.ok and record.prior = catalog.rowState.LOADED and not (isTv and (result.status = 403 or result.status = 404))
+        ' A stale reload or a refresh that failed keeps the items it had. On
+        ' Now is asked again, unless its channels are gone.
         record.state = catalog.rowState.LOADED
         record.loadedAt = nowSeconds()
+        if isTv
+            record.due = record.loadedAt + TV_RETRY_SECONDS
+            updateTvTimes()
+            scheduleTvRows()
+        end if
     else
         ' Spec section 5.8: a row that fails to load is left out.
-        removeRow(index)
+        unanswered = false
+        if not result.ok
+            unanswered = result.error.kind = "network" or result.error.kind = "timeout"
+            ' On Now can be refused without anything being wrong with Home.
+            if unanswered or not isTv then m.rowError = result.error.kind
+        end if
+        ' Without a connection a later row would fail too, so none takes
+        ' this one's place, and until a row has cards no more are read once
+        ' those already asked for have failed.
+        removeRow(index, not unanswered)
+        if unanswered and not anyCards()
+            if m.rows.Count() > 0 and not anyLoading() then failRows()
+            return
+        end if
     end if
     if m.restoreKey <> invalid then tryRestore(false)
     plan()
 end sub
 
+' Whether an On Now row that just got its first cards is the page's new top
+' row while the top bar has focus: the page was at its top, and only On Now
+' rows still without cards stand above. The page then shows it, as on tvOS.
+' With focus in the rows, or further down the page, everything stays put.
+function comesOnTop(index as Integer) as Boolean
+    goal = focusGoal().row
+    if index >= goal or m.restoreKey <> invalid or m.top.bar = invalid or not m.top.bar.isInFocusChain() then return false
+    for i = 0 to goal - 1
+        row = m.content.getChild(i)
+        if i <> index and (row.sectionType <> "tvOnNow" or row.getChild(0).id <> "") then return false
+    end for
+    return true
+end function
+
 ' Moves the cards of a loaded row into the row the list shows. The loaded
 ' row's shape, when it differs, replaces the pending row's, and so its
 ' geometry.
 sub replaceItems(row as Object, loaded as Object)
-    row.removeChildrenIndex(row.getChildCount(), 0)
-    row.appendChildren(loaded.getChildren(-1, 0))
-    row.totalCount = loaded.totalCount
+    moveCards(row, loaded)
     if loaded.shape = "" or loaded.shape = row.shape then return
     row.shape = loaded.shape
     sizeRows()
+end sub
+
+sub moveCards(row as Object, from as Object)
+    row.removeChildrenIndex(row.getChildCount(), 0)
+    row.appendChildren(from.getChildren(-1, 0))
+    row.totalCount = from.totalCount
+    ' Explore all opens its titles in the library the row is over.
+    row.libraryId = from.libraryId
+    ' The server names some rows after what they drew (Editorial Spotlight),
+    ' which a layout header does not say.
+    if from.title <> "" then row.title = from.title
+end sub
+
+function anyCards() as Boolean
+    for each row in m.content.getChildren(-1, 0)
+        if hasCards(row) then return true
+    end for
+    return false
+end function
+
+function anyLoading() as Boolean
+    for each record in m.rows
+        if record.state = catalog.rowState.LOADING then return true
+    end for
+    return false
+end function
+
+' No row could be read: the error with Retry, as a failed layout shows.
+sub failRows()
+    m.content.removeChildrenIndex(m.content.getChildCount(), 0)
+    m.rows = []
+    m.later = []
+    publishKeys()
+    sizeRows()
+    m.top.errorKind = m.rowError
+    m.top.state = "error"
 end sub
 
 ' A row far from focus keeps its place with a few placeholder cards.
@@ -586,9 +883,22 @@ sub dropRow(index as Integer)
     m.rows[index].state = catalog.rowState.DROPPED
 end sub
 
-sub removeRow(index as Integer)
+' With replace, the next header waiting beyond the list's budget joins it.
+sub removeRow(index as Integer, replace = true as Boolean)
+    key = m.rows[index].key
+    ' An empty On Now row is asked for again with every refresh.
+    if m.content.getChild(index).sectionType <> "tvOnNow" then m.removed[key] = true
     m.content.removeChildIndex(index)
     m.rows.Delete(index)
+    if replace and m.later.Count() > 0
+        row = catalog.rows.pendingRow(m.later.Shift())
+        registerRow(row, nowSeconds())
+        m.content.appendChild(row)
+    end if
+    if m.rows.Count() = 0 and m.rowError <> ""
+        failRows()
+        return
+    end if
     publishKeys()
     sizeRows()
     if m.rows.Count() = 0
@@ -596,6 +906,14 @@ sub removeRow(index as Integer)
         return
     end if
     goal = focusGoal()
+    ' The list can keep its ring at the same row number, now another row, or
+    ' follow the row up, and report either.
+    if index <= goal.row
+        for each row in [m.focusRow, m.focusRow - 1]
+            m.places.Push([row, 0])
+            m.places.Push([row, m.focusItem])
+        end for
+    end if
     if index < goal.row
         jumpTo(goal.row - 1, goal.item)
     else if index = goal.row
@@ -604,6 +922,14 @@ sub removeRow(index as Integer)
         if rowIndex >= m.rows.Count() then rowIndex = m.rows.Count() - 1
         jumpTo(rowIndex, goal.item)
     end if
+    ' A shelf that stood after it goes to the top.
+    if not replace then return
+    for each shelf in m.tvShelves
+        if shelf.after = key
+            relayTv(true)
+            return
+        end if
+    end for
 end sub
 
 ' A card's image failed: fetch its row again for fresh signed URLs, once per
@@ -698,7 +1024,12 @@ sub tryRestore(final as Boolean)
     end for
     target = nav.focus.target(m.restoreKey, catalog.rows.layout(m.rows, keys), final)
     if target.kind = nav.restore.WAIT
-        if target.row < m.rows.Count() and catalog.rows.wantsLoad(m.rows[target.row], nowSeconds()) then loadRow(target.row, false)
+        if target.row >= m.rows.Count() then return
+        ' A refreshed Home layout may carry only the header of the row
+        ' being restored. Load around that row immediately, so it gets
+        ' the interactive lane even when memory pressure sheds prefetch.
+        if m.source.surface = "home" and m.rows[target.row].key = m.restoreKey.row and target.row <> focusGoal().row then jumpTo(target.row, 0)
+        if catalog.rows.wantsLoad(m.rows[target.row], nowSeconds()) then loadRow(target.row, false)
         return
     end if
     m.restoreKey = invalid
@@ -771,3 +1102,168 @@ function nowSeconds() as Integer
     m.clock.Mark()
     return m.clock.AsSeconds()
 end function
+
+' Definitions can arrive on either side of the first section read. A late
+' reply reuses the catalog nodes, keeping focus if the viewer already moved.
+function setTvRows(shelves as Object) as Boolean
+    if m.source.surface <> "home" then return false
+    ' Shelves that come with the page take its first focus; ones the profile
+    ' gains later leave focus on its card.
+    opening = not m.tvSettled
+    m.tvSettled = true
+    profile = tv.ui.currentKey()
+    if (shelves.Count() = 0 or m.tvProfile = profile) and playback.values.equal(shelves, m.tvShelves) then return false
+    first = opening and focusGoal().row = 0 and focusGoal().item = 0
+    m.tvShelves = shelves
+    m.tvProfile = profile
+    if m.content <> invalid and m.top.state <> "error"
+        relayTv(not first)
+    end if
+    return true
+end function
+
+' Lays the same rows out again around the shelves. The rebuilt layout owns
+' the replacement requests.
+sub relayTv(quiet as Boolean)
+    for i = m.pending.Count() - 1 to 0 step -1
+        if m.pending[i].kind = "row"
+            handle = m.pending[i].handle
+            m.pending.Delete(i)
+            api.cancel(handle)
+        end if
+    end for
+    onLayout({ ok: true, body: { later: m.later } }, m.content, quiet)
+end sub
+
+' Takes the On Now rows of before out. Answers those with cards, by key,
+' which they keep until their next answer, and when that read fails. again:
+' content is the one the list shows.
+function takeTvRows(content as Object, again as Boolean) as Object
+    m.tvRowTimer.control = "stop"
+    loaded = {}
+    if m.content <> invalid
+        for each row in m.content.getChildren(-1, 0)
+            if row.sectionType = "tvOnNow" and hasCards(row) then loaded[row.id] = row
+        end for
+    end if
+    if again
+        for i = content.getChildCount() - 1 to 0 step -1
+            row = content.getChild(i)
+            row.unobserveField("artFailed")
+            if row.sectionType = "tvOnNow" then content.removeChildIndex(i)
+        end for
+        for i = m.later.Count() - 1 to 0 step -1
+            if m.later[i].sectionType = "tvOnNow" then m.later.Delete(i)
+        end for
+    end if
+    return loaded
+end function
+
+' Each shelf goes right after the row it names, which can wait beyond the
+' list's budget, and at the top when Home does not show that row.
+sub placeTvRows(content as Object, loaded as Object)
+    ' Insert backwards so shelves sharing the same anchor keep server order.
+    for i = m.tvShelves.Count() - 1 to 0 step -1
+        shelf = m.tvShelves[i]
+        request = tv.api.onNow(shelf.filter, m.lowTier)
+        request.query.limit = shelf.limit
+        request.fence = m.source.tvOwner
+        request.map = { kind: "tvHomeCards", key: shelf.key, title: shelf.title, filter: shelf.filter, limit: shelf.limit, zoneSetting: shelf.zoneSetting }
+        fields = { id: shelf.key, title: shelf.title, sectionType: "tvOnNow", shape: catalog.shape.LANDSCAPE, itemsRequest: request }
+        waits = -1
+        for j = 0 to m.later.Count() - 1
+            if shelf.after <> "" and m.later[j].id = shelf.after then waits = j
+        end for
+        if waits >= 0
+            m.later = withLater(waits + 1, fields)
+            continue for
+        end if
+        index = 0
+        for j = 0 to content.getChildCount() - 1
+            if shelf.after <> "" and content.getChild(j).id = shelf.after then index = j + 1
+        end for
+        row = loaded[shelf.key]
+        if row <> invalid and sameShelf(row.itemsRequest, request)
+            row.unobserveField("artFailed")
+            if row.itemsRequest.map.title <> shelf.title then row.title = shelf.title
+            row.itemsRequest = request
+        else
+            row = catalog.rows.pendingRow(fields)
+        end if
+        content.insertChild(row, index)
+    end for
+    while content.getChildCount() > catalog.rows.MAX_ROWS
+        last = content.getChildCount() - 1
+        row = content.getChild(last)
+        ' It waits with the others the list has no room for, by its header.
+        fields = { id: row.id, title: row.title, sectionType: row.sectionType, shape: row.shape }
+        if row.sectionType = "tvOnNow" then fields.itemsRequest = row.itemsRequest else fields.featured = row.featured
+        m.later.Unshift(fields)
+        content.removeChildIndex(last)
+    end while
+end sub
+
+' m.later with fields at index.
+function withLater(index as Integer, fields as Object) as Object
+    out = []
+    for i = 0 to m.later.Count()
+        if i = index then out.Push(fields)
+        if i < m.later.Count() then out.Push(m.later[i])
+    end for
+    return out
+end function
+
+' Whether two reads of a shelf ask for the same channels as the same viewer,
+' so the cards of one can stand in for the other's.
+function sameShelf(a as Object, b as Object) as Boolean
+    return playback.values.equal(a.query, b.query) and playback.values.equal(a.fence, b.fence)
+end function
+
+' Moves the On Now cards' bars and time left on, and withholds them for a
+' program that has ended, without replacing a card or moving focus.
+sub updateTvTimes()
+    if m.content = invalid then return
+    now = CreateObject("roDateTime").AsSeconds()
+    strings = i18n.table()
+    for each row in m.content.getChildren(-1, 0)
+        if row.sectionType <> "tvOnNow" then continue for
+        for each item in row.getChildren(-1, 0)
+            drawn = item.stationCard
+            if item.itemType <> "tvOnNow" or not util.isObject(drawn) or drawn.endAt = invalid then continue for
+            tv.onNow.updateProgress(drawn, drawn.startAt, drawn.endAt, now, strings)
+            item.setFields({ stationCard: drawn, progress: drawn.progress, audioGuideText: tv.onNow.spoken(drawn, strings) })
+        end for
+    end for
+end sub
+
+' Refresh just the nearby On Now rows on a programme change or after a
+' minute. While Home is covered it makes no periodic reads.
+sub scheduleTvRows()
+    if m.tvPaused then return
+    now = nowSeconds()
+    delay = invalid
+    for each record in m.rows
+        if record.state = catalog.rowState.LOADED and record.due <> invalid
+            if delay = invalid or record.due - now < delay then delay = record.due - now
+        end if
+    end for
+    m.tvRowTimer.control = "stop"
+    if delay = invalid then return
+    if delay < 1 then delay = 1
+    m.tvRowTimer.duration = delay
+    m.tvRowTimer.control = "start"
+end sub
+
+sub onTvRowTimer()
+    if m.tvPaused or m.tvShelves.Count() = 0 or m.tvProfile <> tv.ui.currentKey() then return
+    now = nowSeconds()
+    for i = 0 to m.rows.Count() - 1
+        row = m.rows[i]
+        if row.due <> invalid and row.due <= now
+            row.due = invalid
+            if row.state = catalog.rowState.LOADED then row.loadedAt = 0
+        end if
+    end for
+    plan()
+    scheduleTvRows()
+end sub

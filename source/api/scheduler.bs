@@ -6,7 +6,7 @@
 ' in order:
 '   { kind: "start", requestId, request }               begin the transfer
 '   { kind: "deliver", requestId, request }             send the transfer's result
-'   { kind: "cancel", requestId, request, running, reason: "owner" | "request" | "shed" | "server" }
+'   { kind: "cancel", requestId, request, running, reason: "owner" | "request" | "shed" | "server" | "unsent" }
 '   { kind: "timeout", requestId, request, running }
 '   { kind: "reject", requestId, request, reason: "duplicate" }
 ' cancel and timeout mean: AsyncCancel the transfer when running is true, then
@@ -54,7 +54,8 @@ namespace api.scheduler
     ' passed back as each decision's request) and starts what fits. The deadline
     ' counts from now, so time spent queued counts against it. confidential
     ' marks a request whose body or headers carry a credential without auth
-    ' (sign-in, refresh, sign-out).
+    ' (sign-in, refresh, sign-out). startWithinMs is how long a request is worth
+    ' sending: queued longer, it is cancelled as "unsent".
     function submit(state as Object, request as Object, now as Integer) as Object
         decisions = expire(state, now)
         id = request.requestId
@@ -68,6 +69,7 @@ namespace api.scheduler
             flag = request.confidential
             confidential = credentialed or ((type(flag) = "Boolean" or type(flag) = "roBoolean") and flag)
             entry = { requestId: id, lane: request.lane, owner: request.owner, deadline: now + request.timeoutMs, hardDeadline: invalid, running: false, credentialed: credentialed, confidential: confidential, summary: isTrue(request.summary), waitUntil: invalid, request: request }
+            if request.startWithinMs <> invalid then entry.startBy = now + request.startWithinMs
             rotates = request.rotatesCredentials
             if (type(rotates) = "Boolean" or type(rotates) = "roBoolean") and rotates then entry.hardDeadline = now + ROTATING_CAP_MS
             if isTrue(request.afterSummary) and summaryPending(state) then entry.waitUntil = now + SUMMARY_WAIT_MS
@@ -150,6 +152,19 @@ namespace api.scheduler
         return cancelWhere(state, now, "request", { requestId: requestId })
     end function
 
+    ' Takes back a request of any lane that has not been sent: a playback start
+    ' whose player left while it waited its turn. One that is running goes on.
+    function withdraw(state as Object, requestId as String, now as Integer) as Object
+        decisions = expire(state, now)
+        entry = find(state, requestId)
+        if entry <> invalid and not entry.running
+            remove(state, entry)
+            remember(state, requestId)
+            decisions.Push({ kind: "cancel", requestId: requestId, request: entry.request, running: false, reason: "unsent" })
+        end if
+        return startReady(state, decisions)
+    end function
+
     ' Memory pressure: while shed is true the prefetch lane is cancelled, queued
     ' and running, and new prefetch requests are cancelled on arrival.
     function setShedding(state as Object, shed as Boolean, now as Integer) as Object
@@ -185,6 +200,7 @@ namespace api.scheduler
         for each entry in state.jobs
             deadline = deadlineOf(entry)
             if entry.waitUntil <> invalid and entry.waitUntil < deadline then deadline = entry.waitUntil
+            if not entry.running and entry.startBy <> invalid and entry.startBy < deadline then deadline = entry.startBy
             if nearest = invalid or deadline < nearest then nearest = deadline
         end for
         return nearest
@@ -223,13 +239,16 @@ namespace api.scheduler
         return decisions
     end function
 
-    ' Ends every request past its deadline at now with a timeout decision,
-    ' and every summary wait that is over.
+    ' Ends every request past its deadline at now with a timeout decision, one
+    ' still queued after its startWithinMs with a cancel, and every summary
+    ' wait that is over.
     function expire(state as Object, now as Integer) as Object
         for each entry in state.jobs
             if entry.waitUntil <> invalid and entry.waitUntil <= now then entry.waitUntil = invalid
         end for
-        return sweep(state, "timeout", "", { deadline: now })
+        decisions = sweep(state, "timeout", "", { deadline: now })
+        decisions.Append(sweep(state, "cancel", "unsent", { startBy: now }))
+        return decisions
     end function
 
     ' Whether a summary is queued or running.
@@ -288,6 +307,7 @@ namespace api.scheduler
 
     function matches(entry as Object, rule as Object) as Boolean
         if rule.DoesExist("deadline") then return deadlineOf(entry) <= rule.deadline
+        if rule.DoesExist("startBy") then return not entry.running and entry.startBy <> invalid and entry.startBy <= rule.startBy
         ' Nothing but a deadline ends a playback request.
         if entry.lane = LANE_PLAYBACK then return false
         if rule.DoesExist("all") then return true
