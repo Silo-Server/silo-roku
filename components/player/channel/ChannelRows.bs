@@ -18,7 +18,9 @@ import "pkg:/source/util/values.bs"
 ' open, and defines
 '
 '     stationRowsChanged()   an answer changed what stationRows gives
-'     stationBefore(channel) the channel stationLast was asked for
+'     stationBefore(channel) tunes channel: the one stationLast was asked
+'                            for, or Watch in a card's panel
+'     stationPanelClosed()   a card's panel is gone, and focus with it
 '
 ' The history is kept on this Roku for each profile and server (tv.prefs). A
 ' channel the profile can't watch now is left out, and comes back when it can.
@@ -34,6 +36,7 @@ const FRESH_MS = 600000
 const STATION_RETRY_MS = 15000
 
 sub stationRowsInit(owner as String)
+    m.stationPanel = invalid
     m.stations = { viewer: "", saved: [], channelId: "", owner: owner, group: "", until: 0#, clock: 0#, recent: {}, order: [], near: [], earlier: false, later: false, reads: 0, whole: true }
 end sub
 
@@ -276,3 +279,129 @@ function stationPick(rowId as String, index as Integer) as Dynamic
     if index >= s.near.Count() then return { listing: { group: s.group }, near: s.near.Peek().channel.id }
     return { channel: s.near[index].channel }
 end function
+
+' ---- A card's panel (StationPanel)
+
+' Opens it on layer for the card at index of a row, unless that card has none.
+function stationOpenPanel(layer as Object, rowId as String, index as Integer, clock as Object) as Boolean
+    picked = stationPick(rowId, index)
+    if m.stationPanel <> invalid or picked = invalid or picked.channel = invalid then return false
+    s = m.stations
+    items = s.near
+    if rowId = ROW_RECENT then items = stationRecent()
+    s.panel = { item: items[tv.onNow.indexOf(items, picked.channel.id)], rowId: rowId, clock: clock, schedule: invalid }
+    m.stationPanel = layer.createChild("StationPanel")
+    m.stationPanel.observeField("chosen", "onStationChosen")
+    drawStationPanel()
+    now = tv.time.serverSeconds(tv.time.wallMs(), s.clock)
+    handle = api.newHandle(s.owner)
+    handle.addFields({ station: picked.channel.id })
+    handle.observeField("status", "onStationSchedule")
+    ' The programs of the next hours: what is on, and the two after it.
+    api.send(tv.api.guidePage({ channelId: picked.channel.id, start: now, end: now + 6 * 3600, cursor: "" }), handle)
+    return true
+end function
+
+sub onStationSchedule(event as Object)
+    handle = event.getRoSGNode()
+    result = api.resultOf(handle)
+    if m.stationPanel = invalid or result = invalid or result.ok <> true or m.stations.panel.item.channel.id <> handle.station then return
+    if result.body.rows.Count() = 0 then return
+    m.stations.panel.schedule = result.body.rows[0].cells
+    drawStationPanel()
+end sub
+
+sub drawStationPanel()
+    s = m.stations
+    panel = s.panel
+    strings = i18n.table()
+    now = tv.time.serverSeconds(tv.time.wallMs(), s.clock)
+    item = tv.onNow.advance(panel.item, now)
+    channel = item.channel
+    card = stationCard(panel.item, now, panel.clock.baseUrl, strings)
+    model = { tile: card.tile, name: tv.player.displayName(channel), title: card.title, facts: "", overview: "", schedule: [], actions: [] }
+    if item.on <> invalid and not util.isTrue(item.on.p.unlisted)
+        facts = [tv.time.playerRange(panel.clock.shown, item.on.p.s, item.on.p.e, panel.clock.clock24, strings)]
+        about = tv.onNow.programText(item.on.p, item.on.sum, strings)
+        for each part in [about.line, about.chips]
+            if util.text(part) <> "" then facts.Push(part)
+        end for
+        model.facts = facts.Join(" · ")
+        if item.on.sum <> invalid then model.overview = util.text(item.on.sum.overview)
+    end if
+    following = []
+    if panel.schedule <> invalid
+        for each cell in panel.schedule
+            if cell.p <> invalid and cell.s > now and not util.isTrue(cell.p.unlisted) and following.Count() < 2 then following.Push({ s: cell.s, title: cell.p.title })
+        end for
+    else if item.next <> invalid
+        following.Push(item.next)
+    end if
+    for each entry in following
+        model.schedule.Push({ time: tv.time.clockText(panel.clock.shown, entry.s, panel.clock.clock24, strings), title: entry.title })
+    end for
+    if channel.id <> s.channelId then model.actions.Push({ key: "watch", text: i18n.text("tv.detail.watch") })
+    star = "tv.menu.addFavorite"
+    if util.isTrue(channel.favorite) then star = "tv.menu.removeFavorite"
+    model.actions.Push({ key: "favorite", text: i18n.text(star) })
+    if panel.rowId = ROW_RECENT then model.actions.Push({ key: "remove", text: i18n.text("tv.player.removeRecent") })
+    m.stationPanel.model = model
+end sub
+
+sub onStationChosen()
+    if m.stationPanel = invalid then return
+    chosen = m.stationPanel.chosen
+    channel = m.stations.panel.item.channel
+    if chosen = "favorite"
+        stationStar(channel, not util.isTrue(channel.favorite))
+        return
+    end if
+    closeStationPanel()
+    if chosen = "remove"
+        m.stations.recent.Delete(channel.id)
+        kept = []
+        for each id in m.stations.order
+            if id <> channel.id then kept.Push(id)
+        end for
+        m.stations.order = kept
+        stationForget(channel.id)
+        ' The next one takes its place at the end of the row.
+        m.stations.until = 0#
+        stationRowsChanged()
+    else if chosen = "watch"
+        stationBefore(channel)
+    end if
+end sub
+
+sub closeStationPanel()
+    if m.stationPanel = invalid then return
+    m.stationPanel.getParent().removeChild(m.stationPanel)
+    m.stationPanel = invalid
+    stationPanelClosed()
+end sub
+
+' The star shows at once, and goes back when the server refuses it.
+sub stationStar(channel as Object, on as Boolean)
+    handle = api.newHandle(m.stations.owner)
+    handle.addFields({ station: channel.id, wanted: on })
+    handle.observeField("status", "onStationStar")
+    markStation(channel.id, on)
+    api.send(tv.api.favorite(channel.id, on), handle)
+end sub
+
+sub onStationStar(event as Object)
+    handle = event.getRoSGNode()
+    result = api.resultOf(handle)
+    if result <> invalid and result.ok <> true then markStation(handle.station, not handle.wanted)
+end sub
+
+sub markStation(channelId as String, on as Boolean)
+    items = [m.stations.recent[channelId]]
+    items.Append(m.stations.near)
+    if m.stationPanel <> invalid then items.Push(m.stations.panel.item)
+    for each item in items
+        if item <> invalid and item.channel.id = channelId then item.channel.favorite = on
+    end for
+    if m.stationPanel <> invalid then drawStationPanel()
+    stationRowsChanged()
+end sub
