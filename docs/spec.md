@@ -3774,8 +3774,8 @@ the rules in `source/tv/live.bs`.
     no Guide button, because it closes the channel; a channel that failed or
     waits for a program has one, beside Channels and, on live, Try again.
   - Timeline: on a scheduled channel the program, with a red mark where the
-    channel is now; on a live one what the server keeps of it, up to live.
-    Without a rewind it is how far the program is. A skip that has nowhere to go
+    channel is now; on a live one the program with what can be gone back
+    through on it. Without a rewind it is how far the program is. A skip that has nowhere to go
     says "Live" or "Rewind isn't available" for three seconds. Picking a spot
     does not pause, which would put the viewer behind.
   - Rows: Recent Channels (the last seven, without the one playing), "More in"
@@ -3786,13 +3786,24 @@ the rules in `source/tv/live.bs`.
   - Holding OK on a card for half a second opens its panel: the program, its
     description, the next two programs, and Watch, Add to or Remove from
     favorites, and in the first row Remove from Recent.
+    A broadcast's description, there and in Info, is asked for once
+    (`GET /tv/programs/{id}`), since the lists leave it out.
+  - Recent Channels asks about older ones until seven can be watched. A channel
+    without a group, as one that plays the library, goes by the first collection
+    that holds it. A changed lineup has both rows read again, and answers from
+    before it count no more.
+  - Back from the channel list returns to the button or the card it was opened
+    over; opened from an "All channels" card, to the picture.
   - The history is kept on this Roku for each profile and server, twenty
     channels by ID (`tv.prefs`), for the four profiles that watched last.
   - The controls hide five seconds after the last press, but not while the
     channel is paused or a moment is being picked, nor with Audio Guide on. A
     button that can do nothing now is dimmed and keeps its place. Channels is
     selected first while nothing plays.
-- **Rewinding.** Left and Right move by the profile's own steps: the first press
+- **Rewinding.** The timeline is the program on now, from its start to its end,
+  with what can be gone back through as a lighter band up to live
+  (`tv.live.span`); without a program it is that alone. A moment picked before
+  the program widens it to the oldest one. Left and Right move by the profile's own steps: the first press
   goes at once, those within 0.35 s of each other add up to one more seek. OK on
   the timeline picks a moment, and a held Left or Right runs along it at up to 32
   times (`playback.controls.stepRate`); then nothing seeks until OK, and Back

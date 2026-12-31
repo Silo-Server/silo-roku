@@ -20,6 +20,8 @@ import "pkg:/source/util/values.bs"
 '     stationRowsChanged()   an answer changed what stationRows gives
 '     stationBefore(channel) tunes channel: the one stationLast was asked
 '                            for, or Watch in a card's panel
+'     stationTuned()         the channel the viewer is on, "" while a change
+'                            is under way
 '     stationPanelClosed()   a card's panel is gone, and focus with it
 '
 ' The history is kept on this Roku for each profile and server (tv.prefs). A
@@ -32,12 +34,14 @@ const ROW_NEAR = "near"
 const RECENT_SHOWN = 7
 ' How many channels of the group stand on either side of the one playing.
 const STATION_REACH = 10
+' Programs whose descriptions are kept.
+const ABOUT_KEPT = 40
 const FRESH_MS = 600000
 const STATION_RETRY_MS = 15000
 
 sub stationRowsInit(owner as String)
     m.stationPanel = invalid
-    m.stations = { viewer: "", saved: [], channelId: "", owner: owner, group: "", until: 0#, clock: 0#, recent: {}, order: [], near: [], earlier: false, later: false, reads: 0, whole: true, outdated: false, strict: false }
+    m.stations = { viewer: "", saved: [], channelId: "", owner: owner, name: "", listing: invalid, batch: 0, asked: {}, about: {}, last: invalid, until: 0#, clock: 0#, recent: {}, order: [], near: [], earlier: false, later: false, reads: 0, whole: true, outdated: false, strict: false }
 end sub
 
 ' The history of the profile that watches now, read once for it. A later
@@ -104,13 +108,19 @@ sub stationLast(channelId as String)
     handle = api.newHandle(m.stations.owner)
     handle.addFields({ playing: channelId })
     handle.observeField("status", "onStationLast")
+    m.stations.last = handle
     api.send(tv.api.onNowChannel(id), handle)
 end sub
 
 sub onStationLast(event as Object)
     handle = event.getRoSGNode()
+    s = m.stations
+    if s = invalid or s.last = invalid or not s.last.isSameNode(handle) then return
     result = api.resultOf(handle)
-    if result = invalid or result.ok <> true or result.body.items.Count() = 0 then return
+    if result = invalid then return
+    s.last = invalid
+    ' The viewer may have gone to another channel meanwhile.
+    if handle.playing <> stationTuned() or result.ok <> true or result.body.items.Count() = 0 then return
     if not util.isTrue(result.body.items[0].channel.unplayable) then stationBefore(result.body.items[0].channel)
 end sub
 
@@ -119,6 +129,8 @@ end sub
 sub stationLineup()
     m.stations.outdated = true
     m.stations.until = 0#
+    ' Answers still to come are of the lineup before.
+    m.stations.batch = m.stations.batch + 1
 end sub
 
 sub stationRowsRead(channel as Object)
@@ -127,7 +139,7 @@ sub stationRowsRead(channel as Object)
     ids = []
     if s.viewer = tv.ui.currentKey()
         for each id in s.saved
-            if id <> channel.id and ids.Count() < RECENT_SHOWN then ids.Push(id)
+            if id <> channel.id then ids.Push(id)
         end for
     end if
     if s.channelId = channel.id and now < s.until and FormatJson(ids) = FormatJson(s.order) then return
@@ -136,37 +148,87 @@ sub stationRowsRead(channel as Object)
     s.order = ids
     ' Only answers make it last.
     s.until = now + STATION_RETRY_MS
+    s.batch = s.batch + 1
+    s.asked = {}
     s.reads = 0
     s.whole = true
     s.strict = s.outdated
     s.outdated = false
-    for each id in ids
-        known = s.recent[id]
-        if s.strict or known = invalid or known.on = invalid or known.on.p.e <= tv.time.serverSeconds(now, s.clock) then stationRead(tv.api.onNowChannel(id), id)
-    end for
-    s.group = util.text(channel.group)
-    if s.group = ""
-        s.near = []
+    stationFill()
+    group = util.text(channel.group)
+    if group <> ""
+        stationReadNear({ group: group }, group)
     else
-        request = tv.api.onNow({ group: s.group }, true)
-        request.query.around = channel.id
-        stationRead(request, "")
+        ' A channel that plays the library has no group: it goes by the first
+        ' collection that holds it.
+        stationRead(tv.api.collections(false, channel.id), "", "onStationHome")
     end if
     if s.reads = 0 then stationSettled()
 end sub
 
-sub stationRead(request as Object, id as String)
+' Asks about the channels watched last, newest first, until enough of them
+' fill the row: each one that the profile can't watch now lets an older one in.
+sub stationFill()
+    s = m.stations
+    now = tv.time.serverSeconds(tv.time.wallMs(), s.clock)
+    found = 0
+    for each id in s.order
+        if found >= RECENT_SHOWN then exit for
+        known = s.recent[id]
+        if s.asked[id] = invalid
+            s.asked[id] = "known"
+            if s.strict or known = invalid or known.on = invalid or known.on.p.e <= now
+                s.asked[id] = "out"
+                stationRead(tv.api.onNowChannel(id), id)
+            end if
+            found = found + 1
+        else if s.asked[id] <> "gone"
+            found = found + 1
+        end if
+    end for
+end sub
+
+sub stationReadNear(listing as Object, name as String)
+    s = m.stations
+    s.listing = listing
+    s.name = name
+    request = tv.api.onNow(listing, true)
+    request.query.around = s.channelId
+    stationRead(request, "")
+end sub
+
+sub stationRead(request as Object, id as String, answered = "onStationRow" as String)
     handle = api.newHandle(m.stations.owner)
-    handle.addFields({ station: id, playing: m.stations.channelId })
-    handle.observeField("status", "onStationRow")
+    handle.addFields({ station: id, batch: m.stations.batch })
+    handle.observeField("status", answered)
     m.stations.reads = m.stations.reads + 1
     api.send(request, handle)
+end sub
+
+' The collection of a channel without a group.
+sub onStationHome(event as Object)
+    handle = event.getRoSGNode()
+    s = m.stations
+    if s = invalid or handle.batch <> s.batch then return
+    result = api.resultOf(handle)
+    if result = invalid then return
+    s.reads = s.reads - 1
+    home = invalid
+    if result.ok = true then home = result.body.holding
+    if home <> invalid
+        stationReadNear({ collectionId: home.id, favoritesOnly: false }, home.name)
+    else
+        if result.ok = true or s.strict then s.near = []
+        if result.ok <> true then s.whole = false
+        if s.reads <= 0 then stationSettled()
+        stationRowsChanged()
+    end if
 end sub
 
 sub onStationRow(event as Object)
     handle = event.getRoSGNode()
     s = m.stations
-    if s = invalid or handle.playing <> s.channelId then return
+    if s = invalid or handle.batch <> s.batch then return
     result = api.resultOf(handle)
     if result = invalid then return
     s.reads = s.reads - 1
@@ -174,8 +236,12 @@ sub onStationRow(event as Object)
         s.clock = tv.time.offsetMs(result.body.serverTime, tv.time.wallMs())
         if handle.station <> ""
             s.recent.Delete(handle.station)
+            s.asked[handle.station] = "gone"
             for each item in result.body.items
-                if item.channel.id = handle.station and not util.isTrue(item.channel.unplayable) then s.recent[item.channel.id] = item
+                if item.channel.id = handle.station and not util.isTrue(item.channel.unplayable)
+                    s.recent[item.channel.id] = item
+                    s.asked[item.channel.id] = "known"
+                end if
             end for
         else
             stationNear(result.body)
@@ -183,11 +249,13 @@ sub onStationRow(event as Object)
     else if handle.station <> "" and result.status = 404
         ' An answer too: the profile can't watch it now.
         s.recent.Delete(handle.station)
+        s.asked[handle.station] = "gone"
     else
         if s.strict and handle.station <> "" then s.recent.Delete(handle.station)
         if s.strict and handle.station = "" then s.near = []
         s.whole = false
     end if
+    if handle.station <> "" then stationFill()
     if s.reads <= 0 then stationSettled()
     stationRowsChanged()
 end sub
@@ -222,7 +290,7 @@ end sub
 function stationRecent() as Object
     out = []
     for each id in m.stations.order
-        if m.stations.recent[id] <> invalid then out.Push(m.stations.recent[id])
+        if m.stations.recent[id] <> invalid and out.Count() < RECENT_SHOWN then out.Push(m.stations.recent[id])
     end for
     return out
 end function
@@ -247,7 +315,7 @@ function stationRows(baseUrl as String) as Object
     end for
     if cards.Count() > 0
         cards.Push({ all: true, title: i18n.text("tv.player.allChannels") })
-        rows.Push({ id: ROW_NEAR, title: i18n.text("tv.player.moreIn", { group: s.group }), kind: "stations", start: start, cards: cards })
+        rows.Push({ id: ROW_NEAR, title: i18n.text("tv.player.moreIn", { group: s.name }), kind: "stations", start: start, cards: cards })
     end if
     return rows
 end function
@@ -276,7 +344,7 @@ function stationCard(listed as Object, now as Integer, baseUrl as String, string
 end function
 
 ' What OK on a card means: { channel }, or { listing, near } for the list in
-' this group where the row stops.
+' this group or collection where the row stops. Invalid for a card of no channel.
 function stationPick(rowId as String, index as Integer) as Dynamic
     s = m.stations
     if rowId = ROW_RECENT
@@ -284,12 +352,45 @@ function stationPick(rowId as String, index as Integer) as Dynamic
         if index < 0 or index >= items.Count() then return invalid
         return { channel: items[index].channel }
     end if
-    if s.near.Count() = 0 then return invalid
+    if rowId <> ROW_NEAR or s.near.Count() = 0 then return invalid
     if s.earlier then index = index - 1
-    if index < 0 then return { listing: { group: s.group }, near: s.near[0].channel.id }
-    if index >= s.near.Count() then return { listing: { group: s.group }, near: s.near.Peek().channel.id }
+    if index < 0 then return { listing: s.listing, near: s.near[0].channel.id }
+    if index >= s.near.Count() then return { listing: s.listing, near: s.near.Peek().channel.id }
     return { channel: s.near[index].channel }
 end function
+
+' ---- What a program is about
+
+' The program's description, which the lists leave out for a broadcast: it is
+' asked for once, and stationRowsChanged comes with the answer.
+function stationAbout(program as Dynamic, sum as Dynamic) as String
+    if program = invalid or util.isTrue(program.unlisted) then return ""
+    text = util.text(program.about)
+    if text = "" and sum <> invalid then text = util.text(sum.overview)
+    id = util.text(program.id)
+    if text <> "" or id = "" then return text
+    about = m.stations.about
+    if about[id] = invalid
+        if about.Count() >= ABOUT_KEPT then about.Clear()
+        about[id] = ""
+        handle = api.newHandle(m.stations.owner)
+        handle.addFields({ program: id })
+        handle.observeField("status", "onStationAbout")
+        api.send(tv.api.program(id), handle)
+    end if
+    return about[id]
+end function
+
+sub onStationAbout(event as Object)
+    handle = event.getRoSGNode()
+    result = api.resultOf(handle)
+    if m.stations = invalid or result = invalid or result.ok <> true or not util.isObject(result.body) then return
+    text = util.text(result.body.description)
+    if text = "" then return
+    m.stations.about[handle.program] = text
+    if m.stationPanel <> invalid then drawStationPanel()
+    stationRowsChanged()
+end sub
 
 ' ---- A card's panel (StationPanel)
 
@@ -338,7 +439,7 @@ sub drawStationPanel()
             if util.text(part) <> "" then facts.Push(part)
         end for
         model.facts = facts.Join(" · ")
-        if item.on.sum <> invalid then model.overview = util.text(item.on.sum.overview)
+        model.overview = stationAbout(item.on.p, item.on.sum)
     end if
     following = []
     if panel.schedule <> invalid
