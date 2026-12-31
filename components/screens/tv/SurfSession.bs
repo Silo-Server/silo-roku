@@ -1,0 +1,1467 @@
+import "pkg:/components/theme/helpers.bs"
+import "pkg:/components/tv/lastChannel.bs"
+import "pkg:/components/tv/streamStop.bs"
+import "pkg:/source/nav/client.bs"
+import "pkg:/source/platform/client.bs"
+import "pkg:/source/playback/preferences.bs"
+import "pkg:/source/platform/topics.bs"
+import "pkg:/source/tv/guide.bs"
+import "pkg:/source/tv/live.bs"
+import "pkg:/source/tv/mark.bs"
+import "pkg:/source/tv/onNow.bs"
+import "pkg:/source/tv/player.bs"
+
+' The live player's session on the guide (docs/spec.md section 5.12; the
+' server's docs/tv-api.md, "Live channels"): it starts a channel, keeps it
+' alive, and brings it back after trouble. source/tv/live.bs has the rules:
+' what an answer means, how long to wait, and when to stop trying.
+' SurfKeys.bs has the remote; Surf.bs the way out and the channel list;
+' SurfHevc.bs what a start says of HEVC.
+'
+' m.stream is the player while it is open:
+'   channel      the channel chosen, with its session's id ("" for none)
+'   home         a refused change comes back to this channel: its session was
+'                ready once, or a refusal came back to it before
+'   held         { id, channel, beatAt }: while a new channel starts, the last
+'                home. Its session is kept alive until the new one is ready.
+'   before       the scheduled channel the player opened from, which a refused
+'                change goes back to until a live one was ready. Invalid for none
+'   former       sessions before, which the server ends once Video has come
+'   strayUntil   until then a stream limit can be the scheduled player's
+'   cleared      the streams from before the player opened have stopped. Its own
+'                stops hold up none of its starts
+'   ownUntil     until then a session that ends as replaced was ended by the
+'                viewer's own changes; restarts: how often this channel was
+'                started again for that
+'   starts       starts without an answer yet, counted by generation; out: their
+'                handles
+'   loaded       Video has this session's playlist; shown: and has shown a
+'                picture of it. tail: Video still plays what it buffered of a
+'                session that is over.
+'   seen         this channel has shown a picture
+'   playing      a picture shows, moving or paused; darkAt: since when none
+'   behind       the picture is not at live; wentBack: the viewer paused or
+'                rewound, else Roku fell behind. nearest: the smallest distance
+'                to the playlist's end seen at live, and offset the distance the
+'                server gave for an uneven source, else 0
+'   end          { value, at }: the playlist's end as Roku last moved it
+'   stalledAt    When Roku ran out of video by itself, while it buffers
+'   stalls       { times, ms } of the session. resumed: the viewer's Play may
+'                still buffer
+'   trouble      { kind, tries, notBefore, replaced }, until the server answers
+'                a heartbeat while a picture shows. replaced: a session that was
+'                gone has been asked for again without a wait
+'   paused       the viewer paused; resumePaused: before a picture was there,
+'                which stops as soon as it is
+'   asleep       paused with no session behind the picture (sleptFor: why it
+'                ended, "" while the channel was being brought back). Nothing
+'                is asked or held until the viewer plays again.
+'   final        a refusal that waits until the buffer has played out
+'   failed       it stopped trying, and message says why
+' generation changes with the channel, and when a pause gives a session up,
+' so a late answer is never taken for the current one.
+
+const BANNER_MS = 8000
+' An answer lost on a weak connection is asked for again after this long, well
+' before the time any other request gets, and so often before the player says
+' that something is wrong. Every request here can be repeated: a start keeps its
+' attempt.
+const ANSWER_MS = 4000
+const START_ANSWER_MS = 8000
+const QUIET_LOSSES = 2
+' How long Up and Down go on from a channel that refused to play.
+const REFUSED_MS = 60000
+' How long a change of channel can end a session as replaced: starts that
+' overtake each other do it within seconds. One given up unfinished can take
+' a server its 35 s, and the next heartbeat tells.
+const OVERTAKE_MS = 10000
+' Between two reads of a session that is starting: a second, less the slack
+' of the half-second Timer that checks it, which would make it a second and a
+' half.
+const READ_MS = 900
+const LET_GO_MS = 65000
+' Several starts given up can each arrive late.
+const MAX_RESTARTS = 3
+' The longest step a playlist normally grows by.
+const END_STEP_SECONDS = 10
+' A rebuffer shorter than this says nothing.
+const QUIET_MS = 2000
+
+sub surfWatch(channel as Object)
+    if not surfCanStart() then return
+    if m.top.getScene().callFunc("navLivePlay", m.top.entry.id, channel) then surfStart(channel)
+end sub
+
+' A capability reply can arrive while the Watch Party dialog is open.
+function surfCanStart() as Boolean
+    if m.covered or tvSocketIdentity() = invalid or m.profileKey <> tv.ui.currentKey() then return false
+    gate = tv.ui.storedGate(m.profileKey)
+    if gate <> invalid and not util.isTrue(gate.live)
+        notice(i18n.text("tv.unavailable.title"))
+        return false
+    end if
+    return true
+end function
+
+' callFunc("surfOpen"): a live channel is open here.
+function surfOpen() as Boolean
+    return m.stream <> invalid
+end function
+
+function surfChannel() as Dynamic
+    if m.stream = invalid then return invalid
+    return m.stream.channel
+end function
+
+sub surfStart(channel as Object)
+    unwanted = ""
+    if m.stream = invalid
+        m.liveFence = tvSocketIdentity()
+        if m.liveFence = invalid then return
+        if m.installation = "" then m.installation = knownInstallation()
+        keepListing()
+        ' No automatic speed test runs while the live player is open.
+        m.top.getScene().callFunc("connectionMedia", true)
+        m.black = m.surfLayer.createChild("Rectangle")
+        m.black.setFields({ width: 1920, height: 1080, color: "0x000000FF" })
+        m.liveVideo = m.surfLayer.createChild("Video")
+        agent = CreateObject("roHttpAgent")
+        agent.SetCertificatesFile("common:/certs/ca-bundle.crt")
+        m.liveVideo.setHttpAgent(agent)
+        m.liveVideo.setFields({ width: 1920, height: 1080, enableUI: false, enableTrickPlay: false })
+        m.liveVideo.observeField("state", "onLiveState")
+        m.hud = m.surfLayer.createChild("TvStreamHud")
+        ' From a scheduled channel the button that was pressed there stays.
+        m.stream = { selected: tv.player.stepButton(channel.step), open: tv.player.stepButton(channel.step) <> "", lastButton: "", picking: invalid, held: invalid, before: channel.before, cleared: false, starts: {}, out: [], ownUntil: 0#, captionsRaised: false, gone: "", former: [], strayUntil: 0# }
+        ' The scheduled player left while its own start was out: that stream
+        ' still counts until it is stopped.
+        if util.isTrue(channel.unfinished) then m.stream.strayUntil = tv.time.wallMs() + OVERTAKE_MS
+        if m.liveBitrate <> invalid then m.limitBefore = m.liveBitrate
+        m.liveBitrate = invalid
+        readSkips()
+        tuneStream(channel)
+        m.liveTimer.control = "start"
+        platform.subscribe(m.top.owner + ":live", [platform.topic.NETWORK, platform.topic.TV_SESSION_ENDED, platform.topic.HDMI], "onLivePlatform")
+    else if m.stream.channel.id <> channel.id or m.stream.failed or m.stream.asleep
+        unwanted = changeStream(channel)
+    end if
+    s = m.stream
+    ' Only a refusal of this choice makes Up count from anywhere but it.
+    s.refused = invalid
+    cancelStep()
+    ' A press on a channel button leaves the selection there, for the next.
+    if not util.contains(["channelDown", "channelUp"], util.text(s.selected)) then s.selected = "channels"
+    s.show = true
+    s.hideAt = tv.time.wallMs() + SHOWN_MS
+    m.hud.setFocus(true)
+    releasePictures()
+    showLiveHud()
+    onLiveTimer()
+    ' The server ends an unfinished start for the one just sent. One that
+    ' does not know it is ours to end keeps no stream either way.
+    if unwanted <> "" then stopGrant(unwanted)
+end sub
+
+' How far the profile's Skip back and Skip forward go.
+sub readSkips()
+    handle = api.newHandle(m.top.owner)
+    handle.observeField("status", "onSkips")
+    api.send(playback.preferences.request(), handle)
+end sub
+
+sub onSkips(event as Object)
+    result = api.resultOf(event.getRoSGNode())
+    if not result.ok or not tvIdentityCurrent(m.liveFence) then return
+    m.skips = playback.preferences.parse(result.body)
+    showLiveHud()
+end sub
+
+' Everything the player knows of one channel starts over with it.
+sub tuneStream(channel as Object)
+    ' An attempt stands until its answer: out, or lost on the way.
+    if util.isObject(m.stream.attempt) then ownChange(LET_GO_MS)
+    ownChange(OVERTAKE_MS)
+    releaseGone(m.stream)
+    releaseFormer(m.stream)
+    lastChannelShown("")
+    endPick()
+    m.stream.Append({
+        channel: channel,
+        generation: CreateObject("roDeviceInfo").GetRandomUUID(),
+        id: "",
+        attempt: invalid,
+        form: { asked: false, given: false, hevc: false, takes: {}, pictured: false, leftOut: false, doubt: false },
+        askedAt: invalid,
+        startAt: invalid,
+        limitAsked: false,
+        hevcFails: 0,
+        missedAt: 0#,
+        openedAt: invalid,
+        lost: 0,
+        due: 0#,
+        beatAt: 0#,
+        ' The server has said since the last load that the session goes on.
+        lives: false,
+        shift: false,
+        window: 0,
+        waiting: false,
+        trouble: invalid,
+        returning: false,
+        restarts: 0,
+        home: false,
+        asleep: false,
+        sleptFor: "",
+        final: invalid,
+        failed: false,
+        message: invalid,
+        loaded: false,
+        loadedAt: 0#,
+        shown: false,
+        tail: false,
+        seen: false,
+        playing: false,
+        paused: false,
+        ' Where a pause stands (pauseAt), and whether the next load is to
+        ' start at the oldest moment (playEarliest).
+        pausedAt: invalid,
+        earliest: false,
+        resumePaused: false,
+        moving: false,
+        resumed: false,
+        stalledAt: invalid,
+        stalls: { times: 0, ms: 0# },
+        darkAt: tv.time.wallMs(),
+        behind: false,
+        wentBack: false,
+        offset: 0,
+        nearest: invalid,
+        end: invalid,
+        rewindFrom: invalid,
+        seek: invalid,
+        rewind: invalid,
+        item: itemOnPage(channel.id),
+        drawn: "",
+        readAt: 0#
+    })
+    readProgram()
+end sub
+
+' For ms from now, a session that ends as replaced is this player's doing.
+sub ownChange(ms as Integer)
+    ends = tv.time.wallMs() + ms
+    if ends > m.stream.ownUntil then m.stream.ownUntil = ends
+end sub
+
+' Another channel, or the same one again after it failed. The new start is
+' sent at once. Gives the session that nothing holds any more, "" for none:
+' every other one is held, replaced by the new start, or already over.
+function changeStream(channel as Object) as String
+    s = m.stream
+    held = s.held
+    resume = ""
+    stalls = invalid
+    form = invalid
+    unwanted = ""
+    back = false
+    if s.channel.id <> channel.id
+        if s.home and not s.failed
+            endStall()
+            held = { id: s.id, channel: s.channel, beatAt: s.beatAt, stalls: s.stalls, form: s.form }
+        else
+            unwanted = s.id
+            if unwanted <> "" then ownChange(LET_GO_MS)
+            if held <> invalid and held.channel.id = channel.id
+                back = true
+                resume = held.id
+                stalls = held.stalls
+                form = held.form
+                held = invalid
+            end if
+        end if
+    end if
+    m.liveRequest = invalid
+    tuneStream(channel)
+    s.id = resume
+    if stalls <> invalid then s.stalls = stalls
+    if form <> invalid
+        s.form = form
+        s.form.leftOut = false
+    end if
+    s.home = back
+    s.returning = resume <> ""
+    s.held = held
+    s.banner = invalid
+    m.liveVideo.control = "stop"
+    return unwanted
+end function
+
+sub surfStop()
+    if m.stream = invalid then return
+    s = m.stream
+    lastChannelShown("")
+    cancelStep()
+    platform.unsubscribe(m.top.owner + ":live")
+    m.stream = invalid
+    m.liveRequest = invalid
+    m.liveTimer.control = "stop"
+    m.seekTimer.control = "stop"
+    if m.drawer <> invalid
+        m.drawer.callFunc("closeDrawer")
+        m.surfLayer.removeChild(m.drawer)
+        m.drawer = invalid
+    end if
+    m.liveVideo.unobserveField("state")
+    m.liveVideo.control = "stop"
+    for each node in [m.hud, m.liveVideo, m.black]
+        m.surfLayer.removeChild(node)
+    end for
+    m.liveVideo = invalid
+    m.hud = invalid
+    m.black = invalid
+    if s.held <> invalid and s.held.id <> "" then stopGrant(s.held.id)
+    if s.id <> "" then stopGrant(s.id)
+    releaseFormer(s)
+    releaseGone(s)
+    for each start in s.out
+        if start.status = ""
+            streamStopAwait(start.requestId, tv.time.wallMs())
+            api.dropUnsent(start.requestId)
+        end if
+    end for
+    m.top.getScene().callFunc("connectionMedia", false)
+    m.zone = ZONE_GRID
+end sub
+
+' Whatever this device plays next after the player waits for the stop
+' (streamStop.bs).
+' The sessions that the server ends only once Video has come for the one after
+' them, which it will not now.
+sub releaseFormer(s as Object)
+    for each id in s.former
+        stopGrant(id)
+    end for
+    s.former = []
+end sub
+
+sub stopGrant(id as String)
+    request = tv.live.session(id, "stop")
+    request.fence = m.liveFence
+    api.send(request, streamStopHandle(tv.time.wallMs()))
+end sub
+
+' ---- Requests
+
+' One request of the current channel counts at a time. One given up may still
+' be answered, which matters for a start: its answer brings a session.
+sub liveSend(request as Object, operation as String)
+    m.liveRequest = liveHandle(request, operation)
+end sub
+
+function liveHandle(request as Object, operation as String) as Object
+    s = m.stream
+    handle = api.newHandle(m.top.owner)
+    handle.addFields({ operation: operation, generation: s.generation })
+    if operation = "start"
+        handle.addFields({ attempt: s.attempt.id, repeated: false })
+        m.newestStart = handle
+        count = 0
+        if s.starts.DoesExist(s.generation) then count = s.starts[s.generation]
+        s.starts[s.generation] = count + 1
+        waiting = []
+        for each start in s.out
+            if start.status = "" then waiting.Push(start)
+        end for
+        waiting.Push(handle)
+        s.out = waiting
+    end if
+    handle.observeField("status", "onLiveAnswer")
+    request.timeoutMs = ANSWER_MS
+    if operation = "start" then request.timeoutMs = START_ANSWER_MS
+    request.fence = m.liveFence
+    if operation = "start" then handle.addFields({ request: request })
+    api.send(request, handle)
+    return handle
+end function
+
+' Whether a start of an earlier choice is still out, and may hold a stream.
+function strayStart() as Boolean
+    s = m.stream
+    if tv.time.wallMs() < s.strayUntil then return true
+    others = s.starts.Count()
+    if s.starts.DoesExist(s.generation) then others = others - 1
+    return others > 0
+end function
+
+sub sendStart(now as Double)
+    s = m.stream
+    if s.attempt = invalid
+        ' The stream before may still count (streamStop.bs).
+        if not s.cleared and streamStopWait(now, "onLiveTimer", STREAM_STOP_WAIT_MS, false) <> invalid then return
+        s.cleared = true
+        if not hevcKnown(now) then return
+        takes = hevcTakes()
+        s.form = { asked: takes.Count() > 0, given: takes.Count() > 0, hevc: takes.Count() > 0, takes: takes, pictured: false, leftOut: s.form.leftOut, doubt: false }
+        replaced = s.gone
+        if s.held <> invalid then replaced = s.held.id
+        ' A lost answer is asked for again with the very same request.
+        s.attempt = { id: CreateObject("roDeviceInfo").GetRandomUUID(), replaced: replaced, takes: takes }
+    end if
+    if s.openedAt = invalid then s.openedAt = now
+    liveSend(tv.live.start(s.channel.id, m.installation, m.livePlayer, s.attempt.id, s.attempt.replaced, s.attempt.takes), "start")
+end sub
+
+sub beatHeld(now as Double)
+    held = m.stream.held
+    if held = invalid or held.id = "" or now < held.beatAt then return
+    held.beatAt = now + 15000
+    liveHandle(tv.live.session(held.id, "beat"), "held")
+end sub
+
+sub onLiveAnswer(event as Object)
+    handle = event.getRoSGNode()
+    liveAnswered(handle)
+    if handle.operation = "start" and not startLost(handle) then streamStopAnswered(handle.requestId)
+end sub
+
+' Whether a start got no answer, and may have become a session all the same.
+' When nothing else of this player tells the server to end it, the same start is
+' sent once more: with its attempt it gives that session, which is then stopped.
+function startLost(handle as Object) as Boolean
+    result = api.resultOf(handle)
+    if result.status <> 0 or (util.isObject(result.error) and util.text(result.error.kind) = "cancelled") then return false
+    s = m.stream
+    if handle.repeated or not handle.isSameNode(m.newestStart) then return true
+    if s <> invalid and s.attempt <> invalid and s.attempt.id = handle.attempt then return true
+    again = api.newHandle(m.top.owner)
+    again.addFields({ operation: "start", generation: handle.generation, attempt: handle.attempt, request: handle.request, repeated: true })
+    if s <> invalid
+        s.starts[handle.generation] = 1
+        s.out.Push(again)
+    end if
+    again.observeField("status", "onLiveAnswer")
+    streamStopMoved(handle.requestId, api.send(handle.request, again))
+    return true
+end function
+
+sub liveAnswered(handle as Object)
+    result = api.resultOf(handle)
+    s = m.stream
+    if handle.operation = "start" and s <> invalid then startAnswered(handle)
+    mine = m.liveRequest <> invalid and m.liveRequest.isSameNode(handle)
+    ' One attempt gives one session, whichever of its requests brings it.
+    if not mine and result.ok and handle.operation = "start" and s <> invalid and s.attempt <> invalid then mine = handle.attempt = s.attempt.id
+    if mine then m.liveRequest = invalid
+    if handle.operation = "held"
+        ' Ended meanwhile: going back to its channel is a new start.
+        if s <> invalid and s.generation = handle.generation and s.held <> invalid and (result.status = 410 or result.status = 404) then s.held.id = ""
+        return
+    end if
+    body = result.body
+    if not mine or s = invalid or s.failed
+        if handle.operation <> "start" then return
+        if result.ok and util.isObject(body) and util.text(body.id) <> "" and not inUse(body.id) then stopGrant(body.id)
+        ' It may have ended the session now playing: ask at once.
+        if s <> invalid and s.loaded and s.trouble = invalid then s.due = 0#
+        return
+    end if
+    now = tv.time.wallMs()
+    if result.ok then s.lost = 0
+    if not result.ok
+        liveRefused(handle.operation, result, now)
+    else if handle.operation = "installation"
+        m.installation = util.text(body.installation_id)
+        keepInstallation()
+        if m.installation = "" then liveFailed(tv.live.failed()) else onLiveTimer()
+    else if not util.isObject(body) or util.text(body.id) = "" or body.channel_id <> s.channel.id
+        liveFailed(tv.live.failed())
+    else
+        liveSession(body, now)
+    end if
+end sub
+
+' The server's installation ID, for the next live player of this session: it
+' changes only when the server says so (installation_changed).
+sub keepInstallation()
+    if not m.global.hasField("tvInstallation") then m.global.addFields({ tvInstallation: {} })
+    m.global.tvInstallation = { key: m.profileKey, id: m.installation }
+end sub
+
+function knownInstallation() as String
+    if not m.global.hasField("tvInstallation") or m.global.tvInstallation.key <> m.profileKey then return ""
+    return util.text(m.global.tvInstallation.id)
+end function
+
+sub startAnswered(handle as Object)
+    starts = m.stream.starts
+    if not starts.DoesExist(handle.generation) then return
+    starts[handle.generation] = starts[handle.generation] - 1
+    if starts[handle.generation] = 0 then starts.Delete(handle.generation)
+end sub
+
+' Whether the session is the one on screen, or held for a refused change.
+function inUse(id as String) as Boolean
+    s = m.stream
+    if s = invalid then return false
+    return s.id = id or (s.held <> invalid and s.held.id = id)
+end function
+
+' ---- What an answer means
+
+' The session as the server has it now.
+sub liveSession(body as Object, now as Double)
+    s = m.stream
+    if s.id <> body.id
+        s.stalls = { times: 0, ms: 0# }
+        s.beatAt = 0#
+    end if
+    s.id = body.id
+    s.attempt = invalid
+    if body.state = "ended"
+        s.id = ""
+        liveEnded(body, now)
+        return
+    end if
+    s.window = 0
+    if util.isNumber(body.timeshift_window_seconds) then s.window = Int(body.timeshift_window_seconds)
+    s.shift = s.window > 0
+    s.due = now + READ_MS
+    s.waiting = body.state = "reconnecting"
+    hevcGiven(body)
+    if body.state <> "ready"
+        s.lives = true
+        ' Nor is this Roku's doing.
+        s.form.doubt = false
+        ' Starting, or the source is being dialled again. Read on; what is
+        ' buffered goes on playing.
+        if not s.playing then s.show = true
+        showLiveHud()
+        return
+    end if
+    s.openedAt = invalid
+    s.returning = false
+    s.home = true
+    ' The server ends it once Video comes for the new one, not before.
+    if s.held <> invalid and s.held.id <> "" then s.former.Push(s.held.id)
+    if s.gone <> "" then s.former.Push(s.gone)
+    s.held = invalid
+    s.before = invalid
+    s.gone = ""
+    if hevcInDoubt() then return
+    ' The screen can have changed since its start was sent.
+    if not s.loaded and hevcRefit() then return
+    beat = 15
+    if util.isNumber(body.heartbeat_interval_seconds) and body.heartbeat_interval_seconds > 0 then beat = body.heartbeat_interval_seconds
+    s.due = now + beat * 1000
+    s.beatAt = s.due
+    if s.loaded
+        if s.playing then s.trouble = invalid
+        showLiveHud()
+    else if s.tail
+        ' Video takes new content only once it has stopped: the old picture
+        ' stops here, and the next read loads the new session.
+        reloadLive()
+    else
+        loadLive(body, now)
+    end if
+end sub
+
+sub loadLive(body as Object, now as Double)
+    s = m.stream
+    target = tv.live.master(m.baseUrl, body.master_url)
+    if target = ""
+        liveFailed(tv.live.failed())
+        return
+    end if
+    content = CreateObject("roSGNode", "ContentNode")
+    ' Roku otherwise starts at the oldest segment of a rolling playlist.
+    ' PlayStart beyond the window selects the native safe live point. An
+    ' uneven source needs more room: PlayStart hides the playlist's own
+    ' EXT-X-START (AG-153), so the session names the same distance, and a
+    ' negative PlayStart is counted back from live.
+    playStart = 86400
+    s.offset = 0
+    if util.isNumber(body.live_offset_seconds) and body.live_offset_seconds > 0
+        s.offset = Int(body.live_offset_seconds)
+        playStart = -s.offset
+    end if
+    ' After a pause longer than the window: the oldest segment is meant.
+    if s.earliest then playStart = 0
+    content.setFields({ url: target, streamFormat: "hls", live: true, playStart: playStart, title: s.channel.name })
+    s.rewindFrom = invalid
+    s.nearest = invalid
+    s.end = invalid
+    s.seek = invalid
+    s.behind = s.earliest
+    s.wentBack = s.earliest
+    s.earliest = false
+    hevcLoaded()
+    s.loaded = true
+    s.lives = false
+    s.shown = false
+    s.loadedAt = now
+    m.liveVideo.content = content
+    m.liveVideo.control = "play"
+end sub
+
+sub liveRefused(operation as String, result as Object, now as Double)
+    s = m.stream
+    if result.status = 0 and util.isObject(result.error) and util.text(result.error.kind) = "timeout" and s.lost < QUIET_LOSSES
+        s.lost = s.lost + 1
+        s.due = now
+        onLiveTimer()
+        return
+    end if
+    if result.status = 0 or result.status >= 500 then s.missedAt = now
+    ' The server is away, or the session is: that explains the failure.
+    s.form.doubt = false
+    if tv.api.failureOf(result) = "disabled"
+        turnedOff()
+        return
+    end if
+    if operation = "start" and result.status = 422 and s.form.asked and util.isObject(result.error) and util.text(result.error.problemType) = "validation_failed"
+        ' A server older than its capability answer, as during an upgrade, does
+        ' not know what a start says of HEVC. It gives H.264 without.
+        s.form.leftOut = true
+        s.attempt = invalid
+        s.due = 0#
+        onLiveTimer()
+        return
+    end if
+    if operation <> "start" and (result.status = 410 or result.status = 404)
+        if operation = "beat" and result.status = 410
+            ' Only the read says why it ended.
+            liveSend(tv.live.session(s.id, "read"), "read")
+        else
+            s.id = ""
+            liveEnded({ end_reason: "expired" }, now)
+        end if
+        return
+    end if
+    problem = ""
+    if util.isObject(result.error) then problem = util.text(result.error.problemType)
+    ' No answer, or a proxy's: the same start is asked for again. Any answer
+    ' of the server ends it.
+    if result.status > 0 and (result.status < 500 or problem <> "") then s.attempt = invalid
+    if problem = "installation_changed"
+        m.installation = ""
+        keepInstallation()
+    end if
+    liveRefusal(tv.live.refusal(result), operation = "start", now)
+end sub
+
+' A start the server refused, at once or after it had answered "starting",
+' or a request that got no answer.
+sub liveRefusal(refusal as Object, starting as Boolean, now as Double)
+    s = m.stream
+    if refusal.kind = tv.live.KIND_LIMIT and not util.isTrue(refusal.tooSlow) and strayStart()
+        ' A server that finishes a start before it reads the next one: the
+        ' stream may be the one this player let go, and is released when its
+        ' answer comes.
+        s.due = now + READ_MS
+    else if starting and refusal.kind <> tv.live.KIND_CONNECTION and goBack(refusal, now)
+        return
+    else if refusal.retry
+        liveTrouble(refusal, now)
+    else
+        liveFailed(refusal)
+    end if
+end sub
+
+sub liveEnded(body as Object, now as Double)
+    s = m.stream
+    endStall()
+    s.attempt = invalid
+    s.waiting = false
+    reason = util.text(body.end_reason)
+    if s.earliest
+        ' The session a long pause goes on in is over too: the next one starts
+        ' at live, as after Play without a session (wakeLive).
+        s.earliest = false
+        s.banner = invalid
+        if tv.live.ending(reason).retry then s.banner = { title: i18n.text("tv.live.pausedTooLong"), body: "", until: now + BANNER_MS }
+    end if
+    if util.isObject(body.refusal)
+        liveRefusal(tv.live.refusal({ status: 409, error: { problemType: body.refusal.type, code: body.refusal.code, retryAfterSeconds: body.refusal.retry_after_seconds } }), true, now)
+        return
+    end if
+    ending = tv.live.ending(reason)
+    again = s.returning
+    if reason = "replaced" and (again or (now < s.ownUntil and s.restarts < MAX_RESTARTS))
+        ' This player's own doing: the refused change it comes back from, a
+        ' start that reached the server late, or one the viewer took back.
+        if not again then s.restarts = s.restarts + 1
+        again = not s.seen
+        ending = tv.live.ending("expired")
+    end if
+    if reason = "source_changed" then loadLists(false)
+    if again and ending.retry
+        s.returning = false
+        if s.loaded
+            ' Video still waits for a picture of the session that ended.
+            s.loaded = false
+            m.liveVideo.control = "stop"
+        end if
+        s.due = 0#
+        onLiveTimer()
+        return
+    end if
+    ' The picture stays while the viewer may watch it. Without access it does
+    ' not, paused or not, and Play has nothing to start.
+    if s.paused and not tv.live.isDenied(reason)
+        sleepLive(reason)
+        return
+    end if
+    if not s.seen and goBack(ending, now) then return
+    if ending.retry
+        ' What is buffered plays on while the new session starts. A picture
+        ' that has already stopped ends here, before Video gets new content.
+        s.tail = s.playing
+        s.loaded = false
+        if not s.playing then m.liveVideo.control = "stop"
+        liveTrouble(ending, now)
+        if not s.trouble.replaced
+            ' The waits are for a server that does not answer. This one just
+            ' did: the new session is asked for at once, and only one that
+            ' ends as well waits.
+            s.trouble.replaced = true
+            s.trouble.tries = 0
+            s.due = s.trouble.notBefore
+            onLiveTimer()
+        end if
+    else
+        liveFailed(ending)
+    end if
+end sub
+
+' Whether the channel is being brought back: Video has nothing of a running
+' session, no picture of it yet, or none for so long that the panel says so.
+function bringingBack() as Boolean
+    s = m.stream
+    if not s.loaded then return true
+    if s.playing then return false
+    return not s.shown or liveCoverKey(tv.time.wallMs()) = "reconnecting"
+end function
+
+' The viewer paused, and no session is worth keeping for it. Nothing the
+' viewer paused plays again by itself: the picture stays as it is, what is on
+' its way is released, and nothing is asked until Play (wakeLive).
+sub sleepLive(reason as String)
+    s = m.stream
+    endStall()
+    if s.id <> "" then stopGrant(s.id)
+    releaseGone(s)
+    releaseFormer(s)
+    if s.attempt <> invalid then ownChange(LET_GO_MS)
+    m.liveRequest = invalid
+    s.Append({
+        generation: CreateObject("roDeviceInfo").GetRandomUUID(),
+        id: "",
+        attempt: invalid,
+        askedAt: invalid,
+        startAt: invalid,
+        limitAsked: false,
+        hevcFails: 0,
+        missedAt: 0#,
+        openedAt: invalid,
+        trouble: invalid,
+        final: invalid,
+        waiting: false,
+        loaded: false,
+        tail: false,
+        seek: invalid,
+        paused: true,
+        behind: true,
+        asleep: true,
+        sleptFor: reason
+    })
+    endPick()
+    openLiveControls()
+    showLiveHud()
+end sub
+
+' A refused change goes back to the channel before it. False when there is
+' none.
+function goBack(why as Object, now as Double) as Boolean
+    s = m.stream
+    if s.held <> invalid
+        returnToHeld(why, now)
+    else if s.before <> invalid
+        returnToScheduled(why, now)
+    else
+        return false
+    end if
+    return true
+end function
+
+' { title, body } of the card that names the channel asked for and says why
+' it did not come.
+function switchFailed(asked as Object, why as Object) as Object
+    ' The body of a refusal that is tried again promises that it will be.
+    reason = why.body
+    if why.retry then reason = why.title
+    return { title: i18n.text("tv.live.switchFailed", { channel: asked.name }), body: i18n.text(reason) }
+end function
+
+' The scheduled channel plays in its own player again, which says why and
+' counts its next step from the refused one (PlayerChannel.bs).
+sub returnToScheduled(why as Object, now as Double)
+    s = m.stream
+    refused = switchFailed(s.channel, why)
+    refused.Append({ channel: tv.player.handed(s.channel, 0), until: now + REFUSED_MS, more: 0 })
+    if s.zap <> invalid then refused.more = m.walk.steps
+    back = tv.player.handed(s.before, tv.player.buttonStep(s.selected))
+    back.refused = refused
+    surfStop()
+    nav.push(nav.route.PLAYER, tv.player.params(back))
+end sub
+
+' The channel that had the picture comes back.
+sub returnToHeld(why as Object, now as Double)
+    s = m.stream
+    held = s.held
+    asked = s.channel
+    if s.id <> "" then stopGrant(s.id)
+    m.liveRequest = invalid
+    tuneStream(held.channel)
+    s.held = invalid
+    s.id = held.id
+    s.stalls = held.stalls
+    s.form = held.form
+    s.home = true
+    s.returning = true
+    s.refused = { channel: asked, until: now + REFUSED_MS }
+    s.banner = switchFailed(asked, why)
+    s.banner.until = now + BANNER_MS
+    s.show = true
+    s.hideAt = now + SHOWN_MS
+    m.top.ready = true
+    tvSay(s.banner.title + ". " + s.banner.body)
+    showLiveHud()
+    onLiveTimer()
+end sub
+
+' Tries again after the ladder's next wait, and never before the time the
+' server asked for, whatever else fails until then.
+sub liveTrouble(cause as Object, now as Double)
+    s = m.stream
+    if s.trouble = invalid then s.trouble = { kind: cause.kind, tries: 0, notBefore: 0#, replaced: false }
+    s.trouble.kind = cause.kind
+    asked = now + cause.waitSeconds * 1000#
+    if asked > s.trouble.notBefore then s.trouble.notBefore = asked
+    s.due = now + tv.live.retryDelayMs(s.trouble.tries)
+    if s.due < s.trouble.notBefore then s.due = s.trouble.notBefore
+    s.trouble.tries = s.trouble.tries + 1
+    ' A start that gets no answer is not a slow channel.
+    s.openedAt = invalid
+    if not s.playing then m.top.ready = true
+    showLiveHud()
+end sub
+
+sub liveFailed(message as Object)
+    s = m.stream
+    if s.tail and s.playing
+        s.final = message
+        return
+    end if
+    endStall()
+    if s.id <> "" then stopGrant(s.id)
+    if s.held <> invalid and s.held.id <> "" then stopGrant(s.held.id)
+    releaseGone(s)
+    releaseFormer(s)
+    s.id = ""
+    s.held = invalid
+    s.attempt = invalid
+    s.failed = true
+    s.message = message
+    s.loaded = false
+    s.tail = false
+    s.playing = false
+    ' Its buttons come by themselves, in the middle of going through the
+    ' channels, which then goes on.
+    endPick()
+    s.show = true
+    s.open = false
+    s.selected = "retry"
+    m.top.ready = true
+    m.liveVideo.control = "stop"
+    showLiveHud()
+end sub
+
+' ---- The clock
+
+sub onLiveTimer()
+    s = m.stream
+    if s = invalid then return
+    now = tv.time.wallMs()
+    followEdge()
+    if s.banner <> invalid and now >= s.banner.until
+        s.banner = invalid
+        showLiveHud()
+    end if
+    if s.show and s.playing and not s.paused and now >= s.hideAt and s.zap = invalid and s.seek = invalid and s.picking = invalid and m.drawer = invalid and not CreateObject("roDeviceInfo").IsAudioGuideEnabled()
+        hideLiveControls()
+        showLiveHud()
+    else if s.show and m.drawer = invalid
+        ' The clock moves the program, the bar and the time behind live.
+        readProgram()
+        if hudClock() <> s.drawn then showLiveHud()
+    end if
+    ' A step that waits for a connection.
+    if s.zap <> invalid and m.walk.failed then walkAim()
+    if s.failed or s.asleep or s.final <> invalid then return
+    lastChannelSave()
+    readLiveListing(now)
+    if not s.playing and liveDark(now) then return
+    ' A pause can have given the session up just now.
+    if s.asleep or s.failed then return
+    beatHeld(now)
+    if m.liveRequest <> invalid or now < s.due then return
+    if s.id = "" and s.attempt = invalid then hevcAsk(now)
+    if m.installation = ""
+        liveSend({ path: "/api/v2/playback/capabilities", auth: "profile", lane: "playback" }, "installation")
+    else if s.id = ""
+        sendStart(now)
+    else if (s.loaded and (not s.waiting or now >= s.beatAt)) or (s.lives and s.beatAt > 0 and now >= s.beatAt)
+        ' A read keeps no session alive, also while nothing is loaded.
+        s.beatAt = now + 15000
+        liveSend(tv.live.session(s.id, "beat", s.paused, stallReport(now)), "beat")
+    else
+        liveSend(tv.live.session(s.id, "read"), "read")
+    end if
+end sub
+
+' No picture: gives up after ten minutes, starts a channel over that never
+' became ready, and loads a stream again that Roku only buffers. True when
+' it gave up, or left for the scheduled channel before.
+function liveDark(now as Double) as Boolean
+    s = m.stream
+    if now - s.darkAt >= tv.live.GIVE_UP_MS
+        kind = tv.live.KIND_CHANNEL
+        if s.trouble <> invalid then kind = s.trouble.kind
+        liveFailed(tv.live.gaveUp(kind))
+        return true
+    end if
+    if s.openedAt <> invalid and s.id <> "" and now - s.openedAt >= tv.live.START_LIMIT_MS
+        stopGrant(s.id)
+        s.id = ""
+        ' A read of it that is still out would find it stopped.
+        m.liveRequest = invalid
+        liveRefusal(tv.live.ending("upstream_lost"), true, now)
+        return m.stream = invalid
+    else if s.loaded and not s.waiting and now - s.loadedAt >= tv.live.STALL_MS and now - s.darkAt >= tv.live.STALL_MS
+        if not hevcFailed() then playerFailed(now)
+    else if liveCoverKey(now) <> s.coverKey
+        showLiveHud()
+    end if
+    return false
+end function
+
+' Live channels were withdrawn from the profile, and scheduled ones stay: the
+' player closes, and the guide is there. Without either the page itself goes
+' (shellApplyTv).
+sub onLiveGate()
+    if m.stream = invalid or not tv.ui.available(m.profileKey) or util.isTrue(tv.ui.storedGate(m.profileKey).live) then return
+    dropSheet()
+    closeLive()
+end sub
+
+' The events socket says that a session of the profile is over. It is the
+' heartbeat's 410, only sooner. What an unfinished start was refused for only
+' the session itself says.
+sub liveEndedThere(id as String, reason as String)
+    s = m.stream
+    if id = "" or s.failed or s.final <> invalid or not tvIdentityCurrent(m.liveFence) then return
+    if s.held <> invalid and s.held.id = id then s.held.id = ""
+    if s.id <> id then return
+    m.liveRequest = invalid
+    if s.loaded and reason <> ""
+        s.id = ""
+        liveEnded({ end_reason: reason }, tv.time.wallMs())
+    else
+        liveSend(tv.live.session(id, "read"), "read")
+    end if
+end sub
+
+' The network is back: the next try is now, not at the end of its wait,
+' unless the server asked for that wait.
+sub onLivePlatform(event as Object)
+    s = m.stream
+    if s = invalid then return
+    if event.type = platform.topic.TV_SESSION_ENDED
+        liveEndedThere(util.text(event.sessionId), util.text(event.reason))
+        return
+    end if
+    if event.type = platform.topic.HDMI then hevcScreenChanged()
+    if event.type <> platform.topic.NETWORK or not util.isTrue(event.up) then return
+    m.walk.readAfter = 0#
+    if s.zap <> invalid then walkAim()
+    s.missedAt = tv.time.wallMs()
+    if s.failed or s.asleep or (s.trouble = invalid and m.liveRequest = invalid) then return
+    s.due = 0#
+    if s.trouble <> invalid
+        s.trouble.tries = 0
+        s.due = s.trouble.notBefore
+    end if
+    ' What is still out was sent into the outage. A start asked for again
+    ' with the same attempt gives the same session, so neither is lost.
+    m.liveRequest = invalid
+    onLiveTimer()
+end sub
+
+' The event connection is back, so the server is: the wait for the next try
+' ends here. The tries still count, so a connection that comes and goes gives
+' one each time and the waits after it stay as long as they were.
+sub liveServerBack()
+    s = m.stream
+    if s = invalid or s.trouble = invalid or m.liveRequest <> invalid then return
+    s.due = s.trouble.notBefore
+    onLiveTimer()
+end sub
+
+' ---- The picture
+
+' Roku could not go on: the session is read before anything is loaded again.
+sub playerFailed(now as Double)
+    s = m.stream
+    if s.paused
+        sleepLive("")
+        return
+    end if
+    endStall()
+    s.loaded = false
+    m.liveVideo.control = "stop"
+    liveTrouble(tv.live.message(tv.live.KIND_PLAYER, "tv.live.reconnecting", "", true), now)
+end sub
+
+sub onLiveState()
+    s = m.stream
+    if s = invalid then return
+    now = tv.time.wallMs()
+    state = m.liveVideo.state
+    if s.asleep
+        ' Paused while it buffered: Roku may still go on by itself.
+        if state = "playing" then m.liveVideo.control = "pause"
+        return
+    end if
+    if not (s.loaded or s.tail) then return
+    if state = "playing"
+        endStall()
+        m.top.ready = true
+        if s.resumePaused then m.liveVideo.control = "pause"
+        livePlayed(s.channel)
+        if not s.playing
+            lastChannelShown(s.channel.id)
+            s.hideAt = now + SHOWN_MS
+        end if
+        if not s.seen then walkKnow(s.channel.id)
+        s.playing = true
+        s.paused = s.resumePaused
+        s.resumePaused = false
+        s.seen = true
+        s.shown = true
+        s.former = []
+        if s.loaded then hevcPictured()
+        s.moving = false
+        s.resumed = false
+        if s.seek <> invalid and s.seek.sent then s.seek = invalid
+    else if state = "paused"
+        s.playing = true
+        if s.pausedAt = invalid then s.pausedAt = pauseAt(m.liveVideo.position)
+        s.paused = true
+        s.behind = true
+        s.wentBack = true
+        openLiveControls()
+        if not s.loaded
+            sleepLive("")
+            return
+        end if
+    else if state = "buffering" or state = "error" or state = "finished"
+        if state = "buffering" then beginStall(now)
+        pictureGone(now)
+        if s.final <> invalid
+            liveFailed(s.final)
+            return
+        end if
+        if state <> "buffering"
+            s.tail = false
+            if s.loaded
+                if not hevcFailed() then playerFailed(now)
+                return
+            end if
+            m.liveVideo.control = "stop"
+        end if
+    end if
+    showLiveHud()
+end sub
+
+' ---- A stall
+
+' Roku buffers. It is a stall when a picture was playing and the viewer asked
+' for nothing.
+sub beginStall(now as Double)
+    s = m.stream
+    if not s.loaded or not s.playing or s.paused or s.moving or s.resumed or s.seek <> invalid then return
+    s.stalledAt = now
+end sub
+
+sub endStall()
+    s = m.stream
+    if s.stalledAt = invalid then return
+    s.stalls = tv.live.withStall(s.stalls, tv.time.wallMs() - s.stalledAt)
+    s.stalledAt = invalid
+end sub
+
+' The session's stalls for a heartbeat, the one going on included. Invalid
+' for a server that does not take them.
+function stallReport(now as Double) as Dynamic
+    gate = tv.ui.storedGate(m.profileKey)
+    if gate = invalid or not util.isTrue(gate.stallReports) then return invalid
+    s = m.stream
+    if s.stalledAt = invalid then return s.stalls
+    return tv.live.withStall(s.stalls, now - s.stalledAt)
+end function
+
+sub pictureGone(now as Double)
+    s = m.stream
+    if s.playing then s.darkAt = now
+    s.playing = false
+    lastChannelShown("")
+end sub
+
+' How far behind the playlist's end the channel is played live: the distance
+' the server gave for an uneven source, else the nearest Roku has played.
+' Invalid while that is not known.
+function liveDistance() as Dynamic
+    if m.stream.offset > 0 then return m.stream.offset
+    return m.stream.nearest
+end function
+
+' How far live has moved on since Roku last read the playlist, in seconds. An
+' end that is late by one step of the playlist is not behind.
+function liveAhead() as Integer
+    s = m.stream
+    if s.end = invalid or s.end.value <> m.liveVideo.duration then return 0
+    ahead = Int((tv.time.wallMs() - s.end.at) / 1000)
+    if ahead <= END_STEP_SECONDS or ahead <= s.offset then return 0
+    return ahead
+end function
+
+' Whether the picture is at live. The playlist of an uneven source grows in
+' bursts, and between two of them its end comes nearer by itself. So nothing
+' measured here ends a rewind there: Fast Forward does (onLiveSeek), or a
+' new load. Video can still report the old position while a rewind is
+' pending, and a wrong one after a load.
+sub followEdge()
+    s = m.stream
+    if s.end = invalid or s.end.value <> m.liveVideo.duration then s.end = { value: m.liveVideo.duration, at: tv.time.wallMs() }
+    if not s.playing or s.paused or not s.shift or m.liveVideo.duration <= 0 then return
+    position = m.liveVideo.position
+    delay = m.liveVideo.duration - position
+    if position = s.rewindFrom or position < 0 or delay < 0 then return
+    s.rewindFrom = invalid
+    if s.seek <> invalid and s.seek.sent then s.seek = invalid
+    behind = s.behind
+    slack = tv.player.BEHIND_LIVE_SECONDS + 5
+    if s.nearest = invalid and not s.wentBack
+        ' The first position after a load, or after Fast Forward to the end.
+        ' An uneven channel was told where to start: one far from there is
+        ' wrong, or Roku started elsewhere, and the next one is looked at the
+        ' same way. So is one that Fast Forward has yet to move.
+        behind = (s.offset > 0 or s.behind) and delay > s.offset + slack
+        if not behind
+            s.nearest = delay
+            if s.offset > 0 and delay > s.offset then s.nearest = s.offset
+        end if
+    else if not behind
+        behind = delay > liveDistance() + slack
+        if delay < s.nearest then s.nearest = delay
+    else if liveAhead() = 0 and (delay = 0 or (s.nearest <> invalid and delay <= s.nearest and not (s.offset > 0 and s.wentBack)))
+        behind = false
+        s.wentBack = false
+    end if
+    if behind = s.behind then return
+    s.behind = behind
+    showLiveHud()
+end sub
+
+' ---- The listing
+
+' What the page's cards already say of the channel, or invalid.
+function itemOnPage(id as String) as Dynamic
+    at = tv.onNow.indexOf(m.onItems, id)
+    if at < 0 then return invalid
+    return m.onItems[at]
+end function
+
+' The channel's own item says what is on now. A row of the guide would show
+' several short programs as one.
+sub readLiveListing(now as Double)
+    s = m.stream
+    if now < s.readAt then return
+    s.readAt = now + 30000
+    handle = api.newHandle(m.top.owner)
+    handle.addFields({ station: s.channel.id })
+    handle.observeField("status", "onLiveListing")
+    request = tv.api.onNowChannel(s.channel.id)
+    ' The banner waits for it.
+    request.lane = "interactive"
+    api.send(request, handle)
+end sub
+
+sub onLiveListing(event as Object)
+    handle = event.getRoSGNode()
+    s = m.stream
+    if s = invalid or not tvIdentityCurrent(m.liveFence) then return
+    result = api.resultOf(handle)
+    if not result.ok
+        ' A denial applies to this profile even after a station switch.
+        if tv.api.failureOf(result) = "disabled" then turnedOff()
+        return
+    end if
+    if handle.station <> s.channel.id or result.body.items.Count() = 0 then return
+    s.item = result.body.items[0]
+    readProgram()
+    showLiveHud()
+end sub
+
+' The program on now and the one after it, as the item has them by the clock.
+sub readProgram()
+    s = m.stream
+    s.Append({ program: "", mark: invalid, unlisted: false, range: "", span: invalid, following: "" })
+    if s.item = invalid then return
+    current = tv.onNow.advance(s.item, guideNow())
+    if current.on <> invalid
+        program = current.on.p
+        s.unlisted = util.isTrue(program.unlisted)
+        if s.unlisted
+            s.program = i18n.text("tv.guide.noListings")
+            return
+        end if
+        s.program = util.text(program.title)
+        if current.on.sum <> invalid and util.text(current.on.sum.heading) <> "" then s.program = current.on.sum.heading
+        ' The channel's name stands above it already.
+        if s.program = s.channel.name then s.program = ""
+        ' Never "Live": the player's own mark says that of the picture, and a
+        ' broadcast watched from behind is not live to its viewer.
+        s.mark = tv.mark.of(program, false, m.strings)
+        s.span = { s: program.s, e: program.e }
+        s.range = tv.time.playerRange(m.shown, program.s, program.e, m.clock24, m.strings)
+    end if
+    if current.next <> invalid and current.next.title <> s.channel.name then s.following = i18n.text("tv.player.next", { program: current.next.title })
+end sub
+
+' ---- What shows
+
+' What stands in the picture's place: "" while there is one, or while a rewind
+' looks for it.
+function liveCoverKey(now as Double) as String
+    s = m.stream
+    if s.failed then return "failed"
+    if s.playing or s.asleep then return ""
+    if s.trouble <> invalid
+        if s.trouble.kind = tv.live.KIND_CHANNEL and not s.seen then return "waiting"
+        return "reconnecting"
+    end if
+    if s.waiting then return "reconnecting"
+    if not s.seen then return "tuning"
+    if not s.moving and now - s.darkAt >= QUIET_MS then return "reconnecting"
+    return ""
+end function
+
+function liveCover() as Dynamic
+    s = m.stream
+    s.coverKey = liveCoverKey(tv.time.wallMs())
+    message = invalid
+    shade = 1.0
+    busy = true
+    if s.zap <> invalid and not s.failed
+        ' The presses have gone past the channels whose names are known.
+        if m.walk.target = invalid and (m.walk.failed or util.isTrue(s.zap.settled))
+            message = { title: "tv.player.tuning", body: "" }
+            if m.walk.failed then message.title = "tv.live.reconnecting"
+        else if not s.playing
+            message = { title: "tv.player.tuning", body: "" }
+        end if
+        if s.playing then shade = 0
+    else if s.coverKey = "failed"
+        busy = false
+        message = s.message
+    else if s.coverKey = "tuning"
+        message = { title: "tv.player.tuning", body: "" }
+    else if s.coverKey = "waiting"
+        message = tv.live.ending("upstream_lost")
+    else if s.coverKey = "reconnecting"
+        message = { title: "tv.live.reconnecting", body: "" }
+        ' The last frame of a stream that stopped does not pass for a playing one.
+        if s.shown then shade = 0.6
+    end if
+    if message = invalid then return invalid
+    cover = { title: i18n.text(message.title), body: "", busy: busy, shade: shade }
+    if message.body <> "" then cover.body = i18n.text(message.body)
+    return cover
+end function
+
+sub showLiveHud()
+    s = m.stream
+    if s = invalid then return
+    cover = liveCover()
+    talking = false
+    if cover <> invalid
+        ' The channel's name says enough while it opens.
+        talking = s.covered <> cover.title + cover.body and s.coverKey <> "tuning" and s.zap = invalid
+        if talking then tvSay(cover.title + ". " + cover.body)
+        s.covered = cover.title + cover.body
+    else
+        s.covered = ""
+    end if
+    s.buttons = liveButtons()
+    found = s.selected = "rewind" and liveRewind() <> invalid
+    for each button in s.buttons
+        if s.selected = button.key then found = true
+    end for
+    if not found then s.selected = liveEntry(s.buttons)
+    station = s.channel
+    program = { title: s.program, range: s.range, mark: s.mark, following: s.following, muted: s.unlisted, progress: -1 }
+    if s.zap <> invalid
+        ' The last channel the presses reached whose name is known.
+        if m.walk.shown <> invalid then station = m.walk.shown
+        program = { title: "", range: "", mark: invalid, following: "", muted: false, progress: -1 }
+    end if
+    open = s.failed or s.open
+    bar = invalid
+    if s.open and s.zap = invalid then bar = liveBar()
+    ' The rewind bar stands where the line would.
+    if s.span <> invalid and s.zap = invalid and bar = invalid then program.progress = tv.onNow.through(s.span.s, s.span.e, guideNow())
+    raiseCaptions()
+    lag = ""
+    if s.seek <> invalid and s.seek.sent then lag = seekText()
+    s.drawn = hudClock()
+    m.hud.model = {
+        shown: s.show and m.drawer = invalid,
+        open: open,
+        tile: tv.brand.tile(station, m.baseUrl),
+        accent: tv.brand.accent(station),
+        channel: tv.player.displayName(station),
+        atEdge: s.playing and not s.behind and not s.paused and s.zap = invalid,
+        paused: s.paused and s.zap = invalid,
+        progress: program.progress,
+        range: program.range,
+        title: program.title,
+        mark: program.mark,
+        muted: program.muted,
+        following: program.following,
+        offset: lagText(),
+        bar: bar,
+        spoken: liveSpoken(cover <> invalid and s.coverKey <> "tuning"),
+        lag: lag,
+        stepping: s.zap <> invalid,
+        talking: talking,
+        buttons: s.buttons,
+        selected: s.selected,
+        cover: cover,
+        besideDrawer: m.drawer <> invalid,
+        banner: s.banner
+    }
+end sub
+
+' What the clock changes of the controls, for a look at whether to draw them.
+function hudClock() as String
+    s = m.stream
+    text = s.program + "|" + lagText()
+    if s.span <> invalid then text = text + "|" + Int(1644 * tv.onNow.through(s.span.s, s.span.e, guideNow())).ToStr()
+    if s.open
+        rewind = liveRewind()
+        if rewind <> invalid then text = text + "|" + Int(1716 * rewind.at).ToStr()
+    end if
+    return text
+end function
+
+' The rewind bar, or invalid while there is nothing to go back through.
+function liveBar() as Dynamic
+    s = m.stream
+    rewind = liveRewind()
+    if rewind = invalid then return invalid
+    bar = { at: rewind.at, focused: s.selected = "rewind", picking: s.picking <> invalid, speed: 0, text: "" }
+    if s.picking <> invalid then bar.speed = s.picking.speed
+    if (s.seek <> invalid and not s.seek.sent) or s.picking <> invalid
+        bar.text = tv.live.behindText(rewind.lag, i18n.table())
+        if bar.text = "" then bar.text = i18n.upper(i18n.text("tv.player.live"))
+    end if
+    return bar
+end function
+
+' What the audio guide says of the channel: each one that a step names, then
+' the program once it is known, or the channel alone when it has none. "" while
+' there is nothing to say yet, or a panel says why there is no picture.
+function liveSpoken(covered as Boolean) as String
+    s = m.stream
+    if s.zap <> invalid
+        if m.walk.shown = invalid then return i18n.text("tv.player.tuning")
+        return tv.player.channelLabel(m.walk.shown)
+    end if
+    if covered then return ""
+    label = tv.player.channelLabel(s.channel)
+    if s.span <> invalid and s.program <> "" then return i18n.text("tv.player.nowPlaying", { program: s.program, channel: label })
+    if s.seen then return label
+    return ""
+end function
+
+' Roku draws captions over the app, at a place of its own that the controls
+' need. While they show, the captions go above them, at their own size.
+sub raiseCaptions()
+    s = m.stream
+    raised = s.show and m.drawer = invalid
+    if raised = s.captionsRaised then return
+    s.captionsRaised = raised
+    area = { mode: "fullscreen" }
+    if raised then area = { mode: "override", x: 160, y: 340, width: 1600, height: 290, scaleFonts: "off" }
+    m.liveVideo.captionRenderArea = area
+end sub
+
+' The button the controls open on, as on Apple TV: Pause, or Channels while
+' nothing plays. Never Full Guide, which closes the channel.
+function liveEntry(buttons as Object) as String
+    if buttons[0].key = "retry" then return "retry"
+    if not m.stream.failed and (m.stream.playing or m.stream.asleep) then return "pause"
+    return "channels"
+end function
+
+' Whatever brings the controls back, a key or a stall, they open anew.
+sub hideLiveControls()
+    m.stream.show = false
+    m.stream.open = false
+end sub
+
+' The order of the Apple TV player (docs/spec.md section 5.12). A failed
+' channel has Try again where Pause was. A button that can do nothing now is
+' dimmed and keeps its place, so that the selection stays in a run of presses.
+function liveButtons() as Object
+    s = m.stream
+    buttons = []
+    if s.failed
+        if s.message.again then buttons.Push({ key: "retry", text: i18n.text("common.tryAgain") })
+    else
+        seekable = liveRewind() <> invalid
+        if seekable then buttons.Push({ key: "back", number: m.skips.skipBackSeconds.ToStr(), dim: not s.playing, text: i18n.plural("player.audio.skipBack", m.skips.skipBackSeconds, { seconds: m.skips.skipBackSeconds }) })
+        ' Also while a rewind or a stall buffers: livePause holds from there.
+        button = { key: "pause", icon: "pause", dim: not s.playing and not s.asleep, text: i18n.text("player.audio.pause") }
+        if s.paused then button.Append({ icon: "play", dim: false, text: i18n.text("player.audio.play") })
+        buttons.Push(button)
+        if seekable then buttons.Push({ key: "forward", number: m.skips.skipForwardSeconds.ToStr(), dim: not s.playing or not s.behind, text: i18n.plural("player.audio.skipForward", m.skips.skipForwardSeconds, { seconds: m.skips.skipForwardSeconds }) })
+        if s.behind and (seekable or s.asleep) then buttons.Push({ key: "live", text: i18n.text("tv.player.goLive") })
+    end if
+    if walkCanStep()
+        buttons.Push({ key: "channelDown", text: i18n.text("tv.player.channelDown") })
+        buttons.Push({ key: "channelUp", text: i18n.text("tv.player.channelUp") })
+    end if
+    buttons.Push({ key: "guide", text: i18n.text("tv.guide.guide") })
+    buttons.Push({ key: "channels", text: i18n.text("tv.player.channels") })
+    if hasCaptions() then buttons.Push({ key: "captions", text: i18n.text("options.captions") })
+    buttons.Push({ key: "close", text: i18n.text("player.audio.close") })
+    return buttons
+end function
+
+function hasCaptions() as Boolean
+    tracks = m.liveVideo.availableSubtitleTracks
+    return type(tracks) = "roArray" and tracks.Count() > 0
+end function

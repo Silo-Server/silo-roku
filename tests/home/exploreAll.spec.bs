@@ -22,9 +22,9 @@ namespace tests
             theme.install()
             tests.scene.reset()
             if known = invalid
-                m.global.sectionItemLimit = {}
+                m.global.sectionLimits = {}
             else
-                m.global.sectionItemLimit = { "origin:": known.max }
+                m.global.sectionLimits = { "origin:": { sections: catalog.rowLimit.itemLimit(known.max), included: 0, row: 0, legacy: true } }
             end if
             probe = CreateObject("roSGNode", "HomeScreenProbe")
             probe.entry = { id: "home", route: nav.route.HOME, params: {} }
@@ -45,35 +45,139 @@ namespace tests
 
         @describe("asking for short rows")
 
-        @it("reads the capability first, then asks a server that offers it for 20 cards a row")
+        @it("opens a large profile whose full sections response exceeds the transfer budget")
         sub _()
-            m.home()
-            m.assertInvalid(m.sectionsRead(), "the rows wait for the capability")
-            capability = tests.scene.last(catalog.rowLimit.capabilityRequest().path)
-            m.assertNotInvalid(capability)
-            tests.scene.answer(capability, tests.catalogData.fixture("get_home_capabilities_ok"))
-            read = m.sectionsRead()
-            m.assertEqual(read.request.query.item_limit, 20)
-            m.assertTrue(read.request.map.exploreAll)
-            m.assertEqual(m.global.sectionItemLimit["origin:"], 100)
+            probe = m.home()
+            tests.scene.answer(tests.scene.last(catalog.rowLimit.capabilityRequest().path), tests.catalogData.fixture("get_home_capabilities_ok"))
+            read = tests.scene.last("/api/v2/home/layout")
+            m.assertNotInvalid(read)
+            m.assertInvalid(m.sectionsRead())
+            m.assertEqual([read.request.query.include_items, read.request.query.item_limit], [4, 20])
+            sections = []
+            layout = { sections: [], included_sections: [] }
+            for i = 1 to 80
+                header = { id: "r" + i.ToStr(), title: "Row " + i.ToStr(), section_type: "recently_added", featured: false, is_custom: true, customized: true, item_limit: 20 }
+                layout.sections.Push(header)
+                row = { items: [], total_count: 20 }
+                row.Append(header)
+                for j = 1 to 20
+                    row.items.Push(tests.catalogData.item(20 * (i - 1) + j, { year: 2025, overview: string(900, "a"), backdrop_url: "https://img.example/" + string(180, "b"), logo_url: "https://img.example/" + string(120, "c"), user_state: { played: false, is_favorite: false, in_watchlist: false } }))
+                end for
+                sections.Push(row)
+                if i <= read.request.query.include_items then layout.included_sections.Push(row)
+            end for
+            request = tests.catalogData.sent(read.request)
+            full = api.response.fromTransfer(request, { code: 200, size: Len(FormatJson({ sections: sections })), headers: [] })
+            m.assertEqual(full.error.kind, "too_large")
+            transfer = api.response.fromTransfer(request, { code: 200, body: FormatJson(layout), headers: [] })
+            m.assertTrue(transfer.ok)
+            tests.scene.deliver(read.handle, catalog.map.apply(request, transfer, tests.catalogData.words()), "ok")
+            rows = probe.findNode("rows")
+            list = rows.findNode("list")
+            m.assertEqual(rows.state, "ready")
+            m.assertFalse(probe.findNode("status").visible)
+            m.assertEqual(list.content.getChildCount(), catalog.rows.MAX_ROWS)
+            m.assertEqual(list.content.getChild(0).getChild(0).id, "movie:m1")
+            m.assertInvalid(tests.scene.last("/api/v2/home/sections/r5/items"))
+            list.rowItemFocused = [1, 0]
+            fifth = tests.scene.last("/api/v2/home/sections/r5/items")
+            m.assertEqual([fifth.request.lane, fifth.request.query.item_limit], ["prefetch", 20])
+            tests.scene.answer(fifth, sections[4])
+            m.assertEqual(list.content.getChild(4).getChild(0).id, "movie:m81")
+            m.assertEqual(rows.callFunc("focusKey").row, "r2")
+            list.rowItemFocused = [4, 9]
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last(read.request.path), layout)
+            reloaded = tests.scene.last(fifth.request.path)
+            m.assertEqual(reloaded.request.lane, "interactive")
+            tests.scene.answer(reloaded, sections[4])
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m90")
         end sub
 
-        @it("asks a server without it for whole rows, and remembers that for the session")
+        @it("retries an oversized layout with headers alone and isolates a failed row")
+        sub _()
+            probe = m.home()
+            tests.scene.answer(tests.scene.last(catalog.rowLimit.capabilityRequest().path), { include_items_max: 2, row_item_limit_max: 9, section_item_limit_max: 100 })
+            read = tests.scene.last("/api/v2/home/layout")
+            m.assertEqual([read.request.query.include_items, read.request.query.item_limit], [2, 9])
+            tests.scene.deliver(read.handle, api.response.tooLarge(read.request, 0), "error")
+            bare = tests.scene.last("/api/v2/home/layout")
+            m.assertEqual(bare.request.query, {})
+            tests.scene.answer(bare, tests.catalogData.fixture("get_home_layout_ok"))
+            first = tests.scene.last("/api/v2/home/sections/continue_watching/items")
+            second = tests.scene.last("/api/v2/home/sections/next_up/items")
+            m.assertEqual([first.request.lane, first.request.query.item_limit], ["interactive", 9])
+            tests.scene.answer(second, m.section("next_up", 1, 1))
+            tests.scene.fail(first)
+            rows = probe.findNode("rows")
+            m.assertEqual(rows.rowKeys, ["next_up"])
+            m.assertEqual(rows.state, "ready")
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m1")
+            probe.callFunc("refreshRows")
+            refresh = tests.scene.last("/api/v2/home/layout")
+            m.assertEqual(refresh.request.query, {})
+            tests.scene.deliver(refresh.handle, api.response.tooLarge(refresh.request, 200), "error")
+            m.assertTrue(tests.scene.last("/api/v2/home/layout").handle.isSameNode(refresh.handle))
+            m.assertEqual(rows.rowKeys, ["next_up"])
+            m.assertInvalid(m.sectionsRead())
+        end sub
+
+        @it("matches included rows by ID and replaces empty rows with later headers")
+        sub _()
+            probe = m.home()
+            tests.scene.answer(tests.scene.last(catalog.rowLimit.capabilityRequest().path), tests.catalogData.fixture("get_home_capabilities_ok"))
+            layout = tests.catalogData.fixture("get_home_layout_with_items_ok")
+            layout.sections.Unshift({ id: "franchises", section_type: "collection_posters", title: "Franchises" })
+            for i = 4 to 21
+                layout.sections.Push({ id: "r" + i.ToStr(), section_type: "genre", title: "Row" })
+            end for
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), layout)
+            rows = probe.findNode("rows")
+            tree = rows.findNode("list").content
+            m.assertEqual(tree.getChild(1).getChild(0).id, "movie:heat-1995")
+            m.assertInvalid(tests.scene.last("/api/v2/home/sections/continue_watching/items"))
+            tests.scene.answer(tests.scene.last("/api/v2/home/sections/next_up/items"), m.section("next_up", 0, 0))
+            m.assertEqual(tree.getChildCount(), 20)
+            m.assertEqual(tree.getChild(19).id, "r21")
+            tests.scene.answer(tests.scene.last("/api/v2/home/sections/franchises/items"), tests.catalogData.collectionSection())
+            m.assertEqual(tree.getChild(0).getChildCount(), 2)
+            m.assertEqual(tree.getChild(0).getChild(1).id, "c-ghibli")
+            m.assertEqual(tree.getChild(1).id, "continue_watching")
+        end sub
+
+        @it("drops an unknown Home row cap without changing the library cap")
+        sub _()
+            probe = m.home()
+            tests.scene.answer(tests.scene.last(catalog.rowLimit.capabilityRequest().path), tests.catalogData.fixture("get_home_capabilities_ok"))
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), tests.catalogData.fixture("get_home_layout_with_items_ok"))
+            row = tests.scene.last("/api/v2/home/sections/next_up/items")
+            problem = { errors: [{ location: "query.item_limit", code: "unknown_parameter" }] }
+            tests.scene.deliver(row.handle, { ok: false, status: 422, body: problem, error: { kind: "http" } }, "error")
+            again = tests.scene.last(row.request.path)
+            m.assertAANotHasKey(again.request.query, "item_limit")
+            tests.scene.answer(again, m.section("next_up", 1, 1))
+            m.assertEqual(probe.findNode("rows").rowKeys, ["continue_watching", "next_up"])
+            m.assertEqual(m.global.sectionLimits["origin:"].sections, 20)
+            probe.callFunc("refreshRows")
+            m.assertAANotHasKey(tests.scene.last("/api/v2/home/layout").request.query, "item_limit")
+        end sub
+
+        @it("asks for the layout alone when the server offers no optional parameters")
         sub _()
             m.home()
             tests.scene.answer(tests.scene.last(catalog.rowLimit.capabilityRequest().path), { state: "available", allowed: true })
-            m.assertAANotHasKey(m.sectionsRead().request.query, "item_limit")
-            m.home({ max: 0 })
-            m.assertInvalid(tests.scene.last(catalog.rowLimit.capabilityRequest().path), "known for this server")
-            m.assertAANotHasKey(m.sectionsRead().request.query, "item_limit")
+            m.assertEqual(tests.scene.last("/api/v2/home/layout").request.query, {})
+            m.assertInvalid(m.sectionsRead())
         end sub
 
-        @it("reads the rows without item_limit when the capability read fails")
+        @it("falls back to sections only if the server lacks the layout route")
         sub _()
             m.home()
             tests.scene.refuse(tests.scene.last(catalog.rowLimit.capabilityRequest().path), 404)
+            layout = tests.scene.last("/api/v2/home/layout")
+            m.assertEqual(layout.request.query, {})
+            tests.scene.refuse(layout, 404)
             m.assertAANotHasKey(m.sectionsRead().request.query, "item_limit")
-            m.assertEqual(m.global.sectionItemLimit["origin:"], 0)
         end sub
 
         @it("reads again without item_limit when the server refuses it as unknown")
@@ -89,6 +193,219 @@ namespace tests
             m.assertEqual(probe.findNode("rows").state, "loading", "no error shows")
             tests.scene.answer(again, m.body(3))
             m.assertEqual(probe.findNode("rows").state, "ready")
+        end sub
+
+        @describe("Home rows below the first four")
+
+        ' Home with count rows r1, r2, … of three cards each: the layout the
+        ' server answers, with the first included rows' cards, but not those
+        ' of the rows named in absent.
+        function longLayout(count as Integer, included = 4 as Integer, absent = {} as Object) as Object
+            layout = { sections: [], included_sections: [] }
+            for i = 1 to count
+                id = "r" + i.ToStr()
+                layout.sections.Push({ id: id, title: "Row " + i.ToStr(), section_type: "genre", featured: false, item_limit: 20 })
+                if i <= included and not absent.DoesExist(id) then layout.included_sections.Push(m.longRow(i))
+            end for
+            return layout
+        end function
+
+        function longRow(i as Integer) as Object
+            items = []
+            for j = 1 to 3
+                items.Push(tests.catalogData.item(10 * i + j))
+            end for
+            return { id: "r" + i.ToStr(), title: "Row " + i.ToStr(), section_type: "genre", featured: false, item_limit: 20, total_count: 3, items: items }
+        end function
+
+        function longHome(layout as Object, capabilities = invalid as Dynamic) as Object
+            probe = m.home()
+            if capabilities = invalid then capabilities = tests.catalogData.fixture("get_home_capabilities_ok")
+            tests.scene.answer(tests.scene.last(catalog.rowLimit.capabilityRequest().path), capabilities)
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), layout)
+            return probe
+        end function
+
+        function rowRead(i as Integer) as Dynamic
+            return tests.scene.last("/api/v2/home/sections/r" + i.ToStr() + "/items")
+        end function
+
+        function rowReads() as Object
+            out = []
+            for each entry in tests.scene.sent()
+                if Right(entry.request.path, 6) = "/items" then out.Push(entry)
+            end for
+            return out
+        end function
+
+        @it("keeps the focused row's cards on screen while a quiet refresh reads it again, and when that read fails")
+        sub _()
+            probe = m.longHome(m.longLayout(12))
+            rows = probe.findNode("rows")
+            list = rows.findNode("list")
+            list.rowItemFocused = [1, 0]
+            tests.scene.answer(m.rowRead(5), m.longRow(5))
+            list.rowItemFocused = [4, 2]
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m53")
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(12))
+            m.assertEqual(list.content.getChild(4).getChild(2).id, "movie:m53", "no placeholders while the row is read")
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m53")
+            tests.scene.fail(m.rowRead(5))
+            m.assertEqual(rows.rowKeys[4], "r5")
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m53")
+            ' The next refresh reads it once more, and an empty answer removes it.
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(12))
+            empty = m.longRow(5)
+            empty.items = []
+            empty.total_count = 0
+            tests.scene.answer(m.rowRead(5), empty)
+            m.assertEqual(rows.rowKeys[4], "r6")
+        end sub
+
+        @it("keeps focus on a row that is still loading when a quiet refresh lands")
+        sub _()
+            probe = m.longHome(m.longLayout(12))
+            rows = probe.findNode("rows")
+            list = rows.findNode("list")
+            list.rowItemFocused = [5, 1]
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(12))
+            m.assertEqual(m.rowRead(6).request.lane, "interactive")
+            tests.scene.answer(m.rowRead(6), m.longRow(6))
+            key = rows.callFunc("focusKey")
+            m.assertNotInvalid(key)
+            if key <> invalid then m.assertEqual([key.row, key.item], ["r6", "movie:m62"])
+        end sub
+
+        @it("shows the error with Retry, not the empty state, when the connection drops after the layout")
+        sub _()
+            probe = m.longHome(m.longLayout(40, 0), { state: "available" })
+            rows = probe.findNode("rows")
+            failed = 0
+            while failed < m.rowReads().Count()
+                tests.scene.fail(m.rowReads()[failed])
+                failed = failed + 1
+            end while
+            m.assertEqual(rows.state, "error")
+            m.assertEqual(probe.findNode("status").kind, "error")
+            m.assertEqual(failed, catalog.rows.MAX_LOADING, "no reads for the rows after them")
+            probe.findNode("status").activated = true
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(4))
+            m.assertEqual(rows.state, "ready")
+            m.assertEqual(rows.rowKeys.Count(), 4)
+        end sub
+
+        @it("shows the error when the server refuses every row, and tries them all first")
+        sub _()
+            probe = m.longHome(m.longLayout(6, 0), { state: "available" })
+            refused = 0
+            while refused < m.rowReads().Count()
+                tests.scene.refuse(m.rowReads()[refused], 503)
+                refused = refused + 1
+            end while
+            m.assertEqual(refused, 6)
+            m.assertEqual(probe.findNode("rows").state, "error")
+        end sub
+
+        @it("returns focus to a row that took an empty row's place when Home is read again")
+        sub _()
+            probe = m.longHome(m.longLayout(21))
+            rows = probe.findNode("rows")
+            list = rows.findNode("list")
+            list.rowItemFocused = [1, 0]
+            empty = m.longRow(5)
+            empty.items = []
+            empty.total_count = 0
+            tests.scene.answer(m.rowRead(5), empty)
+            m.assertEqual(rows.rowKeys[19], "r21")
+            list.rowItemFocused = [19, 1]
+            tests.scene.answer(m.rowRead(21), m.longRow(21))
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m212")
+            shown = rows.rowKeys
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(21))
+            key = rows.callFunc("focusKey")
+            m.assertNotInvalid(key)
+            if key <> invalid then m.assertEqual([key.row, key.item], ["r21", "movie:m212"])
+            m.assertEqual(rows.rowKeys, shown, "the empty row stays out: focus does not move")
+            m.assertEqual(rows.findNode("list").content.getChildCount(), catalog.rows.MAX_ROWS)
+        end sub
+
+        @it("brings an empty row back once it has cards, with focus where it was")
+        sub _()
+            probe = m.longHome(m.longLayout(8))
+            rows = probe.findNode("rows")
+            list = rows.findNode("list")
+            list.rowItemFocused = [1, 0]
+            empty = m.longRow(5)
+            empty.items = []
+            empty.total_count = 0
+            tests.scene.answer(m.rowRead(5), empty)
+            list.rowItemFocused = [4, 1]
+            tests.scene.answer(m.rowRead(6), m.longRow(6))
+            m.assertEqual(rows.callFunc("focusKey").item, "movie:m62")
+            first = m.rowRead(5)
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(8))
+            m.assertEqual(rows.rowKeys, ["r1", "r2", "r3", "r4", "r6", "r7", "r8"])
+            again = m.rowRead(5)
+            m.assertFalse(again.handle.isSameNode(first.handle), "read out of sight")
+            layout = tests.scene.last("/api/v2/home/layout")
+            tests.scene.answer(again, m.longRow(5))
+            follow = tests.scene.last("/api/v2/home/layout")
+            m.assertFalse(follow.handle.isSameNode(layout.handle))
+            tests.scene.answer(follow, m.longLayout(8))
+            m.assertEqual(rows.rowKeys, ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"])
+            m.assertEqual(rows.callFunc("focusKey"), nav.focus.newKey("r6", "movie:m62", 5, 1))
+        end sub
+
+        @it("keeps the focused row on a full Home when an empty row has cards again, and brings that row back later")
+        sub _()
+            probe = m.longHome(m.longLayout(21))
+            rows = probe.findNode("rows")
+            list = rows.findNode("list")
+            list.rowItemFocused = [1, 0]
+            empty = m.longRow(5)
+            empty.items = []
+            empty.total_count = 0
+            tests.scene.answer(m.rowRead(5), empty)
+            list.rowItemFocused = [19, 1]
+            tests.scene.answer(m.rowRead(21), m.longRow(21))
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(21))
+            tests.scene.answer(m.rowRead(5), m.longRow(5))
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(21))
+            m.assertEqual(rows.callFunc("focusKey"), nav.focus.newKey("r21", "movie:m212", 19, 1))
+            m.assertEqual(rows.rowKeys.Count(), catalog.rows.MAX_ROWS)
+            m.assertEqual(rows.rowKeys[4], "r6")
+            rows.callFunc("focusRow", 0)
+            probe.callFunc("refreshRows")
+            tests.scene.answer(tests.scene.last("/api/v2/home/layout"), m.longLayout(21))
+            m.assertEqual(rows.rowKeys[4], "r5")
+            m.assertEqual(rows.rowKeys.Count(), catalog.rows.MAX_ROWS)
+        end sub
+
+        @it("shows the title a row's own answer resolves")
+        sub _()
+            probe = m.longHome(m.longLayout(5, 4, { r2: true }))
+            answer = m.longRow(2)
+            answer.title = "Spotlight - Subject A"
+            tests.scene.answer(m.rowRead(2), answer)
+            m.assertEqual(probe.findNode("rows").findNode("list").content.getChild(1).title, "Spotlight - Subject A")
+        end sub
+
+        @it("reports Home rendered once a row the layout left out turns out empty")
+        sub _()
+            probe = m.longHome(m.longLayout(4, 4, { r2: true }))
+            m.assertFalse(probe.ready)
+            empty = m.longRow(2)
+            empty.items = []
+            empty.total_count = 0
+            tests.scene.answer(m.rowRead(2), empty)
+            m.assertEqual(probe.findNode("rows").rowKeys, ["r1", "r3", "r4"])
+            m.assertTrue(probe.ready)
         end sub
 
         @describe("the card")

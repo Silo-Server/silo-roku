@@ -43,5 +43,7 @@ fi
 grep -v '^silo_version=' "$tmp/manifest" | sed "${edits[@]}" > "$tmp/manifest.new"
 [ -z "$version" ] || echo "silo_version=$version" >> "$tmp/manifest.new"
 mv "$tmp/manifest.new" "$tmp/manifest"
-(cd "$tmp" && zip -q -X "$zip_path" manifest)
+# The same date as every other entry (scripts/compress-package.js), so stamping
+# the same version gives the same package.
+(cd "$tmp" && export TZ=UTC && touch -t 198001010000 manifest && zip -q -X "$zip_path" manifest)
 echo "stamped ${version:+version $version }build_version=$build into $zip"

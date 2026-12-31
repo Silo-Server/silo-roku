@@ -1,0 +1,143 @@
+import "pkg:/source/tests/helpers/channelSession.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' The version a scheduled channel's play asks for and the one the server
+    ' plays, which can have another length than the slot.
+    @suite("a scheduled channel's versions")
+    class ChannelVersionsTests extends tests.ChannelSessionSuite
+
+        ' The channel 600 s into a 4K file of 7200 s, whose title has a
+        ' 1080p version that fills the slot and a 720p one 100 s longer.
+        function chosen(quality = "1080p" as String, position = 600 as Integer) as Object
+            node = m.opened()
+            m.onAir("c1", "prog-1", "4k", position)
+            tests.scene.answer(m.one("/api/v2/tv/programs/prog-1"), { id: "prog-1", media_item_id: "movie-7" })
+            m.watchable("movie-7", m.versions(), [{ key: "playback.preferred_quality", value: quality }])
+            return node
+        end function
+
+        function versions() as Object
+            return [
+                { file_id: "4k", resolution: "2160p" },
+                { file_id: "hd", resolution: "1080p", duration_seconds: 7204 },
+                { file_id: "long", resolution: "720p", duration_seconds: 7300 },
+                { file_id: "short", resolution: "720p", duration_seconds: 5000 }
+            ]
+        end function
+
+        ' Whether seconds is start, give or take the time the spec takes.
+        sub near(seconds as Dynamic, start as Integer, what = "" as String)
+            m.assertTrue(util.isNumber(seconds) and seconds >= start and seconds < start + 60, what + " " + FormatJson(seconds))
+        end sub
+
+        @describe("the version asked for")
+
+        @it("starts the one the saved quality picks for the slot, further in by the difference, and pins none")
+        sub _()
+            m.chosen()
+            started = m.starts()[0]
+            m.assertEqual([started.intent.fileId, started.intent.pinsVersion, started.quality_preference], ["hd", false, "1080p"])
+            m.near(started.start_position, 604)
+            m.chosen("auto")
+            started = m.starts()[0]
+            m.assertEqual(started.intent.fileId, "4k")
+            m.near(started.start_position, 600)
+        end sub
+
+        @it("starts the scheduled file once, from the same place, when the chosen one is gone from disk")
+        sub _()
+            node = m.chosen()
+            m.startFailed("notFound")
+            m.assertEqual(node.callFunc("probeChannel").card.body, "Tuning…", "no failure")
+            m.playable("prog-1", "movie-7", m.versions())
+            again = m.starts()[1]
+            m.assertEqual(again.intent.fileId, "4k")
+            m.near(again.start_position, 600)
+            m.startFailed("notFound")
+            m.assertEqual(node.callFunc("probeChannel").startFailed, "next")
+            m.assertEqual(m.starts().Count(), 2)
+        end sub
+
+        @describe("a refusal")
+
+        @it("says why above what follows: only 4K when every version is and the server found none to play, else its own words")
+        sub _()
+            only4K = "This program is only available in 4K and needs to be transcoded for this device, but 4K transcoding is turned off on this server."
+            waits = "The channel continues with the next program."
+            for each entry in [["no_alternate_version", "2160p", only4K], ["no_alternate_version", "1080p", "Server text"], ["transcoding_disabled", "2160p", "Server text"]]
+                node = m.opened()
+                m.onAir("c1", "prog-1", "4k")
+                m.playable("prog-1", "movie-7", [{ file_id: "4k", resolution: "2160p" }, { file_id: "b", resolution: entry[1] }])
+                m.refusedStart(entry[0], "Server text")
+                card = node.callFunc("probeChannel").card
+                m.assertEqual([card.title, card.body], ["This program can’t be played right now", entry[2] + Chr(10) + waits])
+            end for
+        end sub
+
+        @describe("the version the server plays")
+
+        @it("moves the live point and the seek limit with it, also after a new tune and a replan to another")
+        sub _()
+            node = m.chosen()
+            m.started("s-1", { fileId: "long", seconds: 7300, start: 700 })
+            node.callFunc("probePlaying")
+            m.near(node.callFunc("probeLive"), 700)
+            m.near(node.callFunc("probeClamp", 5000), 700)
+            node.callFunc("probeTuner", { type: "verify" })
+            m.onAir("c1", "prog-1", "4k", 610)
+            m.near(node.callFunc("probeLive"), 710, "a newer measure of the same play")
+            node.callFunc("probeQuality", "2160p")
+            m.replanned("s-1", { fileId: "4k", seconds: 7200, start: 610 })
+            m.near(node.callFunc("probeLive"), 610)
+            m.assertEqual(m.starts().Count(), 1)
+        end sub
+
+        @it("never lands a seek past the channel when it waited for a plan with a shorter version")
+        sub _()
+            node = m.chosen()
+            m.started("s-1", { fileId: "long", seconds: 7300, start: 700 })
+            node.callFunc("probePlaying")
+            node.callFunc("probeQuality", "2160p")
+            node.callFunc("probeSeek", 5000)
+            m.replanned("s-1", { fileId: "4k", seconds: 7200, start: 600 })
+            m.near(node.callFunc("probePlace"), 600)
+        end sub
+
+        @it("goes back to the channel when a session begun again opens the same version past it")
+        sub _()
+            node = m.chosen()
+            m.started("s-1", { fileId: "new", seconds: 7260, start: 660 })
+            node.callFunc("probePlaying")
+            node.callFunc("probeQuality", "2160p")
+            m.replanned("s-1", { fileId: "new", seconds: 7260, start: 760 })
+            m.near(node.callFunc("probePlace"), 660)
+        end sub
+
+        @it("keeps the place in a version the title no longer lists, by the plan's own length")
+        sub _()
+            node = m.chosen()
+            m.started("s-1", { fileId: "new", seconds: 7260, start: 660 })
+            m.near(node.callFunc("probeLive"), 660)
+        end sub
+
+        @it("starts a shorter one that is not due at once, and waits for the next program once the channel is past its end")
+        sub _()
+            node = m.chosen()
+            m.started("s-1", { fileId: "short", seconds: 5000, start: 0 })
+            node.callFunc("probePlaying")
+            m.near(node.callFunc("probeLive"), 0)
+            node.callFunc("probeVideo", "paused", 10)
+            ' The channel is 5010 s further on: 10 s past the end of this one.
+            node.callFunc("probeTuner", { type: "verify" })
+            m.onAir("c1", "prog-1", "4k", 5610)
+            node.callFunc("probeGoLive")
+            view = node.callFunc("probeChannel")
+            m.assertEqual([view.status, view.card.shown], ["unavailable", true])
+            m.assertEqual(m.trail(), ["program prog-1", "start", "stop s-1"])
+        end sub
+    end class
+end namespace

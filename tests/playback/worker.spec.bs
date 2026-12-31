@@ -292,6 +292,83 @@ namespace tests
             m.assertEqual(sent.client_playback_context.deliveries.original_http.max_channels, 2, "the interim AAC rule reads file 43's 5.1 AAC track")
         end sub
 
+        ' The start and the first replan sent for a title with these files,
+        ' each [container, codec of each audio track], on a Roku that decodes
+        ' Opus: playing the first, which the viewer chose when pinned.
+        function opusRequests(files as Object, pinned = false as Boolean, features = ["codec_channel_ceilings_v1"] as Object) as Object
+            detail = tests.contract.fixture("get_watch_state_ok")
+            versions = []
+            for i = 0 to files.Count() - 1
+                version = playback.values.copy(detail.versions[0])
+                version.file_id = (42 + i).ToStr()
+                version.container = files[i][0]
+                version.effective_audio_track_index = 0
+                version.audio_tracks = []
+                for each codec in files[i][1]
+                    version.audio_tracks.Push({ language: "eng", codec: codec, channels: 2, default: version.audio_tracks.Count() = 0 })
+                end for
+                versions.Push(version)
+            end for
+            detail.versions = versions
+            detail.Delete("playback_variants")
+            detail.Delete("user_data")
+            watched = playback.intent.fromWatch(detail, "movie:heat-1995", "42", pinned)
+
+            loop = m.signedIn()
+            loop.device = tests.devices.fromFixture(tests.devices.fixture("hd-512mb-stick-sdr-tv"))
+            command = m.startCommand(loop)
+            ' The intent the player hands the reducer (Player begin).
+            command.intent = { fileId: watched.fileId, pinsVersion: watched.pinned, audioTracks: watched.audioTracks, effectiveAudioIndex: watched.effectiveAudioIndex, versions: watched.versions, opusPlays: watched.opusPlays, audioIndex: -1, subtitleIndex: -1 }
+            capabilities = tests.sessions.fixture("playback_capability_available")
+            capabilities.features.Append(features)
+            tests.sessions.send(loop, { requestId: "p1", playback: "start", command: command })
+            tests.sessions.respond(loop, tests.sessions.runningId(loop, "/api/v2/playback/capabilities"), 200, capabilities)
+            start = m.body(loop, tests.sessions.runningId(loop, "/api/v2/playback/start"))
+            members = { operation: "track_change", position_seconds: 30, selected_tracks: { audio: { id: "file:42:audio:0", index: 0 } } }
+            tests.sessions.send(loop, { requestId: "r1", playback: "replan", command: { type: "replan", fence: m.fence(loop, "s-1"), session_id: "s-1", replan_request_id: "rr-1", members: members }, audioTracks: watched.audioTracks, opusPlays: watched.opusPlays })
+            return { start: start, replan: m.body(loop, tests.sessions.runningId(loop, "/api/v2/playback/s-1/replan")) }
+        end function
+
+        @it("claims Opus on starts and replans only when no file the plan may play has it outside MKV (#199)")
+        @params("MP4 with Opus", [["mp4", ["opus"]]], false, false)
+        @params("MKV with Opus", [["mkv", ["opus"]]], false, true)
+        @params("Auto on an MKV the server may leave for an MP4 with Opus", [["mkv", ["opus"]], ["mp4", ["opus"]]], false, false)
+        @params("a chosen MKV beside that MP4", [["mkv", ["opus"]], ["mp4", ["opus"]]], true, true)
+        @params("an MKV beside an MP4 with AAC", [["mkv", ["opus"]], ["mp4", ["aac"]]], false, true)
+        @params("an MKV beside an MP4 that lists no audio yet", [["mkv", ["opus"]], ["mp4", []]], false, false)
+        sub _(label as String, files as Object, pinned as Boolean, claimed as Boolean)
+            sent = m.opusRequests(files, pinned)
+            for each name in ["start", "replan"]
+                original = sent[name].client_playback_context.deliveries.original_http
+                m.assertEqual(util.contains(original.audio_decode_codecs, "opus"), claimed, label + ", " + name)
+                m.assertEqual(util.contains(sent[name].client_capabilities.codecs_audio, "opus"), claimed, label + ", " + name + ", device")
+                m.assertArrayContains(original.audio_decode_codecs, "aac")
+            end for
+        end sub
+
+        @it("starts an MP4's AAC track in place of its Opus default on a server that needs a track named (#199)")
+        sub _()
+            m.assertEqual(m.opusRequests([["mp4", ["opus", "aac"]]], false, []).start.audio_track_index, 1)
+            m.assertEqual(m.opusRequests([["mkv", ["opus", "aac"]]], false, []).start.audio_track_index, 0, "MKV keeps its default")
+        end sub
+
+        @it("keeps the Auto start's bitrate cap without sending a lone playback sample as a probe")
+        sub _()
+            loop = m.signedIn()
+            state = playback.session.create({ identity: api.auth.coordinator.identity(loop.session) })
+            reading = { playback_sample: { kbps: 16000, measured_at: 1000 } }
+            estimate = playback.connection.freshEstimate(reading, 86400, 1001)
+            play = { type: "play", intent: m.startCommand(loop).intent, quality: "auto", estimate: estimate, bandwidthCapKbps: 40000 }
+            command = playback.session.reduce(state, play, tests.fakeEnv())[0]
+            tests.sessions.send(loop, { requestId: "p1", playback: "start", command: command })
+            caps = tests.sessions.fixture("playback_capability_available")
+            caps.features.Push("buffering_quality_v1")
+            tests.sessions.respond(loop, tests.sessions.runningId(loop, "/api/v2/playback/capabilities"), 200, caps)
+            sent = m.body(loop, tests.sessions.runningId(loop, "/api/v2/playback/start"))
+            m.assertEqual([sent.quality_preference, sent.bandwidth_cap_kbps], ["auto", 40000])
+            m.assertAANotHasKeys(sent, ["bandwidth_estimate_kbps", "bandwidth_estimate_source"])
+        end sub
+
         @it("sends the start's quality preference and bitrate cap")
         sub _()
             loop = m.signedIn()
@@ -522,6 +599,51 @@ namespace tests
             m.assertInvalid(playback.worker.nextWake(loop.worker))
         end sub
 
+        @it("holds a profile change for a live channel's start, and for the stop of the session it brings")
+        sub _()
+            for each answer in ["session", "refused", "plays on"]
+                env = m.envAt(api.auth.coordinator.identity(m.signedIn().session), 0)
+                worker = playback.worker.create()
+                start = { requestId: "r1", tvStart: true, path: "/api/v2/tv/channels/c1/session", fence: env.identity }
+                playback.worker.grantSent(worker, start)
+                change = { requestId: "s1", owner: "picker", session: "selectProfile", profile: { id: "p-other", name: "Other", hasPin: false, isChild: false } }
+                m.assertTrue(playback.worker.deferSession(worker, change, env), answer)
+                m.assertEqual(playback.worker.tick(worker, env).Count(), 0)
+                result = { ok: answer <> "refused", body: { id: "g-1" } }
+                playback.worker.grantAnswered(worker, start, result, 100)
+                env.now = 200
+                if answer = "session"
+                    m.assertEqual(playback.worker.tick(worker, env).Count(), 0, "its stop is on the way")
+                    ending = { requestId: "r2", tvStop: true, path: "/api/v2/tv/sessions/g-1", fence: env.identity }
+                    playback.worker.grantSent(worker, ending)
+                    env.now = 5000
+                    m.assertEqual(playback.worker.tick(worker, env).Count(), 0, "and is not answered yet")
+                    playback.worker.grantAnswered(worker, ending, { ok: true, body: invalid }, 5000)
+                else if answer = "plays on"
+                    m.assertEqual(playback.worker.nextWake(worker), 1100)
+                    env.now = 1100
+                end if
+                decisions = playback.worker.tick(worker, env)
+                m.assertEqual([decisions.Count(), decisions.Peek().kind], [1, "session"], answer)
+            end for
+        end sub
+
+        @it("does not wake again and again for a channel's session while the change waits for another start")
+        sub _()
+            env = m.envAt(api.auth.coordinator.identity(m.signedIn().session), 0)
+            worker = playback.worker.create()
+            starts = []
+            for each id in ["r1", "r2"]
+                starts.Push({ requestId: id, tvStart: true, path: "/api/v2/tv/channels/" + id + "/session", fence: env.identity })
+                playback.worker.grantSent(worker, starts.Peek())
+            end for
+            playback.worker.deferSession(worker, { requestId: "s1", owner: "picker", session: "selectProfile", profile: { id: "p-other", name: "Other", hasPin: false, isChild: false } }, env)
+            playback.worker.grantAnswered(worker, starts[0], { ok: true, body: { id: "g-1" } }, 100)
+            env.now = 1100
+            m.assertEqual(playback.worker.tick(worker, env).Count(), 0, "the second start is still out")
+            m.assertTrue(playback.worker.nextWake(worker) > 1100)
+        end sub
+
         @it("discards a cancelled PIN at once and runs only the operations still waiting")
         sub _()
             loop = m.signedIn()
@@ -622,6 +744,20 @@ namespace tests
             m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/capabilities"), 1, "the next player uses the document read")
         end sub
 
+        @it("lets go of the start named and of no other")
+        sub _()
+            loop = m.signedIn()
+            command = m.startCommand(loop)
+            command.Delete("playback_attempt_id")
+            tests.sessions.send(loop, { requestId: "p1", owner: "player-1", playback: "start", command: command })
+            caps = tests.sessions.runningId(loop, "/api/v2/playback/capabilities")
+            tests.sessions.send(loop, { requestId: "p2", playback: "orphanStart", command: { fence: m.fence(loop) } })
+            tests.sessions.send(loop, { requestId: "p3", playback: "orphanStart", command: { fence: m.fence(loop), playback_attempt_id: "attempt-0002" } })
+            m.assertEqual([loop.delivered.p2.body.kind, loop.delivered.p3.body.kind], ["rejected", "queued"])
+            tests.sessions.respond(loop, caps, 200, tests.sessions.fixture("playback_capability_available"))
+            m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 1)
+        end sub
+
         @it("stops an accepted session whose player left without handing over a stop")
         sub _()
             loop = m.signedIn()
@@ -632,6 +768,19 @@ namespace tests
             tests.sessions.cancel(loop, { owner: "player-1" })
             tests.sessions.tick(loop)
             m.assertNotInvalid(m.stopRunning(loop))
+        end sub
+
+        @it("stops the session of a start its player lets go of after the answer, and asks for no other")
+        sub _()
+            loop = m.signedIn()
+            id = m.started(loop, "p1", invalid, "player-1")
+            attempt = loop.worker.starts[0].attemptId
+            tests.sessions.respond(loop, id, 201, tests.sessions.fixture("playback_start_opaque_ids"))
+            tests.sessions.send(loop, { requestId: "o1", playback: "orphanStart", command: { fence: m.fence(loop), playback_attempt_id: attempt } })
+            tests.sessions.tick(loop)
+            m.assertNotInvalid(m.stopRunning(loop))
+            tests.sessions.tick(loop, 60000)
+            m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 1)
         end sub
 
         @it("leaves a session to the player's own stop once it has one")
@@ -708,6 +857,46 @@ namespace tests
             tests.sessions.cancel(loop, { owner: "player-1" })
             tests.sessions.tick(loop)
             m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/s-1"), 0)
+        end sub
+
+        ' A progress report of a paused player, from the reducer through the
+        ' worker and the answer's decoding and back, as Player carries it.
+        @it("leaves a paused player on any 410 to its progress report, and never reports, starts, or stops again")
+        sub _()
+            base = "https://siloserver.org/docs/api/v2/problems/"
+            for each case in [
+                    { type: "", reason: "session_gone" },
+                    { type: "playback_session_ended", reason: "session_ended" },
+                    { type: "playback_session_paused_timeout", reason: "paused_timeout" }
+                ]
+                loop = m.signedIn()
+                fence = m.startedAs(loop, "attempt-0001", "s-1")
+                env = tests.fakeEnv()
+                state = playback.session.create({ identity: { server: fence.server, account: fence.account, profile: fence.profile }, installationId: "inst-1" })
+                playback.session.reduce(state, { type: "play", intent: { fileId: "42" }, quality: "auto", autoplay: true, startPosition: 0 }, env)
+                playback.session.reduce(state, { type: "startResult", playback_attempt_id: state.mutation.command.playback_attempt_id, kind: "ok", decision: tests.playable("s-1", tests.directPlan("plan-1", "v3:k1")) }, env)
+                for each playerState in ["playing", "paused"]
+                    playback.session.reduce(state, { type: "player", load: state.plan.load, state: playerState }, env)
+                end for
+                post = playback.session.reduce(state, { type: "tick" }, env)[0]
+                tests.sessions.send(loop, { requestId: "pr", owner: "player-1", playback: "progress", command: post })
+                problem = invalid
+                if case.type <> "" then problem = { type: base + case.type, title: "Ended", status: 410, detail: "x", instance: "urn:silo:request:1" }
+                tests.sessions.respond(loop, tests.sessions.runningId(loop, "/api/v2/playback/s-1/progress"), 410, problem)
+                commands = playback.session.reduce(state, playback.player.answerEvent(post, loop.delivered.pr.body), env)
+                types = []
+                for each command in commands
+                    types.Push(command.type)
+                end for
+                m.assertEqual(types, ["exit", "done"], case.reason)
+                m.assertEqual(commands[0].reason, case.reason)
+                m.assertEqual(playback.session.reduce(state, { type: "tick" }, env), [], case.reason + ": no further report")
+                env.t = env.t + 60000
+                m.assertEqual(playback.session.reduce(state, { type: "wake" }, env), [], case.reason + ": no new start")
+                tests.sessions.cancel(loop, { owner: "player-1" })
+                tests.sessions.tick(loop)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/s-1"), 0, case.reason + ": no stop")
+            end for
         end sub
 
         @it("never stops a session the server ended for staying paused too long once its player leaves")
@@ -799,6 +988,211 @@ namespace tests
             m.assertEqual(tests.sessions.count(loop, "log playback job superseded"), 1)
             tests.sessions.tick(loop, 60000)
             m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/s-1"), 1, "the stop is not tried again")
+        end sub
+
+        ' A player's next start right behind the stop of its session s-1, with
+        ' the capabilities known. Gives the running stop's request ID.
+        function restarted(loop as Object, owner = "player-1" as String) as String
+            tests.sessions.respond(loop, m.started(loop, "p0"), 503)
+            loop.worker.starts = []
+            tests.sessions.send(loop, { requestId: "j1", playback: "job", job: { kind: "stop", id: "s-1:stop", fence: m.fence(loop, "s-1"), sessionId: "s-1", sequence: invalid, uncertain: false, bodyText: "{}" } })
+            command = m.startCommand(loop)
+            command.playback_attempt_id = "attempt-0002"
+            command.ended_session = "s-1"
+            tests.sessions.send(loop, { requestId: "p1", owner: owner, playback: "start", command: command })
+            return tests.sessions.runningId(loop, "/api/v2/playback/s-1")
+        end function
+
+        @it("sends a start only once the stop of the session it replaces was tried, for an account limited to one stream")
+        sub _()
+            for each status in [200, 404, 503]
+                loop = m.signedIn()
+                stopId = m.restarted(loop)
+                tests.sessions.tick(loop, 1000)
+                m.assertInvalid(tests.sessions.runningId(loop, "/api/v2/playback/start"), "the server still counts s-1")
+                tests.sessions.respond(loop, stopId, status, {})
+                m.assertEqual(playback.worker.nextWake(loop.worker), 0, "due at once")
+                tests.sessions.tick(loop)
+                m.assertNotInvalid(tests.sessions.runningId(loop, "/api/v2/playback/start"), "status " + status.ToStr())
+                m.assertInvalid(loop.delivered.p1)
+            end for
+        end sub
+
+        @it("sends the start when the stop takes too long, or when no stop is on its way")
+        sub _()
+            worker = playback.worker.create()
+            fence = { server: "https://silo.example", account: "1", profile: "p-owner" }
+            command = { fence: fence, playback_attempt_id: "a-2", ended_session: "s-1" }
+            m.assertFalse(playback.worker.startWaits(worker, command), "the stop is done")
+            playback.worker.operation(worker, { requestId: "j1", playback: "job", job: m.titleStop(fence, "s-1", 8, 480) }, m.envAt(fence, 0))
+            m.assertTrue(playback.worker.startWaits(worker, command))
+            m.assertEqual(m.submitted(playback.worker.operation(worker, { requestId: "p1", playback: "start", command: command }, m.envAt(fence, 10))), [])
+            m.assertEqual(playback.worker.nextWake(worker), 10 + playback.worker.START_HOLD_MS)
+            m.assertEqual(m.submitted(playback.worker.tick(worker, m.envAt(fence, 5000))), [])
+            sent = m.submitted(playback.worker.tick(worker, m.envAt(fence, 10 + playback.worker.START_HOLD_MS)))
+            m.assertEqual([sent.Count(), sent[0].path], [1, "/api/v2/playback/capabilities"], "a start begins with its capabilities")
+        end sub
+
+        @it("answers who waits for a stop that goes with its identity, once")
+        sub _()
+            worker = playback.worker.create()
+            fence = { server: "https://silo.example", account: "1", profile: "p-owner" }
+            playback.worker.operation(worker, { requestId: "w1", playback: "job", whenTried: true, job: m.titleStop(fence, "s-1", 8, 480) }, m.envAt(fence, 0))
+            ' Its request failed once it was on its way, and then another profile came.
+            other = { server: fence.server, account: fence.account, profile: "p-2" }
+            worker.jobs.queue[0].sending = false
+            answers = []
+            for i = 1 to 2
+                for each decision in playback.worker.tick(worker, m.envAt(other, 10000 * i))
+                    if decision.result <> invalid then answers.Push([decision.result.requestId, decision.result.body.kind])
+                end for
+            end for
+            m.assertEqual(answers, [["w1", "cancelled"]])
+        end sub
+
+        @it("never sends a start that still waits when its player leaves")
+        sub _()
+            loop = m.signedIn()
+            stopId = m.restarted(loop)
+            tests.sessions.cancel(loop, { owner: "player-1" })
+            m.assertEqual(loop.delivered.p1.error.kind, "cancelled")
+            loop2 = m.signedIn()
+            stopId2 = m.restarted(loop2)
+            tests.sessions.send(loop2, { requestId: "o1", playback: "orphanStart", command: { fence: m.fence(loop2), playback_attempt_id: "attempt-0002" } })
+            m.assertEqual(loop2.delivered.p1.error.kind, "cancelled")
+            for each entry in [[loop, stopId], [loop2, stopId2]]
+                tests.sessions.respond(entry[0], entry[1], 200, {})
+                tests.sessions.tick(entry[0], 20000)
+                m.assertInvalid(tests.sessions.runningId(entry[0], "/api/v2/playback/start"))
+            end for
+        end sub
+
+        @it("answers a start its player leaves as unsent, and leaves one in flight alone")
+        sub _()
+            loop = m.signedIn()
+            m.restarted(loop)
+            leave = { fence: m.fence(loop), playback_attempt_id: "attempt-0002" }
+            tests.sessions.send(loop, { requestId: "d1", playback: "dropStart", command: leave })
+            m.assertEqual([loop.delivered.d1.body.kind, loop.delivered.p1.body.kind], ["ok", "unsent"])
+            m.assertEqual(loop.worker.heldStarts, [])
+            loop = m.signedIn()
+            sent = m.started(loop, "p0", invalid, "player-1")
+            leave = { fence: m.fence(loop), playback_attempt_id: loop.worker.starts[0].attemptId }
+            tests.sessions.send(loop, { requestId: "d1", playback: "dropStart", command: leave })
+            m.assertInvalid(loop.delivered.p0)
+            tests.sessions.respond(loop, sent, 201, tests.sessions.fixture("playback_start_opaque_ids"))
+            m.assertEqual(loop.delivered.p0.body.kind, "ok", "its session is the player's to stop")
+        end sub
+
+        @it("never sends a start whose player leaves while it waits for a plan_summary")
+        sub _()
+            for each way in ["dropStart", "orphanStart", "owner"]
+                loop = m.signedIn()
+                tests.sessions.send(loop, { requestId: "e1", playback: "routeEvent", command: m.routeEventCommand(loop, "plan_summary") })
+                summary = tests.sessions.runningId(loop, "/api/v2/playback/route-events")
+                m.assertInvalid(m.started(loop, "p1", invalid, "player-1"), "it waits")
+                leave = { fence: m.fence(loop), playback_attempt_id: loop.worker.starts[0].attemptId }
+                if way = "owner" then tests.sessions.cancel(loop, { owner: "player-1" }) else tests.sessions.send(loop, { requestId: "d1", playback: way, command: leave })
+                if way = "dropStart" then m.assertEqual(loop.delivered.p1.body.kind, "unsent")
+                m.assertEqual(loop.worker.starts, [], way)
+                tests.sessions.respond(loop, summary, 204)
+                tests.sessions.tick(loop, 60000)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 0, way)
+            end for
+        end sub
+
+        @it("never sends a channel's start once the time it is good for is over")
+        sub _()
+            for each late in [false, true]
+                loop = m.signedIn()
+                command = m.startCommand(loop)
+                command.intent.startWithinMs = 5000
+                tests.sessions.send(loop, { requestId: "p1", playback: "start", command: command })
+                if late then tests.sessions.tick(loop, 5000) else tests.sessions.tick(loop, 4999)
+                tests.sessions.respond(loop, tests.sessions.runningId(loop, "/api/v2/playback/capabilities"), 200, tests.sessions.fixture("playback_capability_available"))
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start") = 0, late)
+                if late then m.assertEqual(loop.delivered.p1.body.kind, "unsent")
+            end for
+        end sub
+
+        @it("nor when that time passes while the start is queued behind a plan_summary")
+        sub _()
+            for each late in [false, true]
+                loop = m.signedIn()
+                tests.sessions.send(loop, { requestId: "e1", playback: "routeEvent", command: m.routeEventCommand(loop, "plan_summary") })
+                summary = tests.sessions.runningId(loop, "/api/v2/playback/route-events")
+                command = m.startCommand(loop)
+                command.intent.startWithinMs = 500
+                tests.sessions.send(loop, { requestId: "p1", playback: "start", command: command })
+                tests.sessions.respond(loop, tests.sessions.runningId(loop, "/api/v2/playback/capabilities"), 200, tests.sessions.fixture("playback_capability_available"))
+                if late then tests.sessions.tick(loop, 500) else tests.sessions.tick(loop, 499)
+                tests.sessions.respond(loop, summary, 204)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start") = 0, late)
+                if late
+                    m.assertEqual(loop.delivered.p1.body.kind, "unsent")
+                    m.assertEqual(loop.worker.starts, [])
+                end if
+            end for
+        end sub
+
+        ' A start of player-1 is out when player-2 replaces it and starts another
+        ' title, or a channel.
+        function replaced(origin = "" as String) as Object
+            loop = m.signedIn()
+            first = m.started(loop, "p1", invalid, "player-1")
+            tests.sessions.cancel(loop, { owner: "player-1" })
+            command = m.startCommand(loop)
+            command.playback_attempt_id = "attempt-0002"
+            command.intent.origin = origin
+            tests.sessions.send(loop, { requestId: "p2", owner: "player-2", playback: "start", command: command })
+            m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 1, "the first may still become a stream")
+            return { loop: loop, first: first }
+        end function
+
+        @it("sends the next player's start once the one before was answered and its session stopped")
+        sub _()
+            r = m.replaced()
+            answer = tests.sessions.fixture("playback_start_opaque_ids")
+            answer.session_id = "s-1"
+            tests.sessions.respond(r.loop, r.first, 201, answer)
+            tests.sessions.tick(r.loop)
+            m.assertEqual(tests.sessions.count(r.loop, "start /api/v2/playback/start"), 1, "its session still counts")
+            tests.sessions.respond(r.loop, tests.sessions.runningId(r.loop, "/api/v2/playback/s-1"), 200, {})
+            tests.sessions.tick(r.loop)
+            m.assertEqual(tests.sessions.count(r.loop, "start /api/v2/playback/start"), 2)
+        end sub
+
+        @it("waits too for the stop of a player that left with its session")
+        sub _()
+            for each way in ["owner", "orphanStart"]
+                loop = m.signedIn()
+                answer = tests.sessions.fixture("playback_start_opaque_ids")
+                answer.session_id = "s-1"
+                tests.sessions.respond(loop, m.started(loop, "p1", invalid, "player-1"), 201, answer)
+                leave = { fence: m.fence(loop), playback_attempt_id: loop.worker.starts[0].attemptId }
+                if way = "owner" then tests.sessions.cancel(loop, { owner: "player-1" }) else tests.sessions.send(loop, { requestId: "o1", playback: way, command: leave })
+                command = m.startCommand(loop)
+                command.playback_attempt_id = "attempt-0002"
+                tests.sessions.send(loop, { requestId: "p2", owner: "player-2", playback: "start", command: command })
+                tests.sessions.tick(loop)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 1, way + ": its session still counts")
+                tests.sessions.respond(loop, tests.sessions.runningId(loop, "/api/v2/playback/s-1"), 200, {})
+                tests.sessions.tick(loop)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 2, way)
+            end for
+        end sub
+
+        @it("holds a title for two seconds at most, and a channel for fifteen")
+        sub _()
+            for each origin in ["", "tv"]
+                loop = m.replaced(origin).loop
+                limit = 2000
+                if origin = "tv" then limit = 15000
+                tests.sessions.tick(loop, limit - 1)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 1, origin)
+                tests.sessions.tick(loop, 1)
+                m.assertEqual(tests.sessions.count(loop, "start /api/v2/playback/start"), 2, origin)
+            end for
         end sub
 
         ' The stop of s-1 and a progress post of s-2 for the title c-1.

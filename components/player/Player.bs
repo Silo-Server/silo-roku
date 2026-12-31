@@ -148,9 +148,10 @@ import "pkg:/source/watchparty/app.bs"
 ' ladder speed, and the memory level sets the sheets it keeps.
 '
 ' Platform events (source/platform/client.bs): the caption mode, the memory
-' level, and a codec capability or HDMI change, which re-probes the output
-' in ApiTask; the reducer replans only when the normalized output context
-' changed.
+' level, a network change, which ends what the plan's media measured
+' (playback.buffering.networkChanged), and a codec capability or HDMI change,
+' which re-probes the output in ApiTask; the reducer replans only when the
+' normalized output context changed.
 '
 ' Markers (playback.markers, spec section 9.8): the version the plan plays
 ' gives the scrubber its bands and Skip Intro its intro ranges, read when
@@ -259,6 +260,8 @@ const WRITE_STOPS_QUIET = 2
 const STALE_CAPTION_MS = 3000
 ' The hold indicator's chip stands this far under the preview's tile.
 const HOLD_GAP = 16
+' How far the Video node's position moves between its reports.
+const POSITION_STEP_SECONDS = 0.5
 ' The owner of the track preference writes the player sends as the Roku's
 ' own profile: Detail's (DetailPlayback.bs), never released, so a write
 ' outlives the player and waits in its key's line behind Detail's.
@@ -439,6 +442,8 @@ sub init()
     ' and when the player last changed the started content (noteWrite).
     m.activeStarted = false
     m.settleUntil = invalid
+    ' The last content's position (nodePosition), or invalid.
+    m.leftPosition = invalid
     m.subtitleConfirmed = false
     m.recheckAt = invalid
     m.wroteAt = invalid
@@ -457,6 +462,8 @@ sub init()
     m.unshownSubtitle = ""
     m.subtitleNoticed = ""
     m.captionMode = ""
+    ' The network in use (noteNetwork), as a digest.
+    m.networkKey = ""
     m.videoMode = ""
     m.pauseLoad = invalid
     ' The sidecar downloads running, by lane (playback.sidecars.laneOf).
@@ -511,10 +518,12 @@ sub init()
     ' (followCaptions).
     m.burnWanted = invalid
     m.followedMode = invalid
-    ' The playing file's markers (playback.markers) and the file they are
+    ' The playing file's markers (playback.markers), those of them the
+    ' viewer is shown and can skip (none on a channel), and the file they are
     ' for; Skip Intro's and Up Next's reducers, Up Next's panel while it
     ' shows, the next episode's resolution and On Deck's read until they
     ' settle.
+    m.fileMarkers = []
     m.markers = []
     m.markersFileId = ""
     ' The playing version's chapters (playback.chapters).
@@ -590,6 +599,10 @@ sub onShow(event as Object)
     ' A Watch Party's player (components/player/PlayerParty.bs).
     party = watchparty.app.partyOf(params)
     if party <> invalid then partyBegin(party)
+    ' A TV channel's player (ChannelPlayer, components/player/
+    ' PlayerChannel.bs): the tuner names what plays, and no title is
+    ' chosen here.
+    if channelEntry(params) then return
     if m.wanted <> invalid
         m.itemId = m.wanted.contentId
         m.startOver = m.wanted.startPositionRule = nav.player.START_OVER
@@ -620,6 +633,7 @@ end sub
 sub onRelease()
     m.released = true
     partyRelease()
+    channelLeaving()
     if m.state <> invalid and not m.done
         if identityChanged()
             dispatch({ type: "identityChange" })
@@ -829,10 +843,11 @@ end sub
 ' What this player skips by itself: what the profile says when it plays
 ' alone. A party and a Remote group skip nothing by themselves
 ' (docs/watch-party.md section 4.10): in a group the others play on, and a
-' follower would be sent back. Both keep the pills to press.
+' follower would be sent back. Both keep the pills to press. A TV channel
+' skips nothing either (spec section 5.12).
 function autoSkips() as Object
     skips = { intro: m.preferences.introSkipMode, recap: m.preferences.autoSkipRecap, credits: m.preferences.autoSkipCredits }
-    if not inParty() and not m.top.grouped then return skips
+    if not inParty() and not inChannel() and not m.top.grouped then return skips
     skips.recap = false
     skips.credits = false
     if inParty()
@@ -875,17 +890,28 @@ sub onPreferencesTimer()
 end sub
 
 sub beginWaiting()
+    if channelHoldsStart() then return
     intent = m.waiting
     m.waiting = invalid
     m.preferencesTimer.control = "stop"
+    ' Back while the preferences were read: nothing starts for a player
+    ' that is leaving.
+    if m.leaving then return
     begin(intent)
 end sub
 
 sub onWatch(event as Object)
-    handle = event.getRoSGNode()
-    takeRequest(handle)
+    watchRead(event.getRoSGNode())
+end sub
+
+' The watch projection a handle holds: loadWatch's, or one a channel read
+' ahead (PlayerChannel.bs).
+sub watchRead(handle as Object)
+    context = takeRequest(handle)
     ' Back while the next episode's projection was read.
     if m.leaving then return
+    ' A channel moved on while its program's projection was read.
+    if inChannel() and context = invalid then return
     result = api.resultOf(handle)
     if result = invalid or result.ok <> true
         status = 0
@@ -920,13 +946,17 @@ sub onWatch(event as Object)
         showLocalError({ title: "Can't play this title", message: i18n.text("watchParty.player.versionUnavailable") }, false)
         return
     end if
-    m.watch = result.body
-    if m.preferencesRead
-        begin(intent)
-    else
-        m.waiting = intent
-        m.preferencesTimer.control = "start"
+    ' A channel's versions are compared with the file its schedule was built
+    ' from: a projection that does not list it is a refusal, and the channel
+    ' goes on with the next program.
+    if inChannel() and not channelPlaysFile(intent.fileId)
+        log.warn(LOG_TAG, "the channel's file is not among the title's versions", {})
+        channelStartFailed(false)
+        return
     end if
+    m.watch = result.body
+    m.waiting = intent
+    if m.preferencesRead then beginWaiting() else m.preferencesTimer.control = "start"
 end sub
 
 ' Resume starts 7 s before the saved position, Start Over at 0, and a title
@@ -934,6 +964,8 @@ end sub
 ' way, with the carry of the item before, and is an autoplay start unless
 ' the viewer chose it from On Deck.
 sub begin(intent as Object)
+    ' A channel's version follows the saved quality, which is known by now.
+    if inChannel() then intent = channelIntent(intent)
     m.intent = intent
     if partyPreparing()
         m.partyTitle.text = playback.intent.titleOf(m.watch, i18n.text("player.eyebrow.episode"))
@@ -948,6 +980,8 @@ sub begin(intent as Object)
     title = intent.name
     if title = "" then title = playback.intent.titleOf(m.watch, i18n.text("player.eyebrow.episode"))
     m.overlay.setFields({ series: playback.controls.seriesLine(intent), title: title, tag: playback.controls.episodeTag(intent, i18n.text("catalog.episodeCaption")) })
+    ' A channel's title block names the channel and its program.
+    if inChannel() then channelTitles()
     if not util.isObject(m.overlay.menuNames) or m.overlay.menuNames.Count() = 0 then m.overlay.menuNames = { audio: i18n.text("options.tabAudio"), subtitles: i18n.text("options.tabSubtitles"), playback: i18n.text("player.hud.playback") }
     carry = nav.player.carryOf(m.wanted)
     chained = carry <> invalid
@@ -963,15 +997,17 @@ sub begin(intent as Object)
     readMarkers(intent.fileId)
     ' A party skips nothing by itself, and has no Up Next, autoplay, or On
     ' Deck (docs/watch-party.md section 4.10).
-    party = inParty()
+    ' A channel has none of them either (spec section 5.12): its markers
+    ' are left out (readMarkers), so no skip pill ever shows.
+    solo = not inParty() and not inChannel()
     skips = autoSkips()
     m.skip = playback.skipIntro.create(skips.intro, m.markers)
     m.recap = playback.skipRecap.create(skips.recap, m.markers)
     m.credits = playback.skipCredits.create(skips.credits, m.markers, intent.runtime, playback.skipCredits.carriedKey(carry))
-    if party then partySkipOffers()
+    if inParty() then partySkipOffers()
     if not chained then carry = playback.upNext.newCarry()
     m.upNext = invalid
-    if not party then m.upNext = playback.upNext.create({ promptSeconds: m.preferences.nextUpPromptSeconds, runtime: intent.runtime, lookup: intent.kind = "episode" or isShuffling(), autoPlayNext: m.autoplayNext, enabled: m.nextUpEnabled, deviceAutoplay: CreateObject("roDeviceInfo").IsAutoplayEnabled(), carry: carry, shuffle: isShuffling() })
+    if solo then m.upNext = playback.upNext.create({ promptSeconds: m.preferences.nextUpPromptSeconds, runtime: intent.runtime, lookup: intent.kind = "episode" or isShuffling(), autoPlayNext: m.autoplayNext, enabled: m.nextUpEnabled, deviceAutoplay: CreateObject("roDeviceInfo").IsAutoplayEnabled(), carry: carry, shuffle: isShuffling() })
     ' The Up Next button waits for the first plan (resolveNext).
     showUpNextButton(false)
     ' A phone's launch may play as its own profile, borrowed for this
@@ -989,15 +1025,16 @@ sub begin(intent as Object)
         m.identity = { server: view.origin, account: view.accountId, profile: view.profile.id }
     end if
     bufferingMode = m.bufferingMode
-    if party then bufferingMode = "never"
-    m.state = playback.session.create({ identity: m.identity, loads: m.loads, bufferingMode: bufferingMode, party: party })
+    if inParty() then bufferingMode = "never"
+    m.state = playback.session.create({ identity: m.identity, loads: m.loads, bufferingMode: bufferingMode, party: inParty() })
     m.titlePlayed = false
     current = platform.current()
     m.captionMode = util.text(current.captionMode)
+    noteNetwork(current.network)
     m.preview.tier = playback.trickplay.previewTier(current.memory)
     ' A scrub before the first plan shows the time alone.
     m.preview.manifest = playback.trickplay.pending()
-    platform.subscribe(m.top.owner, [platform.topic.CAPTION_MODE, platform.topic.MEMORY_LEVEL, platform.topic.CODEC_CAPABILITY, platform.topic.HDMI], "onPlatform")
+    platform.subscribe(m.top.owner, [platform.topic.CAPTION_MODE, platform.topic.MEMORY_LEVEL, platform.topic.CODEC_CAPABILITY, platform.topic.HDMI, platform.topic.NETWORK], "onPlatform")
     ' Hidden screens release their browse textures before any stream loads.
     platform.beforePlayback()
     startPosition = playback.intent.resumeAt(intent.resumeSeconds)
@@ -1005,9 +1042,13 @@ sub begin(intent as Object)
     ' A phone's launch names its own position (nav.player.startAt).
     phoneStart = nav.player.startSecondsOf(m.wanted)
     if util.isNumber(phoneStart) then startPosition = phoneStart
-    ' A screen joining others aims ahead of them (devicesLaunch), never past
-    ' the end.
-    if util.isObject(m.wanted) and util.isObject(m.wanted.transfer) and util.isNumber(intent.runtime) and intent.runtime > 0 and startPosition > intent.runtime - watchparty.catchup.END_MARGIN_SECONDS
+    if inChannel()
+        ' A channel starts where it is now: the tuned position plus the time
+        ' since the tune's answer, by this device's clock (tv.player).
+        startPosition = channelStartAt()
+    else if util.isObject(m.wanted) and util.isObject(m.wanted.transfer) and util.isNumber(intent.runtime) and intent.runtime > 0 and startPosition > intent.runtime - watchparty.catchup.END_MARGIN_SECONDS
+        ' A screen joining others aims ahead of them (devicesLaunch), never
+        ' past the end.
         startPosition = intent.runtime - watchparty.catchup.END_MARGIN_SECONDS
         if startPosition < m.wanted.transfer.position then startPosition = m.wanted.transfer.position
     end if
@@ -1016,7 +1057,15 @@ sub begin(intent as Object)
     ' worker's audio (the version's effective track) and no subtitle.
     m.picks = nav.player.tracksFor(m.wanted, intent.fileId)
     initial = playback.options.initialTracks(m.watch, m.preferences, m.picks)
-    playIntent = { contentId: m.itemId, fileId: intent.fileId, pinsVersion: intent.pinned, audioTracks: intent.audioTracks, effectiveAudioIndex: intent.effectiveAudioIndex, versions: intent.versions, audioIndex: initial.audioIndex, subtitleIndex: initial.subtitleIndex, audioLanguage: util.text(m.preferences.audioLanguage) }
+    playIntent = { contentId: m.itemId, fileId: intent.fileId, pinsVersion: intent.pinned, audioTracks: intent.audioTracks, effectiveAudioIndex: intent.effectiveAudioIndex, versions: intent.versions, opusPlays: intent.opusPlays, audioIndex: initial.audioIndex, subtitleIndex: initial.subtitleIndex, audioLanguage: util.text(m.preferences.audioLanguage) }
+    ' A channel's play is labelled and owns its progress
+    ' (playback.capabilities.startBody). It names no title: its stop is no
+    ' library session's.
+    if inChannel()
+        playIntent.origin = "tv"
+        playIntent.startWithinMs = channelStartWithin()
+        playIntent.contentId = ""
+    end if
     if initial.subtitleRule = playback.options.RULE_AUTO
         entries = playback.options.versionSubtitleEntries(m.version)
         if entries.Count() > 0
@@ -1037,7 +1086,7 @@ sub begin(intent as Object)
     end if
     ' A party's start mounts paused at the room's anchor (section 8.1),
     ' unless the room's command to play came first.
-    if party
+    if inParty()
         play.playIntent = m.party.wantsPlay
         if partyPreparing()
             playIntent.partyPreparation = { roomId: m.party.roomId, transitionId: m.party.transitionId }
@@ -1045,6 +1094,9 @@ sub begin(intent as Object)
         end if
     end if
     dispatch(play)
+    ' A channel's cards held focus while nothing played; the Video node
+    ' takes it back with the session, as for a title.
+    if inChannel() then applyFocus()
 end sub
 
 ' --- The reducer ----------------------------------------------------------------
@@ -1074,7 +1126,7 @@ sub execute(command as Object)
         m.flags.starting = true
         m.requests[api.playback.start(command, handleFor("onCommandAnswer"))] = command
     else if t = "replan"
-        m.requests[api.playback.replan(command, m.intent.audioTracks, handleFor("onCommandAnswer"))] = command
+        m.requests[api.playback.replan(command, m.intent, handleFor("onCommandAnswer"))] = command
     else if t = "progress"
         m.requests[api.playback.progress(command, handleFor("onCommandAnswer"))] = command
     else if t = "routeEvent"
@@ -1083,7 +1135,14 @@ sub execute(command as Object)
             m.top.getScene().callFunc("connectionRecovery", Val(command.body.diagnostics.headroom_kbps), Val(command.body.diagnostics.clean_played_ms))
         end if
     else if t = "job"
-        api.playback.job(command, api.newHandle(m.top.owner))
+        ' A channel's next start waits for the stop (streamStop.bs).
+        awaited = inChannel() and command.job.kind = "stop"
+        if awaited then handle = channelStopHandle() else handle = api.newHandle(m.top.owner)
+        api.playback.job(command, handle, awaited)
+    else if t = "orphanStart"
+        api.playback.orphanStart(command, api.newHandle(m.top.owner))
+    else if t = "dropStart"
+        api.playback.dropStart(command, api.newHandle(m.top.owner))
     else if t = "load"
         m.flags.starting = false
         if partyRefusesPlan(command.plan) then return
@@ -1114,9 +1173,11 @@ sub execute(command as Object)
     else if t = "partyEnded"
         partyEnded()
     else if t = "exit"
-        ' The server ended a session left paused too long: the page the
-        ' player returns to says so (closeWhenStopped).
+        ' The server ended a session left paused too long, or for a reason
+        ' the app was not told: the page the player returns to says so
+        ' (closeWhenStopped).
         if command.reason = "paused_timeout" then m.exitNotice = i18n.text("player.notice.pausedTimeout")
+        if command.reason = "session_gone" then m.exitNotice = i18n.text("error.playback_session_ended")
         ' Up Next's next episode follows the session it ends.
         if m.advance = invalid then leavePlayer()
     else if t = "done"
@@ -1198,14 +1259,17 @@ sub onWakeTimer()
         if type(m.current.sidecars) = "roArray" then fetchSidecar(m.current)
         tryAssign(m.current)
     end if
-    dispatch({ type: "wake" })
+    ' dispatch schedules the next wake, but only with a session.
+    if m.state = invalid then scheduleWake() else dispatch({ type: "wake" })
 end sub
 
 ' The reducer's next wake, the slot's deadlines, or the end of the wait for
-' sidecars, whichever comes first.
+' sidecars, whichever comes first. Between items there is no session
+' (clearSession), but the slot may still wait for the node to stop.
 sub scheduleWake()
     now = m.env.now()
-    wake = playback.session.nextWake(m.state, now, m.env.epoch())
+    wake = invalid
+    if m.state <> invalid then wake = playback.session.nextWake(m.state, now, m.env.epoch())
     wake = sooner(wake, playback.slot.wakeAt(m.slot))
     item = m.current
     if item <> invalid and not item.assigned then wake = sooner(wake, sidecarWaitEnds(item))
@@ -1237,6 +1301,7 @@ end function
 sub planLoaded(plan as Object)
     fileId = playback.intent.playingFile(plan, m.intent.fileId)
     m.version = playback.intent.versionOf(m.watch, fileId)
+    if inChannel() then channelPlanLoaded(plan, fileId)
     refreshMenus()
     if m.titlePlayed
         followPreviews(fileId)
@@ -1289,6 +1354,7 @@ sub prepare(item as Object)
     end if
     item.proxy = playback.media.isProxy(item.fields.url, base)
     if not item.reopen then log.info(LOG_TAG, "plan", playback.player.planFacts(item.plan, item.proxy))
+    if inChannel() then item.autoplay = not channelPaused()
     if not item.autoplay then m.pauseLoad = item.load
     if not item.reopen then startSidecars(item)
     ' A renewal refreshes the tokens first, unless they already were.
@@ -1430,8 +1496,23 @@ sub onPlatform(event as Object)
         if level = memory.level.PRESSURE or level = memory.level.CRITICAL then trimCache(sidecarCache(), 0)
         return
     end if
+    if event.type = platform.topic.NETWORK
+        if noteNetwork(event) then dispatch({ type: "networkChanged" })
+        return
+    end if
     m.requests[api.playback.outputContext(handleFor("onOutputProbed"))] = "outputContext"
 end sub
+
+' Keeps the network in use, and answers whether event moved the device to
+' another. A connection that drops and comes back on the same network did not
+' move, and one that is down names no network.
+function noteNetwork(event as Dynamic) as Boolean
+    if not util.isObject(event) or not util.isTrue(event.up) then return false
+    key = util.text(event.key)
+    moved = m.networkKey <> "" and key <> m.networkKey
+    m.networkKey = key
+    return moved
+end function
 
 sub onOutputProbed(event as Object)
     handle = event.getRoSGNode()
@@ -1484,6 +1565,8 @@ sub playItem(item as Object, waitedMs as Dynamic)
     m.subtitleCheck = invalid
     m.activeStarted = false
     m.settleUntil = invalid
+    m.leftPosition = invalid
+    if not playback.slot.isIdle(m.video.state) then m.leftPosition = m.video.position
     m.subtitleConfirmed = false
     m.recheckAt = invalid
     m.wroteAt = invalid
@@ -1591,6 +1674,7 @@ sub onVideoState()
         ' A plan adopted while the viewer had paused opens paused.
         m.pauseLoad = invalid
         m.video.control = "pause"
+        if inChannel() then channelOpenedPaused()
     end if
     ' A party member plays only while the room wants it to.
     partyHoldPause(videoState)
@@ -1652,7 +1736,7 @@ end sub
 ' Skip Intro and Up Next follow the session's source position once the load
 ' plays.
 sub onVideoPosition()
-    if m.leaving or m.activeLoad = invalid then return
+    if m.leaving or m.activeLoad = invalid or nodePosition() = invalid then return
     if reportVideoPosition() then m.top.devicePlayback = true
     ' A Watch Party seek's landing (PlayerParty.bs).
     partySettlePosition()
@@ -1669,16 +1753,37 @@ sub onVideoPosition()
     ' the seek left.
     seeking = util.isNumber(m.state.seekTarget) or m.state.player.seeking or util.isNumber(partyPosition(invalid))
     if not seeking then runSkip({ type: "position", seconds: position })
-    runUpNext({ type: "position", seconds: position })
+    ' Up Next opens for the seek's target, but plays nothing on from it.
+    runUpNext({ type: "position", seconds: position, seeking: seeking })
 end sub
+
+' The Video node's position, or invalid while it is still the one the
+' content before left: a node that closed without reporting "stopped"
+' (playback.slot) keeps that until just after the new content's "playing".
+' Content that opened there and was paused at once reports no other.
+function nodePosition() as Dynamic
+    position = m.video.position
+    if not util.isNumber(position) then return invalid
+    if m.leftPosition <> invalid and position = m.leftPosition and not (m.activePlayed and openedAt(position)) then return invalid
+    m.leftPosition = invalid
+    return position
+end function
+
+' Whether the active load opened at position (player seconds), give or take
+' a position report.
+function openedAt(position as Dynamic) as Boolean
+    if m.state = invalid or m.state.plan = invalid or m.state.plan.load <> m.activeLoad or not util.isNumber(m.state.plan.loadStart) then return false
+    return Abs(position - m.state.plan.loadStart) <= POSITION_STEP_SECONDS
+end function
 
 ' A paused reanchor briefly plays the replacement load before pausing it.
 ' Only the matching load in the intended state can settle the command.
 function reportVideoPosition() as Boolean
-    if not util.isNumber(m.video.position) then return false
+    position = nodePosition()
+    if position = invalid then return false
     sequence = m.seekSequence
     pausedSeek = util.isTrue(m.pausedRemoteSeek) and m.video.state = "paused"
-    dispatch({ type: "position", load: m.activeLoad, position: m.video.position, pausedSeek: pausedSeek })
+    dispatch({ type: "position", load: m.activeLoad, position: position, pausedSeek: pausedSeek })
     if not util.isTrue(m.deviceSeek) or sequence <> m.seekSequence then return false
     if m.state = invalid or m.state.plan = invalid or m.activeLoad <> m.state.plan.load or not m.state.plan.loadPlayed then return false
     if util.isTrue(m.pausedRemoteSeek) and not pausedSeek then return false
@@ -2634,6 +2739,7 @@ end function
 ' is done and the node has stopped.
 sub leavePlayer()
     if m.leaving then return
+    channelLeaving()
     notePlayedLast()
     closeOptionsPanel()
     m.leaving = true
@@ -2651,7 +2757,8 @@ end sub
 ' moved on to another title (advanceWhenDone told it then).
 sub notePlayedLast()
     if partyAwaitingStart() then return
-    if m.itemId = "" or m.leftSeries then return
+    ' A channel tells the page beneath nothing: it played no title of its own.
+    if m.itemId = "" or m.leftSeries or inChannel() then return
     nav.notePlayed(m.itemId, playingSeason(), playback.upNext.leftFinished(m.upNext, m.videoEnded), m.tracksSaved)
 end sub
 
@@ -2678,6 +2785,11 @@ sub showReducerError(command as Object, retryable as Boolean)
     m.flags.starting = false
     runSlot(playback.slot.halt(m.slot, m.video.state, m.env.now()))
     m.activeLoad = invalid
+    if inChannel()
+        closeOptionsPanel()
+        channelRefused(command, retryable)
+        return
+    end if
     showLocalError(playback.player.errorCopy(command), retryable, util.isTrue(command.serverUnreachable))
 end sub
 
@@ -2687,6 +2799,13 @@ end sub
 ' session exists, and Go Back; Go Back alone when nothing can be retried.
 ' The player keeps focus and highlights the buttons.
 sub showLocalError(copy as Object, retryable as Boolean, unreachable = false as Boolean)
+    ' A channel has no error screen: its card says the program cannot be
+    ' played, and the channel keys keep working (PlayerChannel.bs).
+    if inChannel()
+        closeOptionsPanel()
+        channelStartFailed(retryable)
+        return
+    end if
     closeOptionsPanel()
     ' Up Next closes as Keep Watching closes it; the end opens it again.
     if m.upNextPanel <> invalid then runUpNext({ type: "hide" })
@@ -2801,6 +2920,7 @@ sub exitPlayer()
         partyPanel(reason)
         return
     end if
+    channelLeaving()
     if m.state = invalid
         if not m.leaving then notePlayedLast()
         m.leaving = true
@@ -2810,14 +2930,19 @@ sub exitPlayer()
         m.advance = invalid
         leavePlayer()
     else
-        dispatch({ type: "back" })
+        ' Back does not wait for a start the server gave no clear answer. A
+        ' room closes its player as before.
+        dispatch({ type: "back", orphanStart: not inParty() })
     end if
 end sub
 
 ' --- Keys and the overlay ---------------------------------------------------------
 
 function onKeyEvent(key as String, press as Boolean) as Boolean
-    if m.leaving then return true
+    if m.leaving
+        if press and inChannel() then channelLastKey(key)
+        return true
+    end if
     if m.errorVisible
         if not press then return true
         if key = "back"
@@ -2829,6 +2954,8 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
         end if
         return true
     end if
+    ' A channel's own keys: Up and Down, its list, and its cards.
+    if inChannel() and channelKey(key, press) then return true
     if partyPreparing() then return countdownKey(key, press)
     if Instr(1, CONTROL_KEYS, "|" + key + "|") = 0 then return false
     if key = "options" and press then logFocus("options key")
@@ -2846,12 +2973,13 @@ end function
 ' overlay's keyFocus while they show; the screen's anchor under the error. A
 ' panel that reported itself with setOverlayFlags keeps the focus it took.
 sub applyFocus()
+    if inChannel() and m.channel.drawer <> invalid then return
     c = m.controls
     if c.options or c.upNext then return
     ' Watch Party's room panel over the player keeps focus until it closes
     ' (PlayerParty.bs, partyPanelClosed).
     if partyPanelOpen() then return
-    if m.errorVisible or partyPreparing()
+    if m.errorVisible or channelHoldsFocus() or partyPreparing()
         focusScreen()
     else if c.shown
         m.overlayFocus.setFocus(true)
@@ -2907,6 +3035,8 @@ sub dispatchControls(event as Object)
     m.overlay.shown = c.shown and not infoShown()
     if c.options then m.overlay.focusTarget = "" else m.overlay.focusTarget = c.focus
     drawCaptions()
+    ' refreshChrome's own event is followed by channelChrome, which draws it.
+    if event.type <> "playback" then channelLogoDraw()
     restyleSkipPills()
     scrubbing = playback.controls.isScrubbing(c)
     ' Observers of scrubbing read scrubPosition, so it is set first.
@@ -2936,6 +3066,14 @@ sub executeControl(command as Object)
         openMenu(command.menu)
     else if t = "openUpNext"
         openUpNext()
+    else if t = "goLive"
+        channelGoLive()
+    else if t = "openGuide"
+        channelOpenGuide()
+    else if t = "openChannels"
+        channelOpenList()
+    else if t = "channelStep"
+        channelStep(command.delta)
     else if t = "upNextBack"
         upNextStay("keepWatching")
     else if t = "activateSkip"
@@ -3011,6 +3149,7 @@ function togglePause() as String
         partyTransport("toggle")
         return ""
     end if
+    if inChannel() and channelToggled() <> "" then return "play"
     if m.current <> invalid and m.activeLoad <> invalid and m.current.load <> m.activeLoad then return ""
     if m.video.state = "playing"
         m.video.control = "pause"
@@ -3129,7 +3268,7 @@ function optionsState() as Object
         modelType: m.modelType,
         autoplay: m.autoplayNext,
         ' Auto-play next is Up Next's, which a party has not.
-        episode: m.intent.kind = "episode" and not inParty(),
+        episode: m.intent.kind = "episode" and not inParty() and not inChannel(),
         chapters: m.chapters,
         position: m.overlay.position,
         info: { series: m.overlay.series, title: m.overlay.title, tag: m.overlay.tag, year: m.intent.year, runtime: playback.options.runtimeText(m.intent.runtime, optionsWords().strings), overview: overview },
@@ -3168,7 +3307,7 @@ end sub
 function optionsWords() as Object
     if m.optionsCopy = invalid
         i18n.install()
-        m.optionsCopy = playback.options.words(m.global.strings)
+        m.optionsCopy = playback.options.words(i18n.table())
     end if
     return m.optionsCopy
 end function
@@ -3273,6 +3412,9 @@ end sub
 ' Holds the viewer's pick in a trackChange event until a plan plays it
 ' (settleTrackPicks); a newer pick of the same kind replaces it.
 sub stageTrackPick(event as Object)
+    ' A channel's track choice holds for its play and is not remembered
+    ' for the title: watching a channel changes nothing in the library.
+    if inChannel() then return
     pick = playback.trackPrefs.pick(event)
     if pick <> invalid then m.trackPicks[pick.kind] = pick
 end sub
@@ -3457,8 +3599,12 @@ end sub
 ' its chapters, for Chapters and the scrubber's ticks.
 sub readMarkers(fileId as String)
     m.markersFileId = fileId
-    m.markers = []
-    if util.isObject(m.version) then m.markers = playback.markers.fromVersion(m.version)
+    m.fileMarkers = []
+    if util.isObject(m.version) then m.fileMarkers = playback.markers.fromVersion(m.version)
+    m.markers = m.fileMarkers
+    ' A channel shows no skip pill and no marker band (spec section 5.12):
+    ' its logo alone keeps clear of the file's.
+    if inChannel() then m.markers = []
     m.overlay.markers = playback.markers.bands(m.markers)
     m.chapters = playback.chapters.fromVersion(m.version)
     m.overlay.chapters = m.chapters
@@ -3741,6 +3887,12 @@ sub commitSeek(position as Dynamic, resume = false as Boolean, pausedRemote = fa
         partyTransport("seek", position)
         return
     end if
+    ' A channel's seek never passes what the channel has aired, whichever
+    ' way it came: the remote, a voice command, a phone, a chapter.
+    if inChannel()
+        channelSought(resume)
+        position = channelSeekLimit(position)
+    end if
     ' Playing can resume before Video reports the landing position.
     ' reportVideoPosition clears this flag for the most recent seek.
     m.seekSequence = m.seekSequence + 1
@@ -3889,6 +4041,10 @@ end sub
 ' of the end (playback.session.endedEarly).
 sub endOfVideo(finished as Object)
     m.videoEnded = true
+    if inChannel()
+        channelEnded(util.isTrue(finished.early))
+        return
+    end if
     if m.upNext = invalid
         leavePlayer()
         return
@@ -4081,6 +4237,13 @@ sub advanceWhenDone()
     ' The session that timed out ended before this item; its notice does not
     ' carry over to this item's own exit.
     m.exitNotice = ""
+    ' A channel's play stopped: the play the tuner named meanwhile starts,
+    ' if there is one (PlayerChannel.bs).
+    if util.isTrue(chosen.channel)
+        clearSession()
+        channelStartPending()
+        return
+    end if
     ' It starts in this entry, not through a push, so it asks AppScene as a
     ' push does: a Watch Party this device joined while this title played
     ' is left before the next one starts (docs/watch-party.md section 9).
@@ -4163,6 +4326,7 @@ sub clearSession()
     m.overlayWatch = { played: false, audio: "", subtitle: "" }
     m.burnWanted = invalid
     m.followedMode = invalid
+    m.fileMarkers = []
     m.markers = []
     m.markersFileId = ""
     m.chapters = []
@@ -4178,6 +4342,8 @@ sub clearSession()
     dispatchControls({ type: "hide" })
     ' Replay's caption span was the episode's; replayCaptions ended it.
     m.controls.replay = invalid
+    ' No dispatch follows to schedule the stop's deadlines.
+    scheduleWake()
 end sub
 
 ' Drops the answers the episode before still waits for, but the profile's
@@ -4265,10 +4431,11 @@ sub refreshChrome()
     m.overlay.position = position
     if runtime = invalid then m.overlay.runtime = 0 else m.overlay.runtime = runtime
     busy = seeking or buffering or m.flags.starting or m.flags.reconnecting
-    dispatchControls({ type: "playback", position: position, runtime: runtime, paused: paused, busy: busy })
+    dispatchControls({ type: "playback", position: position, runtime: runtime, paused: paused, busy: busy, limit: channelLimit() })
     refreshOptions()
     partyReport()
     partyChrome()
+    channelChrome()
 end sub
 
 ' --- Requests ---------------------------------------------------------------------

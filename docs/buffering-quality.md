@@ -69,17 +69,27 @@ These never count:
 
 ### Remembering a slow connection
 
-- **The limit.** After Silo lowers quality on Auto, the server remembers a
-  limit for this Roku on this network for 24 hours. Later titles start on
-  Auto under it, so they don't buffer first and then drop.
+- **The limit.** After Silo lowers quality on Auto for a slow connection,
+  the server remembers a limit for this Roku on this network: 20 minutes the
+  first time, then 4 hours, then 24 hours, each time it happens again within
+  6 hours of the last. Lowerings within 10 minutes of each other count once.
+  Later titles start on Auto under the limit, so they don't buffer first and
+  then drop.
+- **When there is no limit.** If the video wasn't arriving slowly (for
+  example, the server was slow to produce it) or the Roku changed networks
+  while the video played, Silo still lowers quality for that playback, but
+  the server doesn't remember a limit. Roku can't measure how fast an
+  original file arrives, so buffering on one still counts as a slow
+  connection unless the Roku changed networks.
 - **What clears it:** **Restore quality**, **Reset** in Settings, a
   manual **Test speed** or automatic recovery speed test faster than the
   limit, sustained clean playback reported to a server with
   `connection_recovery_v1`, or expiry.
 - **Other networks.** A different home network or public address starts
   without a limit.
-- **Starting playback.** Auto plans with the server's latest speed reading for
-  this Roku. A 63 Mbps 4K remux on a 40 Mbps link starts on a version or
+- **Starting playback.** An initial Auto start uses a current speed test for
+  this Roku and omits the estimate when only a playback sample exists. With a
+  current test, a 63 Mbps 4K remux on a 40 Mbps link starts on a version or
   transcode that fits.
 
 ### Settings → Playback
@@ -167,7 +177,7 @@ the Roku-only rules in `autoQuality.bs` and spec section 9.7 go:
 | --- | --- |
 | Grace starts at the plan's (or a reload's) first frame | Grace starts at first play or the first wait before it; a replacement before the attempt has played keeps the attempt's grace |
 | A stall counts only from first to latest media arrival | A stall is wall-clock time outside an outage; an outage is media silence (section 5.2) |
-| 30-minute estimate TTL, carried across Retry and restarts | Kept step-down estimate for the playback attempt only; the server's learned limit (24 h) carries a slow link across attempts |
+| 30-minute estimate TTL, carried across Retry and restarts | Kept step-down estimate for the playback attempt only; the server's learned limit (20 minutes, 4 hours, then 24 hours) carries a slow link across attempts |
 | Refusal hold, 5 min doubling to 30 min | `REARM_AFTER_UNADOPTED_MS = 60000`; `NO_LOWER_COOLDOWN_MS = 300000` for a no-lower result |
 | A step-down is queued at AUTOMATIC rank and any request may displace it | A lowering that can't be sent now fails (`replan_failed`), as the shared spec requires; it is never queued |
 | Auto's refusals are silent | "Can't lower quality for this video" once per title, per the shared spec |
@@ -205,9 +215,21 @@ Party on Roku, so the controller never suspends.
   still runs and sends the same replans without those fields. One function in
   `playback.capabilities` strips them, as Apple's `permittedMembers` and
   Android's `gatedForBufferingQuality` do.
-- **Lowering on Auto.** A `quality_change` with `quality_preference: "auto"`,
-  the step-down estimate, `bandwidth_estimate_source: "observed_rebuffer"`,
-  and `observed_throughput_kbps` when section 5.3 measured one.
+- **Lowering on Auto.** A `quality_change` with `quality_preference: "auto"`
+  and the step-down estimate. The server learns a limit only when
+  `bandwidth_estimate_source` is `"observed_rebuffer"`, so the lowering sends
+  that source only in these cases (the shared spec's *Slow-link evidence*):
+  - The plan's throughput (section 5.3) is below its delivered bitrate. The
+    lowering also sends that throughput as `observed_throughput_kbps`.
+  - The plan is progressive, which Roku can't measure, and the attempt has
+    played. The lowering omits `observed_throughput_kbps`. This is the shared
+    spec's web exception, for the same reason: without a learned limit, every
+    title on a slow link would start too high and stall.
+
+  Otherwise the estimate goes without a source: the server plans under it and
+  records nothing. A plan that was playing when the Roku moved to another
+  network never sends `bandwidth_estimate_source` (a drop and return on the
+  same network does not count).
 - **Lowering a picked quality** (after **Lower quality**). A `quality_change`
   with the lower rung's label and no estimate.
 - **Client replans** (track change, seek reanchor, recovery, output change).
@@ -336,7 +358,7 @@ stops being the playing plan: replaced, stopped, failed or a new attempt.
   from sending an outgrown slow probe:
   - A held settled server probe (`lower_bound` false) or unsent result
     (`m.conn.unsent`, a test result the server never answered for) is
-    outgrown when it predates the clean window
+    outgrown when it is still current, predates the clean window
     (`measured_at <= now - Int(clean_played_ms / 1000)`), is below
     `bandwidth_probe_target_kbps` when that is known and positive, and
     `headroom_kbps >= ceil(probe.kbps * 1.25)`
@@ -427,10 +449,10 @@ and Android follows the one hop without credentials. Roku can do neither.
   serves every chunk. It is a separate operation because the probe is a raw
   byte route, which may not answer JSON (silo-server branch
   `feat/bandwidth-probe-target`, not yet proposed upstream).
-- **Without it,** Roku runs no speed test. It still reads the connection,
-  shows the reading the server holds (playback samples), and sends that
-  reading on starts. It does not measure the API path in place of the media
-  path; the shared spec forbids that.
+- **Without it,** Roku runs no speed tests. It still reads the connection and
+  shows any playback sample the server holds without sending it on starts. As
+  the shared spec requires, it never measures the API path in place of the
+  media path.
 
 **Results.** Results go to `POST /api/v2/playback/bandwidth-probe/results`
 with `{kbps, bytes, duration_ms, transport, lower_bound?, manual?}`. The two
@@ -531,8 +553,8 @@ same 1000 ms rule (and also feed `headroom_kbps` under
   Resume), so there is no foreground trigger.
 - **Order of a check.**
   1. Read the capabilities and `GET /api/v2/playback/connection` at once, even
-     during playback, so a start a few seconds after launch already carries
-     the reading. Every connection read waits up to 1000 ms for a
+     during playback, so a start a few seconds after launch can use a current
+     speed test. Every connection read waits up to 1000 ms for a
      `plan_summary` already in flight (section 4.5, Order) and is adopted as
      the server answers it.
   2. After a 5 s quiet delay, read again, then run a quick test, if all of
@@ -581,10 +603,14 @@ same 1000 ms rule (and also feed `headroom_kbps` under
 - **Metered.** Roku reports no metered links, so every link is unmetered and
   automatic tests are allowed. The shared spec's rule for platforms that can't
   report link type applies; a TV isn't a phone or tablet.
-- **Start estimate.** A start sends the higher of the current probe and the
-  current playback sample, as `bandwidth_estimate_kbps` with source `probe`,
-  for the same server and network. Apple and Android also label a sample-based
-  figure `probe`.
+- **Start estimate.** Initial Auto starts send `bandwidth_estimate_kbps` and,
+  when supported, `bandwidth_estimate_source` `probe` only when a current
+  speed test exists for this device, server, and network at start time. Lower
+  bounds and a local result whose POST got no response qualify, and a higher
+  current playback sample can raise the estimate. Without a current test,
+  including one that expires while the app stays open, the start omits both
+  fields because a sample alone can reflect stream pace. Samples still feed
+  Settings and test scheduling.
 - **Older servers.** Against a server without `connection_speed_v1`, Roku runs
   no tests and sends no estimate. Apple and Android do the same.
 

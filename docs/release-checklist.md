@@ -157,7 +157,10 @@ and [developer tools](https://developer.roku.com/dev/docs/dev-tools).
   server: Launch and Input. Expected: plays directly at the server's resume
   point, with no profile picker and no resume prompt; a series plays its play
   target (spec 8.3); a season plays its series' target.
-- [ ] A made-up `contentId` opens Home (spec 10.1).
+- [ ] Launch and Input for `mediaType=live` with a scheduled station and
+  a live source. Check playback, return to the guide, an unavailable ID,
+  a profile without TV access and a profile switch during lookup.
+- [ ] A made-up catalog `contentId` opens Home (spec 10.1).
 - [ ] Signed out: the link waits through sign-in, then plays.
 - [ ] Profile rule (spec 10.1): never a child profile; PIN-locked profiles
   skipped until Roku rules on PIN prompts.

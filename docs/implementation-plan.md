@@ -183,7 +183,8 @@ objects from a server conversion (E-AC-3 conversion is channel surround only).
   and Arabic titles on the 512 MB device; if a `Label` does not fall back to a
   system font for missing glyphs, catalog metadata uses Roku's system font and
   the chrome keeps Inter (a spec section 5.9 deviation).
-- **Package:** PNG artwork compressed, a CI budget of 3.5 MB, the Milestone 1 total
+- **Package:** PNG artwork compressed, everything else deflated at level 9
+  (`scripts/compress-package.js`), a CI budget of 3.5 MB, the Milestone 1 total
   at most 2.5 MB.
 
 ## 4. Architecture
@@ -354,7 +355,7 @@ functions, and set nodes.
   (`catalog.art.serverPath`), as the other apps do.
 - **Hero:** the backdrop decodes at its displayed rectangle: 1229×756 on FHD and
   819×504 on HD and on the low tier (a spec section 5.9 deviation for low-tier
-  sharpness). The cross-fade starts only after the incoming Poster reports
+  sharpness), or 300×185 for a poster in a backdrop's place. The cross-fade starts only after the incoming Poster reports
   `loadStatus="ready"`, and the outgoing Poster's `uri` is cleared when the fade
   ends.
 
