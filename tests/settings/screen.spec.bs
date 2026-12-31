@@ -4,6 +4,7 @@ import "pkg:/source/platform/topics.bs"
 import "pkg:/source/settings/settings.bs"
 import "pkg:/source/tests/helpers/scene.bs"
 import "pkg:/source/tests/helpers/settings.bs"
+import "pkg:/source/tv/ui.bs"
 
 namespace tests
     @suite("settings screen")
@@ -49,6 +50,8 @@ namespace tests
 
         protected override sub afterEach()
             for each child in m.top.getChildren(-1, 0)
+                ' As the app does: a page let go hears no more of the gate.
+                if child.subtype() = "SettingsScreenProbe" then child.callFunc("onRelease")
                 if child.subtype() = "SettingsScreenProbe" or child.subtype() = "ThemeMusicProbe" then m.top.removeChild(child)
             end for
             if m.global.hasField("themeMusic") then m.global.removeField("themeMusic")
@@ -750,6 +753,254 @@ namespace tests
             m.assertInvalid(node.findNode("playback.confirmReset"), "failed state blocks reset dialog")
             m.assertEqual(tests.scene.sent().Count(), before + 1)
             m.assertEqual(tests.scene.sent()[before].request.path, "/api/v2/settings/values/effective")
+        end sub
+
+        @describe("Live TV buffer")
+
+        ' The Playback pane, with a capability document that has more.
+        function playbackPane(more = {} as Object) as Object
+            node = m.screen()
+            m.top.callFunc("sceneSession", { status: "signed_in", origin: "https://home.example", profile: { id: "p-1" } })
+            body = { state: "available", allowed: true, supported_modes: ["live"], live_buffer_default_seconds: 5 }
+            body.Append(more)
+            tv.ui.remember(tv.ui.currentKey(), { ok: true, status: 200, body: body }, tv.ui.ask())
+            tests.scene.answer(tests.scene.last("/api/v2/settings/contract"), tests.settingsData.manifest())
+            node.callFunc("pressKey", "down")
+            node.callFunc("pressKey", "down")
+            return node
+        end function
+
+        function readKeys() as Object
+            return tests.scene.last("/api/v2/settings/values/effective").request.query.keys
+        end function
+
+        ' Answers the setting's own read, then the one of the other rows.
+        sub answerReads(value as Integer, source as String)
+            m.assertEqual(m.readKeys(), [settings.LIVE_BUFFER_KEY, settings.ON_SCREEN_LOGOS_KEY])
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), { items: [{ key: settings.LIVE_BUFFER_KEY, value: value, source: source }] })
+            m.assertFalse(util.contains(m.readKeys(), settings.LIVE_BUFFER_KEY))
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+        end sub
+
+        @it("is read apart from the other rows, saved for this Roku, and removed for the server's default")
+        sub _()
+            node = m.playbackPane()
+            m.answerReads(5, "default")
+            row = node.findNode(settings.LIVE_BUFFER_KEY)
+            m.assertEqual([row.getChild(2).text, row.findNode("value").text], ["Live TV buffer", "Server default (5 seconds extra)"])
+            node.callFunc("pressKey", "right")
+            for i = 1 to 20
+                if not row.findNode("focus").visible then node.callFunc("pressKey", "down")
+            end for
+            m.assertTrue(Instr(1, node.findNode("footer").text, "stalls less") > 0)
+            path = "/api/v2/settings/values/" + settings.LIVE_BUFFER_KEY
+            for each choice in [{ picked: 3, method: "PUT", body: { value: 10 }, value: 10, source: "profile_device", label: "10 seconds extra" }, { picked: 0, method: "DELETE", body: invalid, value: 5, source: "default", label: "Server default (5 seconds extra)" }]
+                node.callFunc("pressKey", "OK")
+                picker = node.callFunc("pickerNode")
+                picker.picked = choice.picked
+                picker.closed = true
+                write = tests.scene.last(path)
+                m.assertEqual([write.request.method, write.request.query.scope, write.request.body], [choice.method, "profile_device", choice.body])
+                tests.scene.answer(write, {})
+                m.answerReads(choice.value, choice.source)
+                m.assertEqual(node.findNode(settings.LIVE_BUFFER_KEY).findNode("value").text, choice.label)
+            end for
+        end sub
+
+        @it("costs no other row when the server refuses the key, and is not asked for without live channels or a default")
+        sub _()
+            node = m.playbackPane()
+            m.assertEqual(m.readKeys(), [settings.LIVE_BUFFER_KEY, settings.ON_SCREEN_LOGOS_KEY])
+            tests.scene.refuse(tests.scene.last("/api/v2/settings/values/effective"), 422)
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+            m.assertInvalid(node.findNode(settings.LIVE_BUFFER_KEY))
+            m.assertEqual(node.findNode("playback.preferred_quality").findNode("value").text, "Auto")
+            for each more in [{ supported_modes: ["scheduled"] }, { live_buffer_default_seconds: invalid }]
+                node = m.playbackPane(more)
+                m.assertEqual(m.readKeys(), [settings.ON_SCREEN_LOGOS_KEY])
+                tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), { items: [] })
+                tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+                m.assertInvalid(node.findNode(settings.LIVE_BUFFER_KEY))
+            end for
+        end sub
+
+        @describe("Live TV access that changes while Settings is open")
+
+        ' A capability answer that says other than the last, as any reader of it
+        ' keeps it.
+        sub access(more as Object)
+            body = { state: "available", allowed: true, supported_modes: ["live"], live_buffer_default_seconds: 5 }
+            body.Append(more)
+            tv.ui.remember(tv.ui.currentKey(), { ok: true, status: 200, body: body }, tv.ui.ask(), true)
+        end sub
+
+        function rowFocused(node as Object, id as String) as Boolean
+            row = node.findNode(id)
+            return row <> invalid and row.findNode("focus").visible
+        end function
+
+        ' How many requests node sent since it was named here. Other cases can
+        ' leave a page behind that hears the same gate.
+        function sentBy(node as Object) as Integer
+            count = 0
+            for each entry in tests.scene.sent()
+                if entry.handle.owner = node.owner then count = count + 1
+            end for
+            return count
+        end function
+
+        @it("takes the rows away at once, without a read, and focus goes to the row after them")
+        sub _()
+            for each focused in [settings.LIVE_BUFFER_KEY, "playback.preferred_quality"]
+                node = m.playbackPane()
+                m.answerReads(5, "default")
+                m.focusRow(node, focused)
+                node.owner = "settings-access"
+                m.access({ allowed: false })
+                m.assertInvalid(node.findNode(settings.LIVE_BUFFER_KEY))
+                m.assertEqual(m.sentBy(node), 0)
+                if focused = settings.LIVE_BUFFER_KEY
+                    m.assertTrue(m.oneFocused(node))
+                else
+                    m.assertTrue(m.rowFocused(node, focused))
+                end if
+                node.callFunc("onRelease")
+            end for
+        end sub
+
+        ' Whether one row of the pane, and only one, shows focus.
+        function oneFocused(node as Object) as Boolean
+            count = 0
+            for each row in node.findNode("rows").getChildren(-1, 0)
+                fill = row.findNode("focus")
+                if fill <> invalid and fill.visible then count = count + 1
+            end for
+            return count = 1
+        end function
+
+        @it("reads the rows that come, and focus stays on its row below them")
+        sub _()
+            node = m.playbackPane({ allowed: false })
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+            node.callFunc("pressKey", "right")
+            for i = 1 to 30
+                node.callFunc("pressKey", "down")
+            end for
+            last = invalid
+            for each row in node.findNode("rows").getChildren(-1, 0)
+                fill = row.findNode("focus")
+                if fill <> invalid and fill.visible then last = row.id
+            end for
+            m.access({})
+            m.answerReads(5, "default")
+            m.assertNotInvalid(node.findNode(settings.LIVE_BUFFER_KEY))
+            m.assertTrue(m.rowFocused(node, last), last)
+        end sub
+
+        @it("closes the choice of a row that went, and ignores an answer that changes nothing")
+        sub _()
+            node = m.playbackPane()
+            m.answerReads(5, "default")
+            m.focusRow(node, settings.LIVE_BUFFER_KEY)
+            node.callFunc("pressKey", "OK")
+            node.owner = "settings-access"
+            m.access({ home_rows: true })
+            m.assertNotInvalid(node.callFunc("pickerNode"))
+            m.assertEqual(m.sentBy(node), 0)
+            m.access({ supported_modes: ["scheduled"] })
+            m.assertInvalid(node.callFunc("pickerNode"))
+            m.assertInvalid(node.findNode(settings.LIVE_BUFFER_KEY))
+        end sub
+
+        @it("drops the rows although their values were still being read")
+        sub _()
+            node = m.playbackPane()
+            m.access({ allowed: false })
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+            m.assertInvalid(node.findNode(settings.LIVE_BUFFER_KEY))
+            m.assertEqual(node.findNode("playback.preferred_quality").findNode("value").text, "Auto")
+        end sub
+
+        @describe("Channel logos on screen")
+
+        sub answerLogos(value as Boolean, source as String)
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), { items: [{ key: settings.ON_SCREEN_LOGOS_KEY, value: value, source: source }] })
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+        end sub
+
+        ' The last read or write of this Roku's brightness.
+        function brightnessRequest() as Dynamic
+            found = invalid
+            for each entry in tests.scene.sent()
+                if util.text(entry.request.op) = "logoHdr" then found = entry
+            end for
+            return found
+        end function
+
+        sub focusRow(node as Object, id as String)
+            node.callFunc("pressKey", "right")
+            for i = 1 to 20
+                if not node.findNode(id).findNode("focus").visible then node.callFunc("pressKey", "down")
+            end for
+        end sub
+
+        @it("shows where the server has Live TV, and is saved for the profile before this Roku's own value goes")
+        sub _()
+            node = m.playbackPane({ supported_modes: ["scheduled"] })
+            m.answerLogos(true, "profile_device")
+            row = node.findNode(settings.ON_SCREEN_LOGOS_KEY)
+            m.assertEqual([row.getChild(2).text, row.findNode("value").text, row.findNode("customBadge").visible], ["Channel logos on screen", "On", true])
+            m.focusRow(node, settings.ON_SCREEN_LOGOS_KEY)
+            m.assertTrue(Instr(1, node.findNode("footer").text, "burn-in") > 0)
+            path = "/api/v2/settings/values/" + settings.ON_SCREEN_LOGOS_KEY
+            node.callFunc("pressKey", "OK")
+            write = tests.scene.last(path)
+            m.assertEqual([write.request.method, write.request.query.scope, write.request.body], ["PUT", "profile", { value: false }])
+            tests.scene.answer(write, {})
+            clear = tests.scene.last(path)
+            m.assertEqual([clear.request.method, clear.request.query.scope], ["DELETE", "profile_device"])
+            tests.scene.answer(clear, {})
+            m.answerLogos(false, "profile")
+            row = node.findNode(settings.ON_SCREEN_LOGOS_KEY)
+            m.assertEqual([row.findNode("value").text, row.findNode("customBadge").visible, row.findNode("focus").visible], ["Off", false, true])
+            m.assertInvalid(node.findNode("tv.logoHdrBrightness"), "nothing to dim")
+            ' Without Live TV neither row shows, and nothing is asked.
+            m.top.removeChild(node)
+            node = m.playbackPane({ state: "disabled" })
+            m.assertFalse(util.contains(m.readKeys(), settings.ON_SCREEN_LOGOS_KEY))
+            tests.scene.answer(tests.scene.last("/api/v2/settings/values/effective"), tests.settingsData.values())
+            m.assertInvalid(node.findNode(settings.ON_SCREEN_LOGOS_KEY))
+        end sub
+
+        @it("keeps the brightness in HDR on this Roku, and Reset playback puts it back")
+        sub _()
+            node = m.playbackPane()
+            read = m.brightnessRequest()
+            m.assertEqual([read.request.storage, read.request.viewer], ["tvPrefs", "https://home.example||p-1"])
+            tests.scene.answer(read, { logoHdr: 60 })
+            m.answerLogos(true, "default")
+            m.assertEqual(node.findNode("tv.logoHdrBrightness").findNode("value").text, "60%")
+            m.assertInvalid(node.findNode("playback.resetForDevice"))
+            m.focusRow(node, "tv.logoHdrBrightness")
+            node.callFunc("pressKey", "OK")
+            picker = node.callFunc("pickerNode")
+            titles = []
+            for each option in picker.options.items
+                titles.Push(option.title)
+            end for
+            m.assertEqual([titles.Join("|"), picker.options.chosen], ["Off|20%|40%|60%|80%|100%", 3])
+            picker.picked = 0
+            picker.closed = true
+            m.assertEqual(m.brightnessRequest().request.percent, 0)
+            tests.scene.answer(m.brightnessRequest(), { logoHdr: 0 })
+            row = node.findNode("tv.logoHdrBrightness")
+            m.assertEqual([row.findNode("value").text, row.findNode("focus").visible], ["Off", true])
+            node.callFunc("pressKey", "down")
+            node.callFunc("pressKey", "OK")
+            node.findNode("playback.confirmReset").choice = "confirm"
+            m.assertEqual(m.brightnessRequest().request.percent, 60)
+            tests.scene.answer(m.brightnessRequest(), { logoHdr: 60 })
+            m.assertEqual(node.findNode("tv.logoHdrBrightness").findNode("value").text, "60%")
         end sub
 
         @describe("Subtitles profile scope, override clearing, and quiet note")

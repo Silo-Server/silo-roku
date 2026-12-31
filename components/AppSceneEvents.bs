@@ -1,0 +1,188 @@
+import "pkg:/source/api/client.bs"
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/platform/topics.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/events.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/ui.bs"
+import "pkg:/source/util/values.bs"
+import "pkg:/source/watchparty/wire.bs"
+
+' The app's one connection to the server's events socket, kept for the open
+' profile whatever screen shows (spec section 5.12). Each connection needs a
+' ticket minted for the profile; one that closes (the server ends them after
+' five minutes) is opened again, first after 1 s and then doubling to 30 s.
+' Screens hear it as platform.topic.USER_STATE (Home),
+' platform.topic.TV_CHANGE (components/tv/tvSocket.bs) and
+' platform.topic.TV_SESSION_ENDED (the live player).
+'
+' Every frame about channels or the guide, the snapshot each connection
+' begins with included, reads the profile's TV capability again into tv.ui's
+' gate, which the shell, Home, Settings, and deep links read. While nothing is
+' connected, as on a Roku without roWebSocket, a slow poll stands in for the
+' frames.
+
+const EVENTS_OWNER = "events"
+' The first connection leaves the launch's own requests alone.
+const EVENTS_START_SECONDS = 5
+const EVENTS_POLL_SECONDS = 120
+const EVENTS_RECONNECT_MAX_SECONDS = 30
+
+sub eventsInit()
+    ' The account signed in; whose connection it is ("" for nobody's); the
+    ' ticket's request, the Task, and the capability read in flight; and
+    ' whether a frame came during that read.
+    m.events = { account: "", key: "", identity: invalid, mint: invalid, task: invalid, live: false, backoff: 1, tvRead: invalid, tvAsked: 0, tvAgain: false }
+    m.eventsTimer = m.top.findNode("eventsTimer")
+    m.eventsTimer.observeField("fire", "eventsOpen")
+    m.eventsPoll = m.top.findNode("eventsPoll")
+    m.eventsPoll.duration = EVENTS_POLL_SECONDS
+    m.eventsPoll.observeField("fire", "onEventsPoll")
+    if not m.global.hasField("tvGate") then m.global.addFields({ tvGate: {} })
+    m.global.observeField("tvGate", "eventsLeaveTv")
+    if not m.global.hasField("tvEventsLive") then m.global.addFields({ tvEventsLive: false })
+end sub
+
+' Called for each session. Another profile, account, or server ends the
+' connection and the reads of the one before. A phone's borrowed identity
+' has none: the server offers it no channels.
+sub eventsSessionChanged()
+    e = m.events
+    key = ""
+    view = m.apiSession
+    ' Two accounts on a server can have the same profile ID, and the gate's
+    ' key names only the server and the profile.
+    account = util.text(view.accountId)
+    if account <> e.account then m.global.tvGate = {}
+    e.account = account
+    if view.status = "signed_in" and util.isObject(view.profile) and not util.isObject(view.borrowed) then key = view.origin + "|" + view.accountId + "|" + view.profile.id
+    if key = e.key then return
+    m.eventsTimer.control = "stop"
+    m.eventsPoll.control = "stop"
+    eventsDrop(e.mint)
+    eventsDrop(e.tvRead)
+    if e.task <> invalid
+        e.task.unobserveField("frame")
+        e.task.cancelled = true
+    end if
+    m.global.tvEventsLive = false
+    e.Append({ key: key, identity: sessionIdentity(), mint: invalid, task: invalid, live: false, backoff: 1, tvRead: invalid, tvAgain: false })
+    if key = "" then return
+    m.eventsTimer.duration = EVENTS_START_SECONDS
+    m.eventsTimer.control = "start"
+    m.eventsPoll.control = "start"
+end sub
+
+sub eventsDrop(handle as Dynamic)
+    if handle = invalid then return
+    handle.unobserveField("status")
+    apiCancel(handle.requestId)
+end sub
+
+function eventsSend(request as Object, callback as String) as Object
+    handle = api.newHandle(EVENTS_OWNER)
+    handle.observeField("status", callback)
+    request.fence = m.events.identity
+    apiSend(request, handle)
+    return handle
+end function
+
+sub eventsOpen()
+    m.events.mint = eventsSend({ method: "POST", path: "/api/v2/events/ws-ticket", auth: "profile", secret: true }, "onEventsTicket")
+end sub
+
+sub onEventsTicket(event as Object)
+    e = m.events
+    if e.mint = invalid or not e.mint.isSameNode(event.getRoSGNode()) then return
+    result = api.resultOf(e.mint)
+    e.mint = invalid
+    ' An older server has no events socket: the poll stands in.
+    if result.status = 404 then return
+    ticket = ""
+    if result.ok then ticket = watchparty.wire.ticket(result.body, "silo.events.v2")
+    if ticket = ""
+        eventsRetry()
+        return
+    end if
+    e.task = CreateObject("roSGNode", "EventsTask")
+    e.task.observeField("frame", "onEventsFrame")
+    ' http becomes ws, and https wss.
+    e.task.binding = { url: "ws" + Mid(e.identity.server, 5) + "/api/v2/events/ws?channels=user_state,tv", ticket: ticket, profile: e.identity.profile, lifetime: result.body.max_connection_seconds }
+    e.task.control = "run"
+end sub
+
+sub eventsRetry()
+    e = m.events
+    m.eventsTimer.duration = e.backoff
+    m.eventsTimer.control = "start"
+    e.backoff = e.backoff * 2
+    if e.backoff > EVENTS_RECONNECT_MAX_SECONDS then e.backoff = EVENTS_RECONNECT_MAX_SECONDS
+end sub
+
+sub onEventsFrame(event as Object)
+    if m.events.task <> invalid and m.events.task.isSameNode(event.getRoSGNode()) then eventsFrame(event.getData())
+end sub
+
+sub eventsFrame(frame as Object)
+    e = m.events
+    if frame.kind = "closed" or frame.kind = "unsupported"
+        e.task = invalid
+        e.live = false
+        m.global.tvEventsLive = false
+        if frame.kind = "closed" then eventsRetry()
+    else if frame.kind = "subscribed"
+        e.live = true
+        e.backoff = 1
+        m.global.tvEventsLive = frame.tv
+    else if frame.kind = "userState"
+        platformPublish({ type: platform.topic.USER_STATE })
+    else if frame.kind = tv.events.SESSION_ENDED
+        platformPublish({ type: platform.topic.TV_SESSION_ENDED, sessionId: frame.sessionId, reason: frame.reason })
+    else
+        eventsReadTv()
+        platformPublish({ type: platform.topic.TV_CHANGE, kind: frame.kind, revision: frame.revision })
+    end if
+end sub
+
+sub onEventsPoll()
+    if m.events.live then return
+    eventsReadTv()
+    platformPublish({ type: platform.topic.USER_STATE })
+end sub
+
+' Reads the capability. Frames that come while it is being read ask for one
+' more read after it, however many they are.
+sub eventsReadTv()
+    e = m.events
+    e.tvAgain = e.tvRead <> invalid
+    if e.tvAgain then return
+    e.tvAsked = tv.ui.ask()
+    e.tvRead = eventsSend(tv.api.capabilities(), "onEventsTv")
+end sub
+
+' A failed read keeps the last answer (tv.ui.remember).
+sub onEventsTv(event as Object)
+    e = m.events
+    if e.tvRead = invalid or not e.tvRead.isSameNode(event.getRoSGNode()) then return
+    result = api.resultOf(e.tvRead)
+    e.tvRead = invalid
+    tv.ui.remember(tv.ui.sessionKey(m.apiSession), result, e.tvAsked, true)
+    if e.tvAgain then eventsReadTv()
+    ' Also when the answer is the one already known.
+    eventsLeaveTv()
+end sub
+
+' The profile lost Live TV while a scheduled channel plays, whoever read it:
+' its player closes and Home opens, at once or when what covers the player
+' goes. The Live TV page does the same for itself (shellApplyTv).
+sub eventsLeaveTv()
+    if m.apiSession = invalid then return
+    key = tv.ui.sessionKey(m.apiSession)
+    if not tv.ui.resolved(key) or tv.ui.available(key) then return
+    for each entry in m.navStack.entries
+        if entry.route = nav.route.PLAYER and tv.player.channelOf(entry.params) <> invalid
+            navSwitchTab(nav.route.HOME, {}, entry.id)
+            return
+        end if
+    end for
+end sub
