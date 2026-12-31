@@ -162,6 +162,7 @@ SHARDS = [
     ("tv-live-hevc-errors", ["tv/liveHevcErrors.spec.bs"]),
     ("tv-live-steps", ["tv/liveSteps.spec.bs"]),
     ("tv-live-lists", ["tv/liveLists.spec.bs"]),
+    ("tv-channel-list", ["tv/channelList.spec.bs"]),
     ("tv-lists", ["tv/keyRepeat.spec.bs", "tv/listing.spec.bs"]),
     ("tv-access", ["tv/access.spec.bs"]),
     ("tv-search-page", ["tv/searchPage.spec.bs"]),
