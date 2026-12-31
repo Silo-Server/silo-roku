@@ -114,6 +114,9 @@ namespace playback.options
     ' Subtitle codecs Roku can only show burned in (no bitmap capability is
     ' claimed, spec section 9.7).
     const BITMAP_CODECS = "|pgs|pgssub|hdmv_pgs_subtitle|dvd_subtitle|dvdsub|vobsub|dvb_subtitle|dvbsub|xsub|"
+    ' The formats beside TEXT_CODECS that the server delivers (its
+    ' SubtitleFormatDeliverableV3).
+    const DELIVERED_BITMAP_CODECS = "|pgs|pgssub|hdmv_pgs_subtitle|dvd_subtitle|dvdsub|vobsub|dvb_subtitle|dvbsub|dvb_teletext|"
     ' The codecs silo-server shows as text (isTextSubtitleV3): a start names
     ' only these for Auto, since any other codec, teletext included, the
     ' server can only burn in or refuse (startSubtitle).
@@ -1201,11 +1204,13 @@ namespace playback.options
         if playback.values.isArray(audioTracks) and audioIndex >= 0 and audioIndex < audioTracks.Count() and util.isObject(audioTracks[audioIndex])
             audioLang = util.text(audioTracks[audioIndex].language)
         end if
-        found = autoSubtitle(autoSpec.entries, autoSpec.prefs, audioLang)
+        refusals = []
+        if playback.values.isArray(autoSpec.refused) then refusals = autoSpec.refused
+        found = autoSubtitle(autoSpec.entries, autoSpec.prefs, audioLang, refusals)
         if found = invalid or not util.isNumber(found.combined_index) or burnOnly(found) then return -1
         if Instr(1, TEXT_CODECS, "|" + LCase(util.text(found.codec).Trim()) + "|") = 0 then return -1
         ordinal = Int(found.combined_index)
-        if playback.values.isArray(autoSpec.refused) and util.contains(autoSpec.refused, ordinal) then return -1
+        if util.contains(refusals, ordinal) then return -1
         return ordinal
     end function
 
@@ -1336,11 +1341,12 @@ namespace playback.options
             index = currentAudio(plan, version)
             audioLanguage = ""
             if index >= 0 then audioLanguage = util.text(tracks[index].language)
-            entry = autoSubtitle(subtitleEntries(plan), initial.subtitlePrefs, audioLanguage)
+            refusals = playback.refusedSubtitles.forFile(refusedStore, origin, util.text(plan.effective_media_file_id))
+            entry = autoSubtitle(subtitleEntries(plan), initial.subtitlePrefs, audioLanguage, refusals)
             ' A track the server already refused for this file this
             ' session (playback.refusedSubtitles) is not asked for again:
-            ' Auto plays none, as the readout says.
-            if entry <> invalid and not playback.refusedSubtitles.noted(refusedStore, origin, util.text(plan.effective_media_file_id), entry.combined_index) then target = entry.track_id
+            ' Auto plays none, or the fallback language, as the readout says.
+            if entry <> invalid and not util.contains(refusals, entry.combined_index) then target = entry.track_id
         end if
         if target = current then return invalid
         selection = keepAudio(plan)
@@ -1356,11 +1362,15 @@ namespace playback.options
     ' chooses, the best of all; with the audio already in the language, mode
     ' auto chooses only that language's forced track, when forced subtitles
     ' are shown; otherwise the best track in the language, else, with forced
-    ' subtitles shown, the best forced track. The fallback language's track
-    ' (fallbackSubtitle) comes before all of these but the last chosen one
-    ' (savedCandidates). An entry no route shows (playback.tracks.showable)
-    ' is never chosen. The entry, or invalid.
-    function autoSubtitle(entries as Object, prefs as Object, audioLanguage as String) as Dynamic
+    ' subtitles shown, the best forced track. Where the fallback language is
+    ' in use (activeFallback), the track last chosen comes first only when it
+    ' is the very same one (savedTrack), then the fallback's best track, or
+    ' its best full one beside forced ones in the language; mode auto over
+    ' audio in the fallback language chooses among forced tracks only.
+    ' refusals are the ordinals the server refused for the file, which only
+    ' the fallback language passes over (playableEntries). An entry no route
+    ' shows (playback.tracks.showable) is never chosen. The entry, or invalid.
+    function autoSubtitle(entries as Object, prefs as Object, audioLanguage as String, refusals = [] as Object) as Dynamic
         entries = playback.tracks.showableRows(entries)
         mode = util.text(prefs.mode)
         showForced = util.isTrue(prefs.showForced)
@@ -1369,13 +1379,26 @@ namespace playback.options
             if not showForced or audio = "" then return invalid
             return bestSubtitle(entries, audio, true)
         end if
+        target = languageKey(util.text(prefs.language))
+        usable = playableEntries(entries, refusals)
+        fallback = activeFallback(usable, prefs, audioLanguage)
+        if fallback <> ""
+            entries = usable
+            saved = savedTrack(entries, prefs.signature)
+            if saved <> invalid then return saved
+            if mode = MODE_AUTO and languageKey(audioLanguage) = fallback
+                entries = forcedSubtitles(entries)
+            else
+                pool = entries
+                if bestSubtitle(entries, target, false) <> invalid then pool = fullSubtitles(entries, fallback)
+                found = bestSubtitle(pool, fallback, false)
+                if found <> invalid then return found
+            end if
+        end if
         if util.isObject(prefs.signature)
-            matched = signatureMatch(savedCandidates(entries, prefs, audioLanguage), prefs.signature)
+            matched = signatureMatch(entries, prefs.signature)
             if matched <> invalid then return matched
         end if
-        fallback = fallbackSubtitle(entries, prefs, audioLanguage)
-        if fallback <> invalid then return fallback
-        target = languageKey(util.text(prefs.language))
         if target = ""
             if mode <> MODE_ALWAYS then return invalid
             return bestSubtitle(entries, "", false)
@@ -1390,60 +1413,53 @@ namespace playback.options
     end function
 
     ' The fallback language (silo-server#7211) as a languageKey when it may
-    ' stand in for the preferred one: when that has no full track, and in
-    ' mode auto the audio is not in it. Otherwise "".
+    ' stand in for the preferred one: when that has no full track to play,
+    ' and in mode auto the audio is not in it. Otherwise "". entries are
+    ' those left to play (playableEntries).
     function activeFallback(entries as Object, prefs as Object, audioLanguage as String) as String
         target = languageKey(util.text(prefs.language))
         fallback = languageKey(util.text(prefs.fallbackLanguage))
         if target = "" or fallback = target then return ""
         if util.text(prefs.mode) = MODE_AUTO and languageKey(audioLanguage) = target then return ""
-        if fullSubtitles(deliverable(entries), target).Count() > 0 then return ""
+        if fullSubtitles(entries, target).Count() > 0 then return ""
         return fallback
     end function
 
-    ' The track the fallback language plays: its best one, or its best full
-    ' one when the preferred language has forced tracks. Invalid without one,
-    ' and in mode auto when the audio is already in the fallback language.
-    function fallbackSubtitle(entries as Object, prefs as Object, audioLanguage as String) as Dynamic
-        fallback = activeFallback(entries, prefs, audioLanguage)
-        if fallback = "" or (util.text(prefs.mode) = MODE_AUTO and languageKey(audioLanguage) = fallback) then return invalid
-        entries = deliverable(entries)
-        if bestSubtitle(entries, languageKey(util.text(prefs.language)), false) <> invalid then entries = fullSubtitles(entries, fallback)
-        return bestSubtitle(entries, fallback, false)
-    end function
-
-    ' The entries that may stand for the track the viewer last chose
-    ' (prefs.signature): all of them, but with an active fallback only full
-    ' ones in the chosen track's language, and a forced one only when it is
-    ' the chosen track itself (isSavedTrack).
-    function savedCandidates(entries as Object, prefs as Object, audioLanguage as String) as Object
-        if activeFallback(entries, prefs, audioLanguage) = "" then return entries
-        language = languageKey(savedTag(prefs.signature.language))
+    ' The entries that can play where the fallback language is in use: in a
+    ' format the server delivers, and not at an ordinal in refusals, those it
+    ' refused for the file this session. The plan's inventory gives a
+    ' track's delivery; the watch projection only its format.
+    function playableEntries(entries as Object, refusals as Object) as Object
         out = []
-        for each entry in deliverable(entries)
-            if util.isTrue(entry.forced)
-                kept = isSavedTrack(entry, prefs.signature)
-            else
-                kept = languageKey(savedTag(entry.language)) = language
-            end if
-            if kept then out.Push(entry)
+        for each entry in entries
+            codec = LCase(util.text(entry.codec).Trim())
+            delivered = codec = "" or util.text(entry.delivery) <> "" or Instr(1, TEXT_CODECS + DELIVERED_BITMAP_CODECS, "|" + codec + "|") > 0
+            if delivered and not util.contains(refusals, entry.combined_index) then out.Push(entry)
         end for
         return out
     end function
 
-    ' Whether an entry is the track a signature was saved from, as the web's
-    ' subtitleTrackMatchesSignature compares them: every member the same,
-    ' with any label for a signature without one. The plan's inventory labels
-    ' an untitled track by its language and the watch projection does not, so
-    ' the language stands for a missing label.
-    function isSavedTrack(entry as Object, signature as Object) as Boolean
-        if LCase(util.text(entry.source)) <> LCase(util.text(signature.source)) or savedTag(entry.language) <> savedTag(signature.language) then return false
-        if LCase(util.text(entry.codec)) <> LCase(util.text(signature.codec)) then return false
-        if util.isTrue(entry.forced) <> util.isTrue(signature.forced) or util.isTrue(entry.hearing_impaired) <> util.isTrue(signature.hearing_impaired) then return false
+    ' The track a signature was saved from, or invalid: the web's
+    ' findExactSubtitleSignatureMatch, which compares every member, takes
+    ' any label for a signature without one, and then prefers a track
+    ' without a title. The plan's inventory labels such a track by its
+    ' language and the watch projection leaves it blank, so both read alike.
+    function savedTrack(entries as Object, signature as Dynamic) as Dynamic
+        if not util.isObject(signature) then return invalid
         wanted = LCase(util.text(signature.label).Trim())
-        label = LCase(util.text(entry.label).Trim())
-        if label = "" then label = LCase(util.text(entry.language).Trim())
-        return wanted = "" or label = wanted
+        first = invalid
+        for each entry in entries
+            language = LCase(util.text(entry.language).Trim())
+            label = LCase(util.text(entry.label).Trim())
+            if label = "" then label = language
+            same = LCase(util.text(entry.source)) = LCase(util.text(signature.source)) and LCase(util.text(entry.codec)) = LCase(util.text(signature.codec)) and savedTag(entry.language) = savedTag(signature.language)
+            same = same and util.isTrue(entry.forced) = util.isTrue(signature.forced) and util.isTrue(entry.hearing_impaired) = util.isTrue(signature.hearing_impaired)
+            if same and (wanted = "" or label = wanted)
+                if label = language then return entry
+                if first = invalid then first = entry
+            end if
+        end for
+        return first
     end function
 
     ' A track's language with its region, "" for none, which the web's item
@@ -1455,18 +1471,6 @@ namespace playback.options
         dash = Instr(1, tag, "-")
         if key = "" or dash = 0 then return key
         return key + Mid(tag, dash)
-    end function
-
-    ' The entries in a format the server delivers (its
-    ' SubtitleFormatDeliverableV3). Only the plan's inventory, which gives
-    ' each track's delivery, says so itself; the watch projection does not.
-    function deliverable(entries as Object) as Object
-        out = []
-        for each entry in entries
-            codec = "|" + LCase(util.text(entry.codec).Trim()) + "|"
-            if util.text(entry.delivery) <> "" or codec = "||" or Instr(1, TEXT_CODECS + BITMAP_CODECS + "dvb_teletext|", codec) > 0 then out.Push(entry)
-        end for
-        return out
     end function
 
     ' tvOS's bestSignatureMatch over inventory entries: 5 for the
@@ -1528,6 +1532,14 @@ namespace playback.options
         out = []
         for each entry in entries
             if not util.isTrue(entry.forced) and languageKey(util.text(entry.language)) = language then out.Push(entry)
+        end for
+        return out
+    end function
+
+    function forcedSubtitles(entries as Object) as Object
+        out = []
+        for each entry in entries
+            if util.isTrue(entry.forced) then out.Push(entry)
         end for
         return out
     end function

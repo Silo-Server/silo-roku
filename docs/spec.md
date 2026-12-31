@@ -1693,7 +1693,8 @@ their existing HD/FHD assets.
     terminal that is not retryable, such as a bitmap track it cannot burn
     into an HDR video) reads
     "Auto · None", and the player's Auto does not ask for it again
-    (`playback.refusedSubtitles`); nothing in the watch projection says so
+    (`playback.refusedSubtitles`); with a fallback subtitle language set,
+    both pass over it and take what plays without it (section 8.5); nothing in the watch projection says so
     before the first plan.
   - Changing the version keeps an audio or subtitle choice the new version
     has at the same ordinal and otherwise goes back to Auto; Auto stays
@@ -1708,7 +1709,8 @@ their existing HD/FHD assets.
     page starts each item on Auto, except where the profile chose before:
     the subtitle the server reports the profile last chose on the item
     (`effective_subtitle_track_signature`), unless the fallback subtitle
-    language plays instead (section 8.5; tvOS has no such exception), or Off when its subtitle mode is
+    language is in use and it is only a similar track, which leaves the page
+    on Auto (section 8.5; tvOS has no such exception), or Off when its subtitle mode is
     off and forced subtitles are hidden, as tvOS seeds it; and the audio
     track the profile chose for the series or movie. A version lasts while
     the page does, as on tvOS; the server records the version played as
@@ -4575,7 +4577,7 @@ playback keys the existing TV apps honor:
 | `player.video_skip_back_seconds`, `player.video_skip_forward_seconds` | Left/Right and Replay skip step |
 | `playback.audio_language` | Before settings manifest revision 35, No preference and Original language (`x-silo-original`) are distinct. From revision 35, Original language writes null. Stored `x-silo-original` and legacy `original` select that same row. Use Profile Setting removes the device override. Under Auto, a server with per-codec channel ceilings chooses the track. Otherwise Roku uses the version's `effective_audio_track_index`, then the preferred language's best mix (section 9.7). With no matching language or an original language preference, the watch projection lacks the item's original language, so Roku ranks playable defaults, playable mixes, defaults, then other mixes without favoring English. An explicit detail pick sends `audio_track_index` because the watch projection provides no track ID. |
 | `playback.subtitle_mode`, `playback.subtitle_language`, `playback.show_forced_subtitles` | The client picks the initial subtitle track from the first plan's subtitle inventory (section 9.7) |
-| `playback.subtitle_fallback_language` | The language Auto and Always on use when the preferred subtitle language has no track the Roku can show, or only forced ones while the fallback language has a full track (SDH counts as full). In Auto, audio already in the fallback language never uses it: with no track in the preferred language it gets no full subtitles, and one that has only forced tracks keeps them. It does nothing with subtitles Off or without a preferred language, and a remembered track still wins over both. Where the preferred language has no full track, a remembered track is matched only in its own language, and by a forced track only when that is the track remembered: the same source, language, format, flags, and any label it had. Playback and the detail page both read it only as the watch projection's `effective_subtitle_fallback_language`, which applies series and library values, so they name the same track |
+| `playback.subtitle_fallback_language` | The language Auto and Always on use when the preferred subtitle language has no track the Roku can show, or only forced ones while the fallback language has a full track (SDH counts as full). In Auto, audio already in the fallback language never uses it: with no track in the preferred language it gets no full subtitles, and one that has only forced tracks keeps them. It does nothing with subtitles Off or without a preferred language, and a remembered track still wins over both. With a fallback set, no full track in the preferred language, and in Auto audio in another language than that, only the very track remembered comes before the fallback: the same source, language, format, flags, and any label it had. A similar one plays, as without a fallback, when the fallback has no track. A track the server refused for the file this session counts as missing. Playback and the detail page both read it only as the watch projection's `effective_subtitle_fallback_language`, which applies series and library values, so they name the same track |
 | `playback.preferred_quality`, `playback.max_bitrate_kbps` | `quality_preference` and `bandwidth_cap_kbps` sent with start; the cap goes with every later start and replan too, and a quality chosen in the Playback menu replaces the preference for that title |
 | `playback.intro_skip_mode` | Skip button versus automatic skip (`playback.auto_skip_intro` is deprecated) |
 | `playback.auto_skip_recap` | Recaps skip automatically instead of offering Skip Recap (section 5.7) |
