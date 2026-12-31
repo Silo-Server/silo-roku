@@ -373,7 +373,7 @@ frames and state fields.
 | --- | --- |
 | `play`, `pause`, `play_pause` | The player's own play and pause |
 | `seek` | The player's seek path, as a committed scrub; under Up Next, Keep Watching first, and after the end a replay from there (spec section 5.7) |
-| `stop` | Closes the player as Back does, final progress included |
+| `stop` | Closes the player as Back does, final progress included. Also closes a live channel |
 | `context_action` | Press the current choice named by `value` once. Refuse an expired or changed choice with `command_failed`. Watch Party controls stay under room policy. |
 | `play_next` | Up Next's Play Next Up on its pick; `error command_failed` without one |
 | `select_audio_track`, `select_subtitle_track` | The Options menu's track change (a replan where the plan needs one); `trackId` absent means subtitles off |
@@ -382,6 +382,12 @@ frames and state fields.
 | `set_volume` | 0 mutes, anything above 0 unmutes; Roku cannot set a level |
 | `set_playback_speed`, `set_video_gravity`, `set_subtitle_sync_ms`, `set_subtitle_position` | `error command_failed` "Not available on Roku"; Roku's `Video` node has no supported playback rate or scaling (spec section 5.9, assumptions AG-433 and AG-434) |
 | `set_hdr_enabled` | Ignored, as on the other TVs |
+
+A live channel plays on the Live TV page, outside the player. As on tvOS, a
+phone sees the idle state meanwhile. A `stop` without a `sessionId` closes
+the channel and releases its session; every other control gets
+`player_not_ready`. A scheduled channel plays in the player and takes the
+controls above.
 
 `volume_mute_only` in the Roku's hello tells phones that understand it to
 show a mute button instead of a slider, and to leave the phone's volume
@@ -437,7 +443,9 @@ first playing frame and errors immediately to listening phones.
   with `replaceConfirmed` and `replacingContentId`. The current player keeps
   playing until the server approves the handoff (at once for the own
   profile), then closes, final progress included, before the identity
-  changes.
+  changes. A live channel counts as a title here: `nowPlaying` has its ID,
+  number, and name. Before changing identity, the Roku waits up to 15 s
+  for the server to answer the stop of a TV channel.
 - A deep link that arrives while a handoff title plays closes that player
   first, as Back would, then runs under the Roku's own identity.
 

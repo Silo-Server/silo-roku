@@ -20,6 +20,7 @@
   knob.png, knob_scrub.png
                           the scrubber's 30 px knob, and the 42 px knob with
                           its 8 px white 55% stroke (4 px of it outside)
+  live_shade.png          2x256 black alpha ramp behind the live player's text and buttons
   controls_gradient.png   2x256 black alpha ramp, stretched over y 480..1080:
                           clear to 94% with a cubic ease-out, covering the
                           series, title, tag, scrubber, times, and buttons
@@ -34,6 +35,16 @@
   chapters.png, info_row.png, stats.png, search.png
                           the menu rows' rectangle.stack, info.circle, chart.bar,
                           and magnifyingglass outlines, 36 px
+  live_plate.png, live_hero_plate.png, live_disc.png
+                          Live TV's plate behind a channel's logo on a card (402x226,
+                          radius 20) and in the guide's panel (348x196, radius 22,
+                          with its waves): Apple TV's ramps from the top left, 90%
+                          to 32% and 72% to 12%; and the 50 px disc under Play
+  channels.png, guide.png, star.png, on_now.png, collections.png
+                          Live TV's 36 px station list, schedule grid, favorite,
+                          On Now tiles and stacked cards (rectangle.stack.fill)
+  waveform.png, channel_up.png, channel_down.png
+                          playing station and station change controls
   seek_back.png, seek_forward.png
                           the rate chips' double triangles (backward.fill,
                           forward.fill), 40x28
@@ -164,6 +175,76 @@ def skip_arrow(mirror):
         return in_polygon(x, y, [(cx + 1, top - 7), (cx + 1, top + 7), (cx - 8, top)])
 
     return glyph(36, ring, head)
+
+
+def stack():
+    """rectangle.stack.fill: a filled card with two narrower edges behind it."""
+    return glyph(36, lambda x, y: in_rounded_rect(x, y, 6, 19, 42, 42, 4),
+                 lambda x, y: in_rounded_rect(x, y, 10, 12.5, 38, 16, 1.6),
+                 lambda x, y: in_rounded_rect(x, y, 14, 6, 34, 9.5, 1.6))
+
+
+def channel_list():
+    shapes = []
+    for y in (10, 24, 38):
+        shapes.append(lambda x, py, y=y: math.hypot(x - 7, py - y) <= 3.5)
+        shapes.append(lambda x, py, y=y: near_segment(x, py, (17, y), (42, y), 2.5))
+    return glyph(36, *shapes)
+
+
+def on_now():
+    return glyph(36, *(lambda x, y, l=l, t=t: in_rounded_rect(x, y, l, t, l + 17, t + 17, 4)
+                       for l in (4, 27) for t in (4, 27)))
+
+
+def schedule():
+    return glyph(36, lambda x, y: in_rounded_rect(x, y, 3, 5, 45, 43, 5),
+                 cut=tuple(lambda x, y, l=l, r=r, top=top:
+                           in_rounded_rect(x, y, l, top, r, top + 10, 1)
+                           for l, r in ((7, 17), (21, 41)) for top in (15, 29)))
+
+
+def waveform():
+    return glyph(36, *(lambda x, y, cx=cx, h=h: near_segment(x, y, (cx, 24 - h), (cx, 24 + h), 2.6)
+                       for cx, h in ((6, 5), (15, 12), (24, 19), (33, 10), (42, 4))))
+
+
+def channel_arrow(up):
+    edge, middle = (31, 15) if up else (17, 33)
+    return glyph(36, lambda x, y: near_polyline(x, y, [(7, edge), (24, middle), (41, edge)], 3.2))
+
+
+def favorite():
+    points = [(24 + radius * math.sin(i * math.pi / 5), 25 - radius * math.cos(i * math.pi / 5))
+              for i, radius in enumerate((23, 11) * 5)]
+    return glyph(36, lambda x, y: in_polygon(x, y, points))
+
+
+def favorite_outline():
+    def star(outer, inner):
+        return [(24 + radius * math.sin(i * math.pi / 5), 25 - radius * math.cos(i * math.pi / 5))
+                for i, radius in enumerate((outer, inner) * 5)]
+    whole, inside = star(23, 11), star(15.5, 7)
+    return glyph(36, lambda x, y: in_polygon(x, y, whole), cut=(lambda x, y: in_polygon(x, y, inside),))
+
+
+def filter_lines():
+    """line.3.horizontal.decrease: three lines, each shorter than the one above."""
+    return glyph(36, *(lambda x, y, row=row, half=half: near_segment(x, y, (24 - half, row), (24 + half, row), 2)
+                       for row, half in ((13, 19), (24, 13), (35, 7))))
+
+
+def radio_waves():
+    """dot.radiowaves.left.and.right: a dot with two waves on each side."""
+    def waves(x, y):
+        dx, dy = abs(x - 24), y - 24
+        return any(abs(math.hypot(dx, dy) - radius) <= 1.7 and abs(math.atan2(dy, dx)) < .82 for radius in (11, 19))
+    return glyph(36, waves, lambda x, y: math.hypot(x - 24, y - 24) <= 4)
+
+
+def screen():
+    """tv: a screen on its stand."""
+    return glyph(36, outline(2, 8, 46, 37, 5, 3.4), lambda x, y: near_segment(x, y, (15, 42), (33, 42), 1.7))
 
 
 def sliders():
@@ -325,6 +406,25 @@ def scrub_knob():
     return [[WHITE + (round(255 * max(d, 0.55 * h)),) for d, h in zip(dl, hl)] for dl, hl in zip(disc, halo)]
 
 
+def plate(width, height, radius, first, last, waves=False):
+    """White whose alpha runs from first at the top left to last at the bottom right."""
+    shape = art.shape_alpha(width, height, radius)
+    rows = []
+    for y in range(height):
+        row = []
+        for x in range(width):
+            along = (x * width + y * height) / (width ** 2 + height ** 2)
+            alpha = first + (last - first) * along
+            if waves:
+                far = math.hypot(x - width * .43, y - height / 2)
+                level = abs(math.atan2(y - height / 2, x - width * .43)) < math.radians(46)
+                if level and any(abs(far - r) < 17 for r in (62, 128, 194)):
+                    alpha += .12 * (1 - alpha)
+            row.append(alpha * shape[y][x])
+        rows.append(row)
+    return art.rgba(rows, WHITE)
+
+
 def controls_gradient():
     """Black, alpha = .94 * (1 - (1 - t)^3), t from top to bottom.
 
@@ -335,10 +435,21 @@ def controls_gradient():
     return [[(0, 0, 0, round(255 * .94 * (1 - (1 - y / 255) ** 3)))] * 2 for y in range(256)]
 
 
+def live_shade():
+    """The live player's shade: clear at the top, 76% at 18% of its height, 92% at the bottom."""
+    def alpha(t):
+        return .76 * t / .18 if t < .18 else .76 + .16 * (t - .18) / .82
+    return [[(0, 0, 0, round(255 * alpha(y / 255)))] * 2 for y in range(256)]
+
+
 def images():
     yield from capsule(66)
+    yield from capsule(74, rings=(0,))
+    yield from capsule(58)
+    yield from capsule(82, rings=(0,))
     yield from capsule(36, rings=(0,))
     yield from capsule(30, rings=(0,))
+    yield from capsule(42, rings=(0,))
     yield from capsule(46)
     yield from capsule(62, rings=(0, 4))
     yield from capsule(84)
@@ -346,11 +457,19 @@ def images():
     yield from capsule(44, rings=(2,))
     for radius in (8, 10, 20):
         yield from rounded(radius, rings=(0,))
+    yield from rounded(20, rings=(1,))
+    yield from rounded(12, rings=(0,))
     yield from rounded(28)
     yield from corner_frame(14)
+    yield from corner_frame(20)
+    yield from corner_frame(22)
     yield "knob.png", art.rgba(art.disc_alpha(30, 15), WHITE)
     yield "knob_scrub.png", scrub_knob()
     yield "controls_gradient.png", controls_gradient()
+    yield "live_shade.png", live_shade()
+    yield "live_plate.png", plate(402, 226, 20, .90, .32)
+    yield "live_hero_plate.png", plate(348, 196, 22, .72, .12, waves=True)
+    yield "live_disc.png", art.rgba(art.disc_alpha(50, 25), WHITE)
     yield "play.png", play()
     yield "pause.png", pause()
     yield "skip_back.png", skip_arrow(False)
@@ -363,6 +482,18 @@ def images():
     yield "subtitles.png", captions()
     yield "stats.png", chart()
     yield "search.png", magnifier()
+    yield "channels.png", channel_list()
+    yield "guide.png", schedule()
+    yield "on_now.png", on_now()
+    yield "collections.png", stack()
+    yield "waveform.png", waveform()
+    yield "channel_up.png", channel_arrow(True)
+    yield "channel_down.png", channel_arrow(False)
+    yield "star.png", favorite()
+    yield "star_outline.png", favorite_outline()
+    yield "filter.png", filter_lines()
+    yield "screen.png", screen()
+    yield "radio_waves.png", radio_waves()
     yield "close.png", cross()
     yield "seek_back.png", seek(True)
     yield "seek_forward.png", seek(False)

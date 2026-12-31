@@ -581,6 +581,9 @@ def main():
         schema = REQUESTS.get(entry["operation_id"])
         if schema is None or "body" not in entry["request"]:
             continue
+        # The server's example of a request it refuses may break the schema on purpose.
+        if entry["expected_status"] == 422:
+            continue
         errors = []
         walk({"$ref": f"#/components/schemas/{schema}"}, json.loads(entry["request"]["body"]), schema, errors)
         if errors:

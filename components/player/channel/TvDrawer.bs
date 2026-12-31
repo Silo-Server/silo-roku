@@ -1,0 +1,834 @@
+import "pkg:/components/theme/helpers.bs"
+import "pkg:/components/theme/tv.bs"
+import "pkg:/components/tv/groups.bs"
+import "pkg:/components/tv/keyRepeat.bs"
+import "pkg:/components/tv/programMark.bs"
+import "pkg:/components/tv/searchCheck.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/api/session.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/brand.bs"
+import "pkg:/source/tv/icons.bs"
+import "pkg:/source/tv/mark.bs"
+import "pkg:/source/tv/onNow.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/ui.bs"
+import "pkg:/source/tv/view.bs"
+
+' The list as Apple TV draws it (LiveTVChannelBrowser): the rows a page moves
+' by, and the ones drawn, of which the last is cut off at the bottom.
+const DRAWER_ROWS = 6
+const DRAWER_POOL = 8
+const LIST_X = 1062
+const LIST_Y = 223
+const LIST_HEIGHT = 857
+const LIST_TOP = 6
+const ROW_WIDTH = 768
+const ROW_GAP = 4
+const ROW_PADDING = 9
+' The channel's tile with its number below, and the text beside it.
+const MARK_X = 22
+const MARK_WIDTH = 70
+const MARK_SIZE = 64
+const NUMBER_HEIGHT = 30
+const ROW_X = 114
+const TRACK_WIDTH = 632
+const NAME_HEIGHT = 29
+const TITLE_HEIGHT = 37
+' The title, and the buttons under it.
+const HEAD_X = 1068
+const HEAD_END = 1824
+const HEAD_Y = 68
+const BUTTONS_Y = 130
+const BUTTON_HEIGHT = 66
+' A search's field is taller than the buttons beside it.
+const FIELD_HEIGHT = 84
+const FIELD_EXTRA = 18
+const BUTTON_GAP = 20
+const BUTTON_PADDING = 31
+const BUTTON_GROWS = 4
+' The channels are read again this often, and sooner when a program on
+' screen ends (tv.onNow.REFRESH_FLOOR_MS).
+const DRAWER_REFRESH_MS = 30000
+
+sub init()
+    m.heading = m.top.findNode("heading")
+    m.heading.font = theme.font(theme.textStyle.PLAYER_TITLE)
+    m.heading.text = i18n.text("tv.player.channels")
+    ' What a search looks through, beside the title.
+    m.scope = m.top.findNode("scope")
+    m.scope.setFields({ font: theme.font(theme.textStyle.LIVE_CAPTION), color: theme.color.TEXT_SECONDARY })
+    m.rule = m.top.findNode("rule")
+    m.keys = m.top.findNode("keys")
+    m.modal = m.top.findNode("modal")
+    m.state = m.top.findNode("state")
+    m.state.font = theme.font(theme.textStyle.MESSAGE)
+    m.rows = m.top.findNode("list")
+    m.clip = m.top.findNode("rows")
+    m.buttons = m.top.findNode("buttons")
+    m.actions = {}
+    for each key in ["filter", "search", "clear", "cancel", "done", "retry"]
+        fill = m.buttons.createChild("Poster")
+        text = m.buttons.createChild("Label")
+        text.setFields({ font: theme.font(theme.textStyle.BUTTON_LABEL), height: BUTTON_HEIGHT, vertAlign: "center" })
+        icon = m.buttons.createChild("Poster")
+        icon.setFields({ width: 32, height: 32 })
+        m.actions[key] = { fill: fill, label: text, icon: icon }
+    end for
+    m.chevron = m.buttons.createChild("Poster")
+    m.chevron.setFields({ uri: tv.icons.uri("open"), width: 26, height: 26 })
+    m.pool = []
+    m.items = []
+    m.at = 0
+    m.first = 0
+    m.filter = invalid
+    groupsInit("onGroups")
+    m.collections = []
+    m.query = ""
+    m.failed = false
+    m.preferred = ""
+    m.around = []
+    m.focus = "row"
+    m.spoken = ""
+    m.closed = false
+    m.offset = 0
+    ' No page is read before this, after one that failed.
+    m.pageAfter = 0#
+    keyRepeatInit()
+    m.searchCheck = newSearchCheck("onSearchAgain")
+    m.refresh = m.top.createChild("Timer")
+    m.refresh.observeField("fire", "refreshRows")
+    ' When the channels were last asked for, by this device's clock, and the
+    ' server's clock minus it.
+    m.readAt = tv.time.wallMs()
+    m.clock = 0#
+end sub
+
+' config: { owner, channel, zone }, zone being { setting, device } of
+' tv.time.zone. The list opens with the guide's filter and search, at the
+' channel playing. A channel that is not in it opens it where the guide was.
+sub open(config as Object)
+    m.owner = config.owner + ":drawer"
+    m.tuned = config.channel.id
+    m.listed = config.channel.listed <> false
+    ' The channels watched before this one, for the filter's panel.
+    m.recent = []
+    if type(config.recent) = "roArray" then m.recent = config.recent
+    m.zone = { setting: invalid, device: "" }
+    if config.zone <> invalid then m.zone = config.zone
+    m.offsets = []
+    m.listingKey = tv.ui.currentKey()
+    listing = tv.ui.listing(m.listingKey)
+    m.near = listing.near
+    if listing.filter <> invalid then m.query = util.text(listing.filter.q)
+    m.filter = tv.view.filterOf(tv.view.filterKey(listing.filter))
+    m.baseUrl = api.session.current().origin
+    m.strings = i18n.table()
+    m.keys.setFocus(true)
+    readRows(true)
+    readGroups(m.owner)
+    handle = api.newHandle(m.owner)
+    handle.observeField("status", "onCollections")
+    api.send(tv.api.collections(), handle)
+end sub
+
+sub onRecent()
+    m.recent = m.top.recent
+end sub
+
+' The filter and search chosen here are the guide's too.
+sub shareListing()
+    chosen = m.filter
+    if m.query <> ""
+        chosen = { q: m.query }
+        if m.filter <> invalid then chosen.Append(m.filter)
+    end if
+    tv.ui.setFilter(m.listingKey, chosen)
+    tv.ui.setListing(m.listingKey, chosen, m.near)
+end sub
+
+' Something on screen changed, or a read is due. The keyboard or a sheet
+' closing draws the rows, and so sets the Timer again.
+sub refreshRows()
+    if m.closed or m.keyboard <> invalid or m.sheet <> invalid then return
+    now = tv.time.wallMs()
+    change = tv.onNow.changeAt(m.items, m.first, m.first + DRAWER_POOL - 1)
+    over = change <> invalid and change <= tv.time.serverSeconds(now, m.clock)
+    if m.read = invalid and (now - m.readAt >= DRAWER_REFRESH_MS or (over and now - m.readAt >= tv.onNow.REFRESH_FLOOR_MS)) then requestRows(m.offset)
+    draw()
+end sub
+
+' Sets the Timer for the next read, or for the first change among the rows on
+' screen (shown, as drawn).
+sub scheduleRefresh(shown as Object)
+    if m.closed then return
+    now = tv.time.wallMs()
+    delay = m.readAt + DRAWER_REFRESH_MS - now
+    change = tv.onNow.changeAt(shown, 0, shown.Count() - 1)
+    if change <> invalid
+        at = change * 1000# - m.clock
+        ' A program that is over with nothing known after it: ask again.
+        if at <= now then at = m.readAt + tv.onNow.REFRESH_FLOOR_MS
+        if at - now < delay then delay = at - now
+    end if
+    if delay < 1000 then delay = 1000
+    m.refresh.control = "stop"
+    m.refresh.duration = delay / 1000
+    m.refresh.control = "start"
+end sub
+
+sub onProgram()
+    if m.items.Count() > 0 then draw()
+end sub
+
+' An item as it is now. The tuned channel's row follows the player when that
+' is ahead of what was read.
+function itemNow(item as Object) as Object
+    now = tv.time.serverSeconds(tv.time.wallMs(), m.clock)
+    current = tv.onNow.advance(item, now)
+    program = m.top.program
+    if item.channel.id <> m.tuned or not util.isObject(program) or program.s > now or program.e <= now then return current
+    if current.on <> invalid and current.on.p.s >= program.s then return current
+    return { channel: item.channel, on: { p: program, sum: invalid }, next: invalid }
+end function
+
+sub onGroups(event as Object)
+    if not m.closed and not groupsAnswer(event) then m.top.tvDisabled = true
+end sub
+
+sub onCollections(event as Object)
+    if m.closed then return
+    result = api.resultOf(event.getRoSGNode())
+    if tv.api.failureOf(result) = "disabled" then m.top.tvDisabled = true
+    if not result.ok then return
+    m.collections = result.body.collections
+    drawHeader()
+end sub
+
+sub onSearchAgain()
+    if not m.closed and m.read = invalid then requestRows(m.offset)
+end sub
+
+sub readRows(around as Boolean)
+    endSearchCheck(m.searchCheck)
+    if m.read <> invalid then api.cancel(m.read)
+    if m.items.Count() > 0 then m.preferred = m.items[m.at].channel.id
+    m.items = []
+    m.at = 0
+    m.first = 0
+    m.offset = 0
+    m.total = 0
+    m.failed = false
+    m.around = []
+    if around
+        if m.preferred <> ""
+            m.around.Push(m.preferred)
+        else
+            if m.listed then m.around.Push(m.tuned)
+            if m.near <> "" and m.near <> m.tuned then m.around.Push(m.near)
+        end if
+    end if
+    nextTarget()
+    m.state.text = i18n.text("tv.guide.spoken.loading")
+    if m.query <> "" then m.state.text = i18n.text("search.searching")
+    draw()
+    requestRows(0)
+end sub
+
+' The next channel to read the list around, "" for its start.
+sub nextTarget()
+    m.target = ""
+    if m.around.Count() > 0 then m.target = m.around.Shift()
+end sub
+
+' An overlapping page keeps the selected channel in the middle, with a
+' fixed amount of text and eight sets of image nodes even in large lists.
+sub requestRows(offset as Integer)
+    query = tv.api.onNow(m.filter, true)
+    if m.query <> "" then query.query.q = m.query
+    if m.target <> ""
+        query.query.around = m.target
+    else
+        query.query.offset = offset
+    end if
+    m.read = api.newHandle(m.owner)
+    m.read.addFields({ paging: offset <> m.offset })
+    m.read.observeField("status", "onRows")
+    m.readAt = tv.time.wallMs()
+    api.send(query, m.read)
+end sub
+
+sub onRows(event as Object)
+    if m.closed or m.read = invalid or not m.read.isSameNode(event.getRoSGNode()) then return
+    paging = m.read.paging
+    result = api.resultOf(m.read)
+    m.read = invalid
+    if not result.ok
+        if tv.api.failureOf(result) = "disabled"
+            m.top.tvDisabled = true
+            return
+        end if
+        if m.target <> "" and result.status = 404
+            nextTarget()
+            requestRows(0)
+            return
+        end if
+        if result.status = 404 and m.filter <> invalid
+            ' The collection is gone, or no longer shown to the profile.
+            m.filter = invalid
+            shareListing()
+            readRows(true)
+            return
+        end if
+        m.pageAfter = tv.time.wallMs() + tv.repeat.FAILED_READ_MS
+        if searchMissed(m.searchCheck) then return
+        m.state.text = i18n.text("tv.onNow.loadFailed")
+        if m.items.Count() = 0
+            m.failed = true
+            if m.keyboard = invalid then m.focus = "retry"
+        end if
+        draw()
+        return
+    end if
+    m.failed = false
+    checkSearch(m.searchCheck, util.isTrue(result.body.partial))
+    target = m.target
+    if target = "" then target = m.preferred
+    if m.items.Count() > 0 then target = m.items[m.at].channel.id
+    at = tv.onNow.indexOf(result.body.items, target)
+    ' The viewer can move back outside the overlap while the page loads.
+    if paging and m.items.Count() > 0 and at < 0 then return
+    m.target = ""
+    m.items = result.body.items
+    ' The rows on screen keep their place on another page.
+    m.first = m.first + m.offset
+    m.offset = result.body.position.offset
+    m.first = m.first - m.offset
+    m.total = result.body.position.total
+    m.clock = tv.time.offsetMs(result.body.serverTime, tv.time.wallMs())
+    m.offsets = tv.time.mergeOffsets([result.body.offsets])
+    m.at = at
+    if m.at < 0 then m.at = 0
+    if m.first < 0 or m.at < m.first or m.at >= m.first + DRAWER_ROWS then m.first = m.at - 3
+    if m.items.Count() = 0
+        copy = tv.view.emptyState(m.filter)
+        m.state.text = i18n.text(copy.title)
+        if m.query <> ""
+            m.state.text = i18n.text("search.empty")
+            if m.searchCheck.checking then m.state.text = i18n.text("tv.search.checkingPrograms")
+        end if
+        ' Focus waits for the rows while the server still looks.
+        if m.keyboard = invalid and not m.searchCheck.checking and (m.focus = "row" or (m.focus = "retry" and emptyAction() = ""))
+            m.focus = "filter"
+            if m.query <> "" then m.focus = "clear"
+        end if
+    else if m.focus = "retry"
+        m.focus = "row"
+    end if
+    draw()
+end sub
+
+sub drawHeader()
+    for each key in m.actions
+        node = m.actions[key]
+        node.fill.visible = false
+        node.label.visible = false
+        node.icon.visible = false
+    end for
+    scope = tv.view.filterLabel(m.filter, m.collections, m.strings)
+    searched = m.query <> ""
+    m.chevron.visible = not searched
+    m.scope.visible = searched
+    m.scope.text = scope
+    ' The filter at the left, the rest from the right. A search takes the room,
+    ' with the button that ends it.
+    done = buttonWidth("done", i18n.text("common.done"))
+    x = HEAD_END - HEAD_X - done
+    y = 0
+    if searched then y = FIELD_EXTRA \ 2
+    drawAction("done", i18n.text("common.done"), "", x, y, done)
+    if searched
+        m.order = ["search", "clear", "cancel", "done"]
+        width = buttonWidth("cancel", i18n.text("common.cancel"))
+        x = x - BUTTON_GAP - width
+        drawAction("cancel", i18n.text("common.cancel"), "", x, y, width)
+        x = x - BUTTON_GAP - BUTTON_HEIGHT
+        drawAction("clear", i18n.text("search.clear"), "clear", x, y, BUTTON_HEIGHT)
+        drawField(x - BUTTON_GAP)
+    else
+        m.order = ["filter", "search", "done"]
+        width = buttonWidth("search", i18n.text("topBar.search"))
+        x = x - BUTTON_GAP - width
+        drawAction("search", i18n.text("topBar.search"), "search", x, 0, width)
+        room = x - BUTTON_GAP
+        width = buttonWidth("filter", scope)
+        if width > room then width = room
+        icon = "filter"
+        if tv.view.filterKey(m.filter) = tv.view.FILTER_FAVORITES then icon = "favorites"
+        drawAction("filter", scope, icon, 0, 0, width)
+    end if
+    ' Below what the empty list says: another try, or the way out of a search
+    ' or a filter that finds nothing.
+    text = emptyAction()
+    if text <> ""
+        m.order.Push("retry")
+        width = buttonWidth("retry", text)
+        drawAction("retry", text, "", (HEAD_END - HEAD_X - width) \ 2, 200, width)
+    end if
+end sub
+
+' The channels watched before, without those the filter hides, as on Apple TV,
+' where the list tells: all of it has been read, and no search narrows it.
+function recentHere() as Object
+    if m.query <> "" or m.read <> invalid or m.failed or m.items.Count() < m.total then return m.recent
+    out = []
+    for each channel in m.recent
+        if tv.onNow.indexOf(m.items, channel.id) >= 0 then out.Push(channel)
+    end for
+    return out
+end function
+
+' The words on the button in an empty list, "" for none.
+function emptyAction() as String
+    if m.keyboard <> invalid or m.items.Count() > 0 or m.read <> invalid or m.searchCheck.checking then return ""
+    if m.failed then return i18n.text("states.retry")
+    if m.query <> "" then return i18n.text("search.clear")
+    if m.filter <> invalid then return i18n.text("library.clearFilters")
+    return ""
+end function
+
+sub drawField(width as Integer)
+    node = m.actions.search
+    ink = theme.color.WHITE
+    fill = { visible: true, blendColor: "0x000000FF", opacity: 0.3, uri: "pkg:/images/player/capsule_84_fill_$$RES$$.9.png", width: width, height: FIELD_HEIGHT, translation: [0, 0] }
+    if m.focus = "search"
+        fill.Append({ blendColor: "0xF2F2F2FF", opacity: 1, width: width + 2 * BUTTON_GROWS, height: FIELD_HEIGHT + 2 * BUTTON_GROWS, translation: [-BUTTON_GROWS, -BUTTON_GROWS] })
+        ink = theme.color.ON_FOCUS
+        announce(m.query)
+    end if
+    node.fill.setFields(fill)
+    node.words = invalid
+    node.label.setFields({ visible: true, text: m.query, font: theme.font(theme.textStyle.LIVE_FIELD), color: ink, width: width - 60, height: FIELD_HEIGHT, translation: [30, 0] })
+end sub
+
+' How wide a button is with its whole name.
+function buttonWidth(key as String, text as String) as Integer
+    node = m.actions[key]
+    if node.textWidth = invalid or node.words <> text
+        node.label.setFields({ width: 0, font: theme.font(theme.textStyle.BUTTON_LABEL), height: BUTTON_HEIGHT })
+        node.label.text = text
+        node.words = text
+        node.textWidth = Int(node.label.boundingRect().width) + 2
+    end if
+    width = node.textWidth + 2 * BUTTON_PADDING
+    if key = "search" or key = "filter" then width = width + 38
+    if key = "filter" then width = width + 32
+    return width
+end function
+
+sub drawAction(key as String, text as String, glyph as String, x as Integer, y as Integer, width as Integer)
+    node = m.actions[key]
+    fill = { visible: true, blendColor: theme.color.WHITE, opacity: 0.18, uri: "pkg:/images/player/capsule_66_fill_$$RES$$.9.png", width: width, height: BUTTON_HEIGHT, translation: [x, y] }
+    ink = theme.color.WHITE
+    if m.focus = key
+        fill.Append({ blendColor: "0xF2F2F2FF", opacity: 1, uri: "pkg:/images/player/capsule_74_fill_$$RES$$.9.png", width: width + 2 * BUTTON_GROWS, height: BUTTON_HEIGHT + 2 * BUTTON_GROWS, translation: [x - BUTTON_GROWS, y - BUTTON_GROWS] })
+        ink = theme.color.ON_FOCUS
+        spoken = text
+        if m.items.Count() = 0 and m.read = invalid then spoken = m.state.text + ". " + text
+        announce(spoken)
+    end if
+    node.fill.setFields(fill)
+    if key = "clear"
+        node.icon.setFields({ visible: true, uri: tv.icons.uri(glyph), translation: [x + 17, y + 17], blendColor: ink })
+        return
+    end if
+    start = x + BUTTON_PADDING
+    ends = x + width - BUTTON_PADDING
+    if glyph <> ""
+        node.icon.setFields({ visible: true, uri: tv.icons.uri(glyph), translation: [start - 2, y + 17], blendColor: ink })
+        start = start + 38
+    end if
+    if key = "filter"
+        m.chevron.setFields({ translation: [ends - 22, y + 20], blendColor: ink })
+        ends = ends - 32
+    end if
+    buttonWidth(key, text)
+    node.label.setFields({ visible: true, color: ink, width: ends - start, translation: [start, y] })
+end sub
+
+function newLine(group as Object, style as String, x as Integer, y as Integer, width as Integer, height as Integer) as Object
+    node = group.createChild("Label")
+    node.setFields({ width: width, height: height, translation: [x, y], font: theme.font(style), vertAlign: "center" })
+    return node
+end function
+
+function newRow() as Object
+    group = m.rows.createChild("Group")
+    fill = group.createChild("Poster")
+    fill.setFields({ width: ROW_WIDTH, uri: "pkg:/images/player/rounded_12_fill_$$RES$$.9.png", blendColor: theme.color.WHITE })
+    tile = group.createChild("TvChannelTile")
+    tile.size = MARK_SIZE
+    number = newLine(group, theme.textStyle.LIVE_CAPTION_STRONG, MARK_X, 0, MARK_WIDTH, NUMBER_HEIGHT)
+    number.horizAlign = "center"
+    info = newLine(group, theme.textStyle.LIVE_CHANNEL, ROW_X, 0, TRACK_WIDTH, NAME_HEIGHT)
+    favorite = group.createChild("Poster")
+    favorite.setFields({ uri: tv.icons.uri("star"), width: 24, height: 24 })
+    tuned = group.createChild("Poster")
+    tuned.setFields({ uri: tv.icons.uri("waveform"), width: 26, height: 26 })
+    left = newLine(group, theme.textStyle.INFO_LINE, ROW_X, 0, 300, NAME_HEIGHT)
+    left.horizAlign = "right"
+    title = group.createChild("Label")
+    title.setFields({ font: theme.font(theme.textStyle.LIVE_ROW_TITLE), width: TRACK_WIDTH, wrap: true, maxLines: 2, lineSpacing: 0 })
+    found = group.createChild("Label")
+    found.setFields({ font: theme.font(theme.textStyle.LIVE_CAPTION), width: TRACK_WIDTH, wrap: true, maxLines: 2, lineSpacing: 0 })
+    track = group.createChild("Rectangle")
+    track.setFields({ width: TRACK_WIDTH, height: 5 })
+    bar = group.createChild("Rectangle")
+    bar.height = 5
+    return { group: group, favorite: favorite, fill: fill, tile: tile, number: number, info: info, title: title, found: found, mark: invalid, left: left, track: track, bar: bar, tuned: tuned }
+end function
+
+sub draw()
+    ' Roku may put a phone keyboard prompt over the top 200 px.
+    shift = 0
+    if m.keyboard <> invalid then shift = 150
+    drop = 0
+    if m.query <> "" then drop = FIELD_EXTRA
+    m.heading.translation = [HEAD_X, HEAD_Y + shift]
+    m.scope.translation = [HEAD_X + Int(m.heading.boundingRect().width) + 16, HEAD_Y + shift]
+    m.scope.width = HEAD_END - m.scope.translation[0]
+    m.buttons.translation = [HEAD_X, BUTTONS_Y + shift]
+    m.rule.translation = [HEAD_X - 16, LIST_Y - 9 + shift + drop]
+    m.clip.translation = [LIST_X, LIST_Y + shift + drop]
+    m.state.translation = [HEAD_X, LIST_Y + 12 + shift + drop]
+    height = LIST_HEIGHT - shift - drop
+    m.clip.clippingRect = [0, 0, ROW_WIDTH, height]
+    drawHeader()
+    count = m.items.Count()
+    m.state.visible = count = 0
+    if m.first > m.at then m.first = m.at
+    if m.at >= m.first + DRAWER_ROWS then m.first = m.at - DRAWER_ROWS + 1
+    if m.first > count - DRAWER_ROWS then m.first = count - DRAWER_ROWS
+    if m.first < 0 then m.first = 0
+    while m.pool.Count() < count and m.pool.Count() < DRAWER_POOL
+        m.pool.Push(newRow())
+    end while
+    current = []
+    y = LIST_TOP
+    ends = 0
+    for i = 0 to m.pool.Count() - 1
+        row = m.pool[i]
+        index = m.first + i
+        ' Up to the highlighted row, however tall the ones above it are.
+        row.group.visible = index < count and (y < height or index <= m.at)
+        if row.group.visible
+            item = itemNow(m.items[index])
+            current.Push(item)
+            row.group.translation = [0, y]
+            y = y + drawRow(row, item, m.focus = "row" and index = m.at) + ROW_GAP
+            if index = m.at then ends = y
+        else
+            row.tile.model = tv.brand.blank()
+        end if
+    end for
+    ' Titles of two lines take room: the highlighted row is shown whole.
+    over = ends + LIST_TOP - height
+    if over < 0 then over = 0
+    m.rows.translation = [0, -over]
+    scheduleRefresh(current)
+end sub
+
+' Gives the row's height.
+function drawRow(row as Object, item as Object, focused as Boolean) as Integer
+    channel = item.channel
+    tuned = channel.id = m.tuned
+    ink = theme.color.WHITE
+    track = "0xFFFFFF38"
+    star = theme.tv.FAVORITE
+    accent = tv.brand.accent(channel)
+    if accent = "" then accent = theme.tv.NOW_COLOR
+    fill = 0
+    if tuned then fill = 0.12
+    if focused
+        fill = 1
+        ink = theme.color.ON_FOCUS
+        track = "0x00000033"
+        star = ink
+        accent = ink
+    end if
+    now = tv.time.serverSeconds(tv.time.wallMs(), m.clock)
+    title = i18n.text("tv.guide.nothingScheduled")
+    if util.isTrue(channel.live) then title = i18n.text("tv.player.live")
+    mark = invalid
+    remaining = ""
+    unlisted = item.on <> invalid and util.isTrue(item.on.p.unlisted)
+    listed = item.on <> invalid and not unlisted
+    if unlisted
+        title = i18n.text("tv.guide.noListings")
+    else if listed
+        program = item.on.p
+        title = program.title
+        if item.on.sum <> invalid and util.text(item.on.sum.heading) <> "" then title = item.on.sum.heading
+        named = title <> channel.name
+        if not named then title = i18n.text("tv.player.live")
+        mark = tv.mark.besideName(tv.mark.at(program, now, m.strings), named)
+        remaining = i18n.text("home.timeLeft", { time: tv.onNow.shortDuration(m.strings, tv.onNow.minutesLeft(program.e, now)) })
+    end if
+    note = tv.view.unplayableNote(channel, m.strings)
+    if note <> "" then remaining = note
+    ' A search can have found a program that is still to come.
+    match = ""
+    if util.isNumber(channel.matchedAt) then match = tv.onNow.matchText(channel, listClock(), m.strings)
+
+    row.title.setFields({ text: title, width: TRACK_WIDTH, color: ink, opacity: 1 })
+    if unlisted then row.title.opacity = 0.6
+    ' A mark beside the title narrows it, which can take a second line.
+    row.title.translation = [ROW_X, 0]
+    row.mark = tv.programMark.draw(row.mark, row.group, row.title, mark)
+    markTop = 0
+    if row.mark <> invalid then markTop = row.mark.group.translation[1]
+    titleHeight = TITLE_HEIGHT
+    if row.title.boundingRect().height > TITLE_HEIGHT * 1.5 then titleHeight = 2 * TITLE_HEIGHT
+    row.found.setFields({ visible: match <> "", text: match, color: ink, opacity: 0.76 })
+    foundHeight = 0
+    if match <> "" then foundHeight = 4 + Int(row.found.boundingRect().height)
+    height = NAME_HEIGHT + 4 + titleHeight + foundHeight
+    if listed then height = height + 12
+    number = util.text(channel.number)
+    markHeight = MARK_SIZE
+    if number <> "" then markHeight = markHeight + 5 + NUMBER_HEIGHT
+    inner = height
+    if markHeight > inner then inner = markHeight
+    row.fill.setFields({ height: inner + 2 * ROW_PADDING, opacity: fill })
+    y = ROW_PADDING + (inner - markHeight) \ 2
+    row.tile.setFields({ model: tv.brand.tile(channel, m.baseUrl), translation: [MARK_X + 3, y] })
+    row.number.setFields({ text: number, color: ink, opacity: 0.65, translation: [MARK_X, y + MARK_SIZE + 5] })
+
+    y = ROW_PADDING + (inner - height) \ 2
+    x = ROW_X
+    row.tuned.setFields({ visible: tuned, blendColor: accent, translation: [x, y + 1] })
+    if tuned then x = x + 31
+    row.favorite.setFields({ visible: channel.favorite, blendColor: star, translation: [x, y + 2] })
+    if channel.favorite then x = x + 29
+    row.left.setFields({ text: remaining, color: ink, opacity: 0.76, width: 0 })
+    width = Int(row.left.boundingRect().width) + 1
+    ends = ROW_X + TRACK_WIDTH
+    row.left.setFields({ width: width, translation: [ends - width, y] })
+    row.info.setFields({ text: channel.name, color: ink, opacity: 0.76, width: ends - width - 12 - x, translation: [x, y] })
+    y = y + NAME_HEIGHT + 4
+    row.title.translation = [ROW_X, y]
+    if row.mark <> invalid then row.mark.group.translation = [row.mark.group.translation[0], y + markTop]
+    y = y + titleHeight
+    row.found.translation = [ROW_X, y + 4]
+    y = y + foundHeight + 7
+    row.track.setFields({ visible: listed, color: track, translation: [ROW_X, y] })
+    row.bar.visible = listed
+    if listed then row.bar.setFields({ width: Int(TRACK_WIDTH * tv.onNow.through(item.on.p.s, item.on.p.e, now)), color: accent, translation: [ROW_X, y] })
+    row.group.opacity = 1
+    if note <> "" and not focused then row.group.opacity = theme.tv.UNPLAYABLE
+    if focused
+        label = tv.player.channelLabel(channel)
+        if tuned then label = i18n.text("search.filterSelected", { name: label })
+        if channel.favorite then label = label + ". " + i18n.text("tv.guide.spoken.favorite")
+        said = tv.mark.spoken(title, mark, ". ")
+        if match <> "" then said = said + ". " + match
+        announce(label + ". " + said + ". " + remaining)
+    end if
+    return inner + 2 * ROW_PADDING
+end function
+
+' The zone the guide's times show in, the Roku's clock format, and the
+' server's time.
+function listClock() as Object
+    if m.clock24 = invalid then m.clock24 = CreateObject("roDeviceInfo").GetClockFormat() = "24h"
+    return { shown: tv.time.zone(m.zone.setting, m.zone.device, m.offsets), clock24: m.clock24, now: tv.time.serverSeconds(tv.time.wallMs(), m.clock) }
+end function
+
+sub announce(text as String)
+    if text = m.spoken then return
+    m.spoken = text
+    if m.audioGuide = invalid then m.audioGuide = CreateObject("roAudioGuide")
+    if m.audioGuide <> invalid then m.audioGuide.Say(text, true, true)
+end sub
+
+sub closeDrawer()
+    if m.closed then return
+    m.closed = true
+    keyRepeatStop()
+    m.refresh.control = "stop"
+    endSearchCheck(m.searchCheck)
+    api.release(m.owner)
+end sub
+
+sub finish(channel as Object)
+    closeDrawer()
+    m.top.choice = channel
+end sub
+
+sub searchField()
+    m.focus = "keyboard"
+    m.searchOrigin = m.preferred
+    if m.items.Count() > 0 then m.searchOrigin = m.items[m.at].channel.id
+    m.keyboard = m.modal.createChild("TvStationSearch")
+    m.top.searching = true
+    m.keyboard.translation = [160, 220]
+    m.keyboard.observeField("query", "onSearchTyped")
+    m.keyboard.observeField("closed", "onEntry")
+    m.keyboard.callFunc("open", { text: m.query, title: i18n.text("topBar.search") })
+    draw()
+end sub
+
+sub onSearchTyped()
+    if m.closed or m.keyboard = invalid or m.keyboard.query = m.query then return
+    m.query = m.keyboard.query
+    if m.keyboard.cancelled
+        m.preferred = m.searchOrigin
+        m.items = []
+    end if
+    readRows(m.keyboard.cancelled)
+end sub
+
+sub onEntry()
+    if m.closed or m.keyboard = invalid then return
+    m.focus = "row"
+    cancelled = m.keyboard.cancelled
+    if cancelled then m.focus = "search" else shareListing()
+    m.keys.setFocus(true)
+    m.modal.removeChild(m.keyboard)
+    m.keyboard = invalid
+    m.top.searching = false
+    if m.failed
+        m.focus = "retry"
+    else if m.items.Count() = 0 and m.read = invalid and not cancelled and not m.searchCheck.checking
+        m.focus = "filter"
+        if m.query <> "" then m.focus = "clear"
+    end if
+    draw()
+end sub
+
+sub onSelection()
+    key = m.sheet.chosen
+    m.keys.setFocus(true)
+    m.modal.removeChild(m.sheet)
+    m.sheet = invalid
+    if key = "cancel"
+        draw()
+        return
+    end if
+    for each channel in m.recent
+        if key = "recent:" + channel.id
+            finish(channel)
+            return
+        end if
+    end for
+    if Left(key, 7) = "recent:"
+        ' Forgotten while the panel was open.
+        draw()
+        return
+    end if
+    m.filter = tv.view.filterOf(key)
+    shareListing()
+    m.focus = "row"
+    readRows(true)
+end sub
+
+' Up and Down by steps rows, Rewind and Fast Forward by a screen, inside
+' the channels read so far; the pages beyond them are read on the way, and
+' the highlight waits at the last one until they arrive.
+sub keyRepeated(key as String, steps as Integer)
+    if m.focus <> "row" or m.items.Count() = 0 then return
+    target = tv.repeat.target(m.at, key, m.items.Count(), DRAWER_ROWS, steps)
+    moved = target <> m.at
+    m.at = target
+    readAround()
+    if moved then draw()
+end sub
+
+' Reads the page before or after when the highlight nears its edge.
+sub readAround()
+    if m.read <> invalid or m.items.Count() = 0 or tv.time.wallMs() < m.pageAfter then return
+    if m.offset + m.items.Count() < m.total and m.at >= m.items.Count() - 15
+        offset = m.offset + m.at - 40
+        if offset > m.offset then requestRows(offset)
+    else if m.offset > 0 and m.at < 15
+        offset = m.offset - 50
+        if offset < 0 then offset = 0
+        requestRows(offset)
+    end if
+end sub
+
+function onKeyEvent(key as String, press as Boolean) as Boolean
+    keyRepeatTrack(key, press)
+    if not press or m.closed or m.sheet <> invalid or m.keyboard <> invalid then return true
+    if key = "back"
+        finish({})
+        return true
+    end if
+    if m.focus = "row"
+        if key = "left" or (key = "up" and m.at = 0 and m.offset = 0)
+            m.focus = m.order[0]
+        else if key = "up" or key = "down" or tv.repeat.isPage(key)
+            keyRepeated(key, 1)
+            keyRepeatArm(key, m.keys)
+            return true
+        else if key = "OK" and m.at < m.items.Count()
+            finish(m.items[m.at].channel)
+            return true
+        end if
+    else if m.focus = "retry"
+        if key = "OK"
+            m.focus = "row"
+            if m.failed
+                readRows(true)
+            else if m.query <> ""
+                m.query = ""
+                shareListing()
+                readRows(true)
+            else
+                m.filter = invalid
+                shareListing()
+                readRows(true)
+            end if
+            return true
+        else if key = "up"
+            m.focus = m.order[0]
+        end if
+    else if key = "left" or key = "right"
+        for i = 0 to m.order.Count() - 1
+            if m.order[i] = m.focus
+                if key = "left" and i > 0 then m.focus = m.order[i - 1]
+                if key = "right" and i + 1 < m.order.Count() then m.focus = m.order[i + 1]
+                exit for
+            end if
+        end for
+    else if key = "down"
+        if m.items.Count() > 0 then m.focus = "row"
+        if emptyAction() <> "" then m.focus = "retry"
+    else if key = "OK"
+        if m.focus = "done"
+            finish({})
+        else if m.focus = "clear"
+            ' The field stays, empty, for the next search.
+            m.query = ""
+            shareListing()
+            searchField()
+            readRows(false)
+        else if m.focus = "cancel"
+            m.query = ""
+            shareListing()
+            m.focus = "row"
+            readRows(false)
+        else if m.focus = "search"
+            searchField()
+        else if m.focus = "filter"
+            m.sheet = m.modal.createChild("TvSheet")
+            m.sheet.observeField("chosen", "onSelection")
+            selected = tv.view.filterKey(m.filter)
+            m.sheet.model = { kind: "filter", right: true, selected: selected, title: i18n.text("tv.guide.filterLabel"), rows: tv.view.choices(m.collections, m.groups, m.strings, false, recentHere(), m.baseUrl), focus: selected }
+            m.sheet.setFocus(true)
+        end if
+        return true
+    end if
+    draw()
+    return true
+end function

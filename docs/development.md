@@ -38,7 +38,9 @@ dev build; `scripts/sideload.sh out/silo-roku-perf.zip` installs any other
 package. The variants are `bsconfig.beta.json`, `bsconfig.perf.json`, and
 `bsconfig.dev.json`: bsc
 drops inactive `#if` blocks at build time, and `scripts/bsc-manifest-entries.js`
-writes each variant's manifest keys into its package. `npm run lint` checks the
+writes each variant's manifest keys into its package. The release and beta builds
+end with `scripts/compress-package.js`, which compresses the package harder than
+bsc can and gives the same bytes for the same files. `npm run lint` checks the
 release and dev builds. `scripts/brand-art.py` regenerates the channel
 poster, splash screens, and wordmark in `images/` from a silo-branding checkout.
 
@@ -173,7 +175,8 @@ leaves the full suite report for `scripts/update-goldens.sh` alone.
 Headless results are not device evidence.
 
 `npm run ci` runs the pull request checks (`.github/workflows/ci.yml`) locally:
-lint, format, build, then `check:size` (the package stays under 3.5 MB),
+lint, format, build, then `check:size` (the package stays under 3.5 MB, and
+`scripts/compress-package.js` keeps every file),
 `check:hygiene` (no `/api/v1`, banned APIs, bare `print`, or missing manifest
 keys in the package), `check:sca` (Roku Static Analysis, failing on any error or
 memory-monitoring warning; report in `reports/sca.xml`), `check:contract`,
@@ -298,13 +301,16 @@ clear it. Unplug the device for 60 seconds, then sideload again.
 
 The app takes Roku deep links at launch and while running: `contentId` is a
 Silo content ID (at most 255 characters) and `mediaType` is `movie`,
-`episode`, `series`, `season`, `shortFormVideo`, `tvSpecial`, or `special`;
-`live` and other types are refused. Test them over ECP with IDs from the
+`episode`, `series`, `season`, `shortFormVideo`, `tvSpecial`, `special` or
+`live`. For `live`, use the Silo station ID for either a scheduled station
+or a live source. Test them over ECP with IDs from the
 connected server (the script URL-encodes values):
 
 ```sh
 npm run roku -- launch dev contentId=<id> mediaType=movie   # POST /launch/dev?contentId=…&mediaType=…
 npm run roku -- input contentId=<id> mediaType=episode      # POST /input?contentId=…&mediaType=…
+npm run roku -- launch dev contentId=<station-id> mediaType=live
+npm run roku -- input contentId=<station-id> mediaType=live
 ```
 
 A movie or episode plays from its server position without a resume prompt,
@@ -314,6 +320,8 @@ the profile last chosen on this device opens if it is not a child profile,
 otherwise the account's first non-child profile, skipping PIN-locked
 profiles (`source/deeplink/route.bs`). An invalid or inaccessible link
 leaves the app on Home at launch and on the current screen while running.
+A missing station with a profile already open and TV allowed shows a
+notice in the guide unless a player or guide is already open.
 The console logs each link's validity and outcome, never its values;
 `AppLaunchComplete` fires once per launch: for a deep-link launch, when
 playback starts or the player shows an error.
@@ -432,8 +440,11 @@ pressing anything.
   `query/graphics-frame-rate`. `chanperf` answers only for the perf build
   (`run_as_process=1`); the others need only Developer Mode. Memory is judged
   against 80% of the foreground limit, which the app logs only in the dev
-  build, and texture memory against 70% of the `r2d2-bitmaps` maximum. The
-  frame rate is sampled on an idle Home; scrolling needs a hold script.
+  build, and texture memory against 70% of the `r2d2-bitmaps` maximum. Use the
+  instance with the highest fraction in use. Its bitmap list can include Roku
+  system images and cached textures from previous launches. Compare individual
+  decoded sizes to measure a change in the app. The frame rate is sampled on
+  an idle Home. Scrolling needs a hold script.
 - **Deep links** (`--deeplinks`): for each of `movie`, `episode`, `series`, and
   `season`, `launch/dev?contentId=…&mediaType=…`, and a plain launch followed
   by `input?contentId=…&mediaType=…`. A made-up ID tried as a movie covers the
