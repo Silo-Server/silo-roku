@@ -123,6 +123,8 @@ SHARDS = [
     ("screens", ["library", "people", "personal", "search", "calendar"]),
     # With the screens above, the settings specs sat at the heap limit.
     ("settings", ["settings"]),
+    # The runner retains every Settings page a case opens.
+    ("settings-subtitles", ["settings/subtitles.spec.bs"]),
     # Home's screens and the row page outgrew the screens shard's heap on CI.
     ("home", ["home"]),
     # Home's On Now rows build a page per case and tipped it over again.
