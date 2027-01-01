@@ -3783,8 +3783,8 @@ the rules in `source/tv/live.bs`.
 - Rewind, Fast Forward and Replay move ten seconds on the rewind bar, whatever
   has focus. Every seek is kept inside the session's window, and
   the controls show how far behind live it lands. Live is where the viewer
-  would be had they not paused or rewound, as on Apple TV. Until they do, the
-  picture is at live, whatever a stall costs and however far the playlist's end
+  would be had they not paused or rewound and had the channel not stalled, as on
+  Apple TV. Until then the picture is at live, however far the playlist's end
   runs ahead: it does right after a start, when the server adds what it has
   stored, and the playlist of an uneven source grows in bursts. From then on
   live moves with the clock, and up to 5 s behind it is at live. A load starts

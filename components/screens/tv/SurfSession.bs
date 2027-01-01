@@ -40,12 +40,16 @@ import "pkg:/source/tv/player.bs"
 '                session that is over.
 '   seen         this channel has shown a picture
 '   playing      a picture shows, moving or paused; darkAt: since when none
-'   behind       the picture is not at live; wentBack: the viewer paused or
-'                rewound. undisturbed: { at, position }, the last picture at
-'                live, from which the clock says where live is now (liveNow).
-'                nearest: the distance to the playlist's end at live, once one
-'                was seen, and offset the distance the server gave for an
-'                uneven source, else 0
+'   edge         { at, position }: a picture at live, by liveMs, from which the
+'                clock says where live is now (liveEdge). It is taken anew with
+'                each position until the viewer pauses or rewinds or the channel
+'                stalls: moved
+'   behind       moved, and so more than AT_LIVE_SECONDS behind live, or not
+'                started where an uneven source was told to
+'   offset       the distance the server gave for an uneven source, else 0
+'   landing      { target, from, at, toEdge } of a seek that Roku has yet to
+'                carry out: until then it reports the picture from before
+'   fromOldest   the load starts at the oldest moment (playEarliest)
 '   end          { value, at }: the playlist's end as Roku last moved it
 '   stalledAt    When Roku ran out of video by itself, while it buffers
 '   stalls       { times, ms } of the session. resumed: the viewer's Play may
@@ -86,8 +90,13 @@ const LET_GO_MS = 65000
 const MAX_RESTARTS = 3
 ' The longest step a playlist normally grows by.
 const END_STEP_SECONDS = 10
-' Less behind live than this is at live, as on Apple TV.
+' No more behind live than this is at live, as on Apple TV.
 const AT_LIVE_SECONDS = 5
+' Roku lands this far from live at most: about 18 s once the playlist holds more
+' than at a fresh start, where it is 5 s.
+const LANDS_WITHIN_SECONDS = 25
+' How long a seek is waited for.
+const LANDING_SECONDS = 10
 ' A rebuffer shorter than this says nothing.
 const QUIET_MS = 2000
 
@@ -236,12 +245,12 @@ sub tuneStream(channel as Object)
         stalls: { times: 0, ms: 0# },
         darkAt: tv.time.wallMs(),
         behind: false,
-        wentBack: false,
+        moved: false,
+        edge: invalid,
+        landing: invalid,
+        fromOldest: false,
         offset: 0,
-        nearest: invalid,
-        undisturbed: invalid,
         end: invalid,
-        rewindFrom: invalid,
         seek: invalid,
         rewind: invalid,
         item: itemOnPage(channel.id),
@@ -592,13 +601,13 @@ sub loadLive(body as Object, now as Double)
     ' After a pause longer than the window: the oldest segment is meant.
     if s.earliest then playStart = 0
     content.setFields({ url: target, streamFormat: "hls", live: true, playStart: playStart, title: s.channel.name })
-    s.rewindFrom = invalid
-    s.nearest = invalid
-    s.undisturbed = invalid
+    s.edge = invalid
+    s.landing = invalid
     s.end = invalid
     s.seek = invalid
     s.behind = s.earliest
-    s.wentBack = s.earliest
+    s.moved = s.earliest
+    s.fromOldest = s.earliest
     s.earliest = false
     hevcLoaded()
     s.loaded = true
@@ -1070,12 +1079,14 @@ sub onLiveState()
         s.moving = false
         s.resumed = false
         if s.seek <> invalid and s.seek.sent then s.seek = invalid
+        ' Where live is, before anything moves the picture away from it.
+        followEdge()
     else if state = "paused"
         s.playing = true
+        leaveEdge()
         if s.pausedAt = invalid then s.pausedAt = pauseAt(m.liveVideo.position)
         s.paused = true
-        s.behind = true
-        s.wentBack = true
+        s.behind = not s.shift or not s.loaded or liveLag() > AT_LIVE_SECONDS
         openLiveControls()
         if not s.loaded
             sleepLive("")
@@ -1108,6 +1119,8 @@ sub beginStall(now as Double)
     s = m.stream
     if not s.loaded or not s.playing or s.paused or s.moving or s.resumed or s.seek <> invalid then return
     s.stalledAt = now
+    ' The channel goes on meanwhile, as on Apple TV.
+    leaveEdge()
 end sub
 
 sub endStall()
@@ -1134,78 +1147,110 @@ sub pictureGone(now as Double)
     lastChannelShown("")
 end sub
 
-' Where the viewer would be had they not paused or rewound, as on Apple TV, or
-' invalid while that is not known. The playlist's end does not say it: an uneven
-' source moves that in jumps.
-function liveNow() as Dynamic
+' Milliseconds that no change of the Roku's clock moves.
+function liveMs() as Double
+    if m.liveSpan = invalid then m.liveSpan = CreateObject("roTimespan")
+    return m.liveSpan.TotalMilliseconds() * 1#
+end function
+
+' Where live is, in Roku's positions: where the viewer would be had they not
+' paused or rewound and had the channel not stalled, as on Apple TV. The
+' playlist's end does not say it: right after a start it runs ahead, as the
+' server adds what it has stored, and an uneven source moves it in jumps. It is
+' all there is before a picture was seen at live.
+function liveEdge() as Double
     s = m.stream
-    if s.undisturbed = invalid then return invalid
-    return s.undisturbed.position + (tv.time.wallMs() - s.undisturbed.at) / 1000
+    if s.edge = invalid then return m.liveVideo.duration - s.offset
+    if not s.moved and s.playing and m.liveVideo.position > s.edge.position then return m.liveVideo.position * 1#
+    if not s.moved then return s.edge.position * 1#
+    return s.edge.position + (liveMs() - s.edge.at) / 1000
 end function
 
-' How far behind the playlist's end liveNow is. Until a picture was seen at live
-' it is the distance the server gave for an uneven source, else invalid.
-function liveDistance() as Dynamic
-    edge = liveNow()
-    if edge = invalid
-        if m.stream.offset > 0 then return m.stream.offset
-        return invalid
+' Where the picture is, or will be once Roku has carried out a seek.
+function livePlace() as Double
+    if m.stream.landing <> invalid then return m.stream.landing.target
+    return m.liveVideo.position
+end function
+
+function liveLag() as Double
+    lag = liveEdge() - livePlace()
+    if lag < 0 then return 0#
+    return lag
+end function
+
+' The picture at position is at live, unless the load started elsewhere: an
+' uneven channel was told where to start, and a position far from there is wrong,
+' or Roku did not go there. From the oldest moment live is as far as the channel
+' keeps. False while live is not known.
+function takeEdge(position as Double) as Boolean
+    s = m.stream
+    if s.fromOldest
+        position = position + s.window
+        s.fromOldest = false
+    else if s.edge = invalid and s.offset > 0 and m.liveVideo.duration - position > s.offset + LANDS_WITHIN_SECONDS
+        return false
     end if
-    distance = m.liveVideo.duration + liveAhead() - edge
-    if distance < 0 then return 0
-    return distance
+    s.edge = { at: liveMs(), position: position }
+    return true
 end function
 
-' How far live has moved on since Roku last read the playlist, in seconds. An
-' end that is late by one step of the playlist is not behind.
+' The viewer pauses or seeks, or the channel stalls: from here on live goes on
+' by the clock.
+sub leaveEdge()
+    s = m.stream
+    position = m.liveVideo.position
+    if s.landing = invalid and position >= 0 and position <= m.liveVideo.duration and m.liveVideo.duration > 0 and (s.fromOldest or not s.moved or s.edge = invalid)
+        if s.playing or s.edge = invalid then takeEdge(position)
+    end if
+    s.moved = true
+end sub
+
+' How far the playlist's end has moved on since Roku last read it, in seconds.
+' An end that is late by one step of the playlist is not behind.
 function liveAhead() as Integer
     s = m.stream
     if s.end = invalid or s.end.value <> m.liveVideo.duration then return 0
-    ahead = Int((tv.time.wallMs() - s.end.at) / 1000)
+    ahead = Int((liveMs() - s.end.at) / 1000)
     if ahead <= END_STEP_SECONDS or ahead <= s.offset then return 0
     return ahead
 end function
 
-' Whether the picture is at live. It stays there until the viewer pauses or
-' rewinds, however far the playlist's end jumps ahead and whatever a stall costs,
-' as on Apple TV: right after a start the server adds what it has stored, and the
-' playlist of an uneven source grows in bursts. Video can still report the old
-' position while a rewind is pending, and a wrong one after a load.
+' Follows the picture: at live until something moved it, then as far behind as
+' the clock says.
 sub followEdge()
     s = m.stream
-    if s.end = invalid or s.end.value <> m.liveVideo.duration then s.end = { value: m.liveVideo.duration, at: tv.time.wallMs() }
-    if not s.playing or s.paused or not s.shift or m.liveVideo.duration <= 0 then return
+    if s.end = invalid or s.end.value <> m.liveVideo.duration then s.end = { value: m.liveVideo.duration, at: liveMs() }
+    if not s.playing or not s.shift or m.liveVideo.duration <= 0 then return
     position = m.liveVideo.position
-    delay = m.liveVideo.duration - position
-    if position = s.rewindFrom or position < 0 or delay < 0 then return
-    s.rewindFrom = invalid
-    if s.seek <> invalid and s.seek.sent then s.seek = invalid
-    behind = s.behind
-    slack = tv.player.BEHIND_LIVE_SECONDS + 5
-    edge = liveNow()
-    if s.nearest = invalid and not s.wentBack
-        ' The first position after a load, or after Fast Forward to the end.
-        ' An uneven channel was told where to start: one far from there is
-        ' wrong, or Roku started elsewhere, and the next one is looked at the
-        ' same way. So is one that Fast Forward has yet to move.
-        behind = (s.offset > 0 or s.behind) and delay > s.offset + slack
-        if behind and edge <> invalid and edge - position <= slack then behind = false
-        if not behind
-            s.nearest = delay
-            if s.offset > 0 and delay > s.offset then s.nearest = s.offset
+    if not s.paused
+        if position < 0 or position > m.liveVideo.duration then return
+        if s.landing <> invalid
+            if not landed(position) then return
+            ' At live again, as near to it as Roku goes.
+            if s.landing.toEdge and liveEdge() - position <= LANDS_WITHIN_SECONDS then s.moved = false
+            s.landing = invalid
+            if s.seek <> invalid and s.seek.sent then s.seek = invalid
         end if
-    else if behind and edge <> invalid
-        behind = edge - position > AT_LIVE_SECONDS
-        if not behind then s.wentBack = false
-    else if behind and liveAhead() = 0 and (delay = 0 or (s.nearest <> invalid and delay <= s.nearest and not s.wentBack))
-        behind = false
-        s.wentBack = false
     end if
-    if not behind then s.undisturbed = { at: tv.time.wallMs(), position: position }
+    behind = true
+    if s.paused or (s.moved and not s.fromOldest and s.edge <> invalid)
+        behind = liveLag() > AT_LIVE_SECONDS
+    else if takeEdge(position)
+        behind = s.moved and liveLag() > AT_LIVE_SECONDS
+    end if
     if behind = s.behind then return
     s.behind = behind
     showLiveHud()
 end sub
+
+' Whether position is from after the seek: nearer to where that goes than to
+' where the picture was. One that never says so is taken after a while.
+function landed(position as Double) as Boolean
+    seek = m.stream.landing
+    waited = (liveMs() - seek.at) / 1000
+    if waited > LANDING_SECONDS then return true
+    return Abs(position - seek.target) < Abs(position - seek.from) or Abs(seek.target - seek.from) < 1
+end function
 
 ' ---- The listing
 
