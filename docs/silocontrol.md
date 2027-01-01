@@ -428,6 +428,14 @@ that channel's viewing ID.
   is off. `stream_limit`: no stream is free, whatever the limit.
   `launch_pending`, `player_not_ready`, and `unauthorized` have the same
   meaning as for `launch`. The phone ends its pending launch on any of them.
+- The phone also ends its pending launch on `launch_timeout`, or on
+  `handoff_cancel` with any reason for the preceding offer (for example, the
+  viewer pressed Back on the TV or the launch timed out).
+- A failed launch is over. After sending the `error`, the TV stops retrying:
+  for both channel kinds, it returns to the previous channel or closes the
+  channel. Nothing starts later on its own.
+- A `launch_channel` for the channel that is already playing keeps its viewing
+  ID, updates `channel.requestId` to the new `requestId`, and goes live.
 - In `handoff_cancel` with `replace_confirmation_required`,
   `nowPlaying.contentId` is the channel ID while a channel plays, for both
   kinds, so a change of program does not ask again.
@@ -468,12 +476,13 @@ an error. A phone treats a state as idle only when `contentId` is empty and
 - Channel up and down are a `launch_channel` for the neighbor in the phone's
   lineup.
 
-On Roku a source channel has mute and volume, as in section 6.5, but no tracks
-or quality. Launching the channel that is already playing keeps its viewing ID
-and updates `channel.requestId` to the new `requestId`; if paused, it resumes
-at live. If a channel start is refused (for example, at a stream limit on a
-scheduled channel), the Roku still returns the `error` frame immediately, even
-when it keeps retrying in the background and the channel starts later.
+On Roku, a source channel supports mute and volume (section 6.5), but not
+tracks or quality. A launch completes when the channel shows its first
+picture, or, for a scheduled channel with nothing airing, when the Roku learns
+that. Until then, any failure ends the launch, including failures the Roku
+would retry for a viewer (such as an unresponsive server). After the launch
+completes, and for channels the viewer opens on the Roku, the player retries
+as described in `spec.md` section 5.12.
 
 ## 7. Launch
 
