@@ -2036,7 +2036,79 @@ The player's chrome follows tvOS (D9; silo-apple#1449's menus beside the
 timeline), keeping Roku's caption modes in the Subtitles menu (criterion
 4.8).
 
-- **Controls overlay.**
+- **Controls over a film or an episode** (`TitleHud`), as silo-apple's one
+  player HUD (silo-apple#1692), which Android TV shares (silo-android#1680).
+  A TV channel keeps the overlay under this one until it takes these over.
+  - Layout: x 80 to 1840. At the top left the title, or an episode's series
+    title, with a line of facts under it ("S1 · E4 · The Old Church · 48m",
+    or "2024 · 1h 42m"); at the top right the time of day over when the title
+    ends. At the bottom the timeline, the buttons, and the first row's
+    heading with the tops of its cards.
+  - Timeline: 8 px (14 px focused), always with a small white playhead, which
+    grows while focused and again while a spot is picked. Section 9.8's
+    ranges are bands in the shared colours and each chapter start is a gap.
+    Under it stand the time played, the chapter's name, and the time left.
+  - Buttons: named capsules, 66 px tall and 14 px apart: Pause or Play,
+    "Return to E1" (below), Subtitles, Audio (with more than one track),
+    Playback, and Next episode for an episode, which opens Up Next; in a
+    shuffle of films it is named Pick Another. There are
+    no skip or Close buttons. One button may stand in the corner at the right:
+    Skip Intro, Skip Recap, or Skip Credits, else "Return to 18:50".
+  - Rows under the buttons, Info always last. A row that has focus lifts the
+    controls to show it whole.
+    - Chapters: cards with the server's chapter picture, else the seek
+      preview at its start, else its number. With no pictures at all the cards
+      are text. It opens on the chapter playing.
+    - Next Episodes (the episodes after this one, also of the next season, up to 10), else On Deck:
+      a picture on a solid strip with a play symbol, "E3" ("S2 E1" outside
+      the season playing), the length, and the title, so that it is not taken
+      for Chapters. An unwatched episode's own picture is hidden as on its
+      cards elsewhere, when the profile asks for it. A
+      shuffle has a row with its one pick, "Next Episodes" or, for a film, "Up
+      Next"; OK plays it as Play Now does, so there is no way back. None of them
+      shows in a Watch Party.
+    - Info: the description beside Video, Audio, Subtitles, and Playback. OK
+      opens full Info.
+    - A name that needs more room gets two lines on a picture card and four on
+      a text card; a longer one rolls up inside its card after 1.5 s of focus.
+  - Showing and hiding: Up, Down, and OK open the controls on Pause, and that
+    press moves nothing else. Up from the buttons is the timeline, Down from
+    it the button left last, and Down from the buttons the first row. A row
+    opens at what plays each time the controls open. They
+    hide 5 s after the last key under the same conditions as on a channel.
+    With the picture paused and the controls hidden, a chip at the top right
+    says Paused.
+  - Skips: Left and Right over the picture skip by the profile's values and
+    show the timeline alone, lower, for 3 s. The first press seeks at once,
+    and presses within 0.35 s of each other add up to one more seek. Holding
+    runs the rate ladder on that timeline.
+  - Picking a spot: OK on the timeline holds the picture still, Left and
+    Right move the spot, OK or Play goes there, and Back drops it. The
+    buttons and rows are gone meanwhile, and a line in their place says what
+    OK and Back do. A Watch Party member who may not seek cannot pick one, and
+    has no Chapters.
+  - Going back: after a jump of more than 30 s (a spot picked, the rate
+    ladder, or a chapter) "Return to 18:50" stands in the corner for 6 s with
+    a fill running over it, and stays while it has focus. A skip pill has the
+    corner first. After a title picked from a row, "Return to E1" stands
+    after Pause for 30 s from the new title's first picture, never goes while
+    the controls show, and plays the first title where it was left; a second
+    pick in that time still leads back to the first title. Neither shows in a
+    Watch Party, and the first goes when another version starts.
+  - A menu opens above its button. Full Info stands alone over the picture
+    under an even 55% shade, 1600 by 660 px: the name, facts, and description
+    at the left, the File row and every stat at the right. OK closes it too.
+    Chapters and Info are not in the Playback menu.
+  - The buffering card (below) does not take focus as it appears; Up from the
+    timeline reaches it. It waits while a button stands in the corner.
+  - Chapter pictures: the watch details carry each chapter's picture with an
+    address good for 15 minutes. While the controls show and pictures are
+    missing, the player reads the details again every 10 s, until three reads
+    in a row bring nothing; and before the addresses run out. Text cards
+    become picture cards only while no row has focus. On the standard memory
+    tier the pictures around the current chapter load 5 s into the title.
+- **Controls overlay on a TV channel** (`ControlsOverlay`). Where the points
+  below differ from the ones above, they describe a channel.
   - Gradient: covers the bottom 600 px, clear to black 94% with cubic
     ease-out coverage. It reaches about 72% behind the series line and 76%
     behind the title and episode tag, keeping all three readable over bright
@@ -2124,8 +2196,8 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
     and "Can't lower quality for this video" show as information notices
     for 5 s (section 9.7).
 - **Menus** (tvOS's `TVPlayerMenu`, silo-apple#1449). Each menu button
-  opens its own menu above the timeline at its right end; Down with the
-  controls hidden opens Info at the top of the screen.
+  opens its own menu above the timeline, at its right end on a TV channel, where
+  Down with the controls hidden opens Info at the top of the screen.
   - A menu: 570 px wide, its bottom right corner at x 1760, y 764, padding
     20, radius 28, filled `#1A1A1A` at 88% with a 1 px white 14% stroke, as
     tall as its sections up to the whole rows that fit 540 px, which scroll
@@ -2223,6 +2295,17 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   - `*` opens Playback over the controls on Roku players that pass the key
     on (section 5.9).
 - **Remote keys.**
+
+  Over a film or an episode the keys not named here do what the table says:
+
+  | Roku key | Controls hidden | Controls shown |
+  | --- | --- | --- |
+  | Up / Down / OK | Show the controls on Pause; OK takes the corner's button while one shows | Move focus; OK activates, and on the timeline picks a spot |
+  | Left / Right | Skip, with the timeline alone | On the timeline skip, else move focus |
+  | Play/Pause | Pause and show the controls; resume without them | Toggle |
+  | Back | Hide the timeline standing alone, else leave | From a row to the buttons, else hide the controls, also while paused |
+
+  On a TV channel:
 
   | Roku key | Controls hidden | Controls shown |
   | --- | --- | --- |
@@ -2336,6 +2419,9 @@ timeline), keeping Roku's caption modes in the Subtitles menu (criterion
   takes no Back.
 - **Skip pills.**
   - The profile chooses never, ask, or always for intros (default ask).
+  - Over a film or an episode a pill stands in the corner, at the end of the
+    row of buttons (section 5.7's controls), and Right from the buttons
+    reaches it. The places below are a TV channel's.
   - Skip Intro is a 72 px pill at the bottom right: right edge 1760, bottom
     156 px from the screen's bottom, or 460 px while the controls show. Its
     label is 28 px SemiBold at 62%. At rest it is black 65% with a 2 px white
@@ -2964,6 +3050,12 @@ Roku as it is, and the work package that builds the change deletes the row.
 | The Details table has no Genres row | Genres is a row (Android TV) | The metadata line shows only the first two genres |
 | A detail page visited lately paints at once from a cache of 20 pages and refreshes quietly | Every visit reads the page again, painting the card's seed meanwhile | Implementation plan section 4.8 bounds the metadata kept on 512 MB devices |
 | Rewind and fast-forward skip (Android TV) | Rewind and fast-forward drive the rate ladder | Roku remote convention |
+| An episode of a series named by date shows its date in the player's rows | Its number, as everywhere in this app | Roku has no names by date yet |
+| Subtitles move up to stay above the player's controls | Silo's own (Chinese, Japanese, and Korean text) move up; the ones Roku draws hide while the controls or the timeline show, and return after | An app cannot move the captions Roku draws (the owner's choice, 2026-12-30) |
+| Info's row names the button that opens full details ("Select") | No hint; OK on the row opens them | The button is called OK on a Roku remote, and the row's highlight already shows it can be opened |
+| New chapter pictures arrive over the playback control socket (`chapter_thumbnail_ready`) | The player reads the title's details again (section 5.7) | Roku has no such socket before OS 16, and opening it would make the app answer remote commands |
+| The chapter pictures near the current one load a few seconds into every title | Only on the standard memory tier; elsewhere they load when the controls open | Memory on 512 MB devices |
+| A film's controls and a TV channel's are the same | A channel keeps its own overlay for now | To build: the channels and the channel list follow in their own changes |
 | The player has a bottom-240 px gradient ending at black 55%, with a shadow behind the title footer | A bottom-600 px gradient ending at black 94%, reaching 72–76% behind the series, title, and episode tag | Covers Roku's fixed title block and preserves muted-text contrast over bright video without additional text nodes |
 | A start or a stall shows only the centred spinner | Roku's own states also show by name in a capsule at the top right: "Stopping…", "Playback progress is pending…", and "Loading subtitles…" (until the content's first frame, section 9.7); a notice waits while the spinner or the capsule shows | The player's durable stop and sidecar downloads have no tvOS counterpart, and a notice that came during a stall expired unseen behind it (hardware run 23; assumption AG-262) |
 | The hold indicator's thumbnail has radius 20 corners and a 1 px white 18% outline; its hint names Siri Remote gestures | Square corners without the outline; the hint names Roku keys ("← → Speed, OK Play, Back Cancel") | Over video Roku can round an image only with a `MaskGroup`, which does not clip on devices without OpenGL (plan section 4.6); a square outline would cross rounded art |
@@ -2974,7 +3066,7 @@ Roku as it is, and the work package that builds the change deletes the row.
 | Focused pills grow (Play Next Up 1.085×, Keep Watching and Back 1.06×, Skip Recap and Skip Credits 1.025×, the failure screen's buttons 1.055×) | They change fill and width only | Section 5.2's pill rule: only the Sort pill, first-run buttons, fields, and Skip Intro scale; the owner's call is open (audit U3, assumption AG-265) |
 | The failure screen shows one message at the top of the safe area, as coded | A 30 px title over the message, the stack centred on the screen | Roku's failure copy is a title and a message (`playback.player.errorCopy`), as its other errors are; centred, the stack stays clear of overscan (assumption AG-266) |
 | Info's NOW PLAYING column ends with the chapter; Stats shows buffer, network, and engine figures; Info and Stats page with Down and Up | NOW PLAYING adds a File row (container, the plan's bitrate, size) after the chapter; Stats shows the plan's source and the `Video` node's state; the pages do not take focus, and the overview takes the whole lines left, the last ending in an ellipsis | Roku's player reports neither tvOS's buffer and network figures nor an engine name; the device runs read the file facts; with the overview clamped Info fits its 380 px panel. Regrouping the stats (silo-roku#82) is separate work |
-| Down from the transport row opens Info (`TVPlayerTransportCluster.onMoveCommand`) | Down opens Info only while the controls are hidden; on the buttons it does nothing | Silo's choice for both TV apps (the Android TV port of silo-apple#1449 does the same): Info stays one key away from playback, and a stray Down on the buttons does not cover the controls |
+| Down from the transport row opens Info (`TVPlayerTransportCluster.onMoveCommand`) | On a TV channel, Down opens Info only while the controls are hidden; on the buttons it does nothing | Silo's choice for both TV apps (the Android TV port of silo-apple#1449 does the same): Info stays one key away from playback, and a stray Down on the buttons does not cover the controls |
 | Every chapter card in view shows its preview | The cards in view load at most three preview sheets at once on the standard memory tier and one elsewhere, nearest the focused card first (`playback.trickplay.chapterSheets`); a card whose sheet is left out, fails, or has expired URLs shows its number | Roku's `Poster` decodes a whole sprite sheet (up to 1600 px) for each tile it shows; the budget keeps the strip within a low-memory Roku's texture memory |
 | The HUD's lists scroll natively and end on part of a row at the menu's edge; a picker centres the checked row | Menus and pickers show whole rows only, a menu scrolling a row's top to its own (its section's header with its first row) and a picker a row at a time, opening with the checked row near its middle | Hardware run 26: a row or line cut at the panel's edge read as a fault (decision AG-292 (1); assumptions AG-294, AG-295) |
 | Subtitles draw under the controls: the controls and their gradient cover a cue while they show | Roku's captions are hidden while the controls show (under a menu too, but not under Info or Up Next), and return as they hide; content within 3 s of its first frame is left as it is | Roku draws captions above the UI at a place of its own, so a cue crossed the scrubber and the time row (hardware run 26). The node's own `suppressCaptions`, which Roku documents for UI drawn where captions are, hides them without touching the caption mode or the subtitle selected (assumption AG-293) |

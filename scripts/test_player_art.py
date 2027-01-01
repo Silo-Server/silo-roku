@@ -22,33 +22,43 @@ def luminance(value):
 
 
 class PlayerBackdropTests(unittest.TestCase):
+    """The shades of the controls (TitleHud): one at the bottom, and the same
+    ramp upside down over what plays and the clock."""
+
     def setUp(self):
         self.rows = PLAYER_ART.controls_gradient()
-        xml = ET.parse(ROOT / "components/player/controls/ControlsOverlay.xml")
-        self.gradient = xml.find(".//Poster[@id='gradient']")
-        self.source = (ROOT / "components/player/controls/ControlsOverlay.bs").read_text()
-        self.top = float(self.gradient.get("translation").strip("[]").split(",")[1])
-        self.height = float(self.gradient.get("height"))
-        self.opacity = float(self.gradient.get("opacity", "1"))
+        self.xml = ET.parse(ROOT / "components/player/hud/TitleHud.xml")
+        self.source = (ROOT / "components/player/hud/TitleHud.bs").read_text()
+
+    def node(self, name):
+        return self.xml.find(f".//*[@id='{name}']")
+
+    def top_of(self, name):
+        return float((self.node(name).get("translation") or "[0, 0]").strip("[]").split(",")[1])
 
     def constant(self, name):
         return re.search(rf'^const {name} = (.+)$', self.source, re.M)[1].strip('"')
 
-    def alpha_at(self, y):
-        self.assertGreaterEqual(y, self.top)
-        self.assertLess(y, self.top + self.height)
+    def ramp(self, share):
         # Pixel-centre mapping when scaleToFill stretches this small texture.
-        pos = max(0, min(len(self.rows) - 1, (y + .5 - self.top) / self.height * len(self.rows) - .5))
+        pos = max(0, min(len(self.rows) - 1, share * len(self.rows) - .5))
         lo, hi = math.floor(pos), math.ceil(pos)
-        alpha = self.rows[lo][0][3] * (1 - pos + lo) + self.rows[hi][0][3] * (pos - lo)
-        return alpha / 255 * self.opacity
+        return (self.rows[lo][0][3] * (1 - pos + lo) + self.rows[hi][0][3] * (pos - lo)) / 255
 
-    def test_packaged_asset_matches_generator_and_overlay(self):
-        self.assertIn('m.top.findNode("gradient").uri = ART + "controls_gradient.png"', self.source)
+    def bottom_alpha(self, y):
+        return self.ramp((y + .5 - self.top_of("shade")) / float(self.node("shade").get("height")))
+
+    def top_alpha(self, y):
+        opacity = float(re.search(r"m\.topShade\.setFields\(.*opacity: ([0-9.]+)", self.source)[1])
+        return self.ramp(1 - (y + .5) / float(self.node("topShade").get("height"))) * opacity
+
+    def test_packaged_asset_matches_generator_and_controls(self):
+        self.assertIn('m.shade.uri = ART + "controls_gradient.png"', self.source)
         self.assertEqual((ROOT / "images/player/controls_gradient.png").read_bytes(), PLAYER_ART.art.png(self.rows))
-        self.assertEqual(self.gradient.get("loadDisplayMode"), "scaleToFill")
-        self.assertEqual(float(self.gradient.get("width")), 1920)
-        self.assertEqual(self.top + self.height, 1080)
+        for name in ("shade", "topShade"):
+            self.assertEqual(self.node(name).get("loadDisplayMode"), "scaleToFill")
+            self.assertEqual(float(self.node(name).get("width")), 1920)
+        self.assertEqual(self.top_of("shade") + float(self.node("shade").get("height")), 1080)
 
     def test_backdrop_is_smooth_translucent_black(self):
         alphas = [row[0][3] for row in self.rows]
@@ -58,15 +68,23 @@ class PlayerBackdropTests(unittest.TestCase):
         self.assertTrue(all(row == [(0, 0, 0, row[0][3])] * 2 for row in self.rows))
 
     def test_text_contrast_on_white_video_throughout_each_label(self):
-        for name, color in [("SERIES", "SERIES_COLOR"), ("TITLE", None), ("TITLE", "TAG_COLOR"), ("TIME", None)]:
-            text_alpha = int(self.constant(color)[-2:], 16) / 255 if color else 1
-            top = int(self.constant(name + "_Y"))
-            height = int(self.constant(name + "_HEIGHT"))
-            for y in range(top, top + height):
-                background = 1 - self.alpha_at(y)
+        faint = int(self.constant("FAINT")[-2:], 16) / 255
+        times = int(self.constant("TIMELINE_Y")) + 24
+        shelf = int(self.constant("SHELF_Y"))
+        for name, top, height, text_alpha, shade in [
+            ("name", self.top_of("nameLabel"), 54, 1, self.top_alpha),
+            ("line", self.top_of("lineLabel"), 32, faint, self.top_alpha),
+            ("clock", self.top_of("clockLabel"), 42, 1, self.top_alpha),
+            ("ends", self.top_of("endsLabel"), 32, faint, self.top_alpha),
+            ("times", times, 34, 1, self.bottom_alpha),
+            ("chapter", times, 32, faint, self.bottom_alpha),
+            ("row", shelf, 36, 1, self.bottom_alpha),
+        ]:
+            for y in range(int(top), int(top) + height):
+                background = 1 - shade(y)
                 foreground = text_alpha + background * (1 - text_alpha)
                 contrast = (luminance(foreground) + .05) / (luminance(background) + .05)
-                self.assertGreaterEqual(contrast, 4.5, f"{color or name} at y={y}: {contrast:.2f}:1")
+                self.assertGreaterEqual(contrast, 4.5, f"{name} at y={y}: {contrast:.2f}:1")
 
 
 if __name__ == "__main__":
