@@ -11,6 +11,9 @@
 //   control <name> [json]          a control command, e.g. control seek '{"seconds":60}'
 //   offer <profileId> [json]       a handoff offer for the Roku's server
 //   launch <contentId> [json]      a launch; json adds playback fields
+//   launch-channel <channelId> [json]
+//                                  a TV channel's launch; json replaces its
+//                                  fields, such as requestId
 //   presence <true|false>          change the passive flag
 //   raw <json>                     send this envelope as it is
 //   close                          send close and end
@@ -22,7 +25,9 @@
 //
 // Options: --host (default ROKU_HOST), --port (52817, or 52827 with
 // --pairing), --pairing, --name, --device-id,
-// --server <url>, --passive, --no-hello, --no-pong, --features a,b, and
+// --server <url>, --passive, --no-hello, --no-pong, --features a,b (by
+// default a phone that knows TV channels, live_tv_v1; leave that out to play
+// an older one), and
 // --key <pairing key, hex or base32> for level sealed (section 9.2), whose
 // construction this script shares with source/control/sealed.bs.
 // Codes a handoff challenge carries, and resume tokens, are masked in what
@@ -35,7 +40,7 @@ import crypto from 'node:crypto';
 const MAX_FRAME = 1 << 20;
 
 function parse(argv) {
-    const options = { host: process.env.ROKU_HOST || '', port: 52817, name: 'Node controller', deviceId: '', server: '', passive: false, hello: true, pong: true, features: ['close_reason', 'resume_token', 'replace_confirmation'], key: '', pairing: false };
+    const options = { host: process.env.ROKU_HOST || '', port: 52817, name: 'Node controller', deviceId: '', server: '', passive: false, hello: true, pong: true, features: ['close_reason', 'resume_token', 'replace_confirmation', 'live_tv_v1'], key: '', pairing: false };
     const steps = [];
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
@@ -250,6 +255,10 @@ async function main() {
             const contentId = steps[++i];
             const extra = steps[i + 1]?.startsWith('{') ? json(steps[++i]) : {};
             send(envelope('launch', 'launch', { serverId: serverId(), playback: { contentId, startFromBeginning: false, ...extra } }));
+        } else if (step === 'launch-channel') {
+            const channelId = steps[++i];
+            const extra = steps[i + 1]?.startsWith('{') ? json(steps[++i]) : {};
+            send(envelope('launch_channel', 'launchChannel', { serverId: serverId(), channelId, requestId: crypto.randomUUID(), ...extra }));
         } else if (step === 'presence') send(envelope('presence', 'presence', { passive: steps[++i] === 'true' }));
         else if (step === 'raw') send(json(steps[++i]));
         else if (step === 'push') {
