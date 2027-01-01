@@ -84,6 +84,7 @@ SHARDS = [
     ("device-tunes", ["control/deviceTunes.spec.bs"]),
     ("device-handoffs", ["control/deviceHandoffs.spec.bs"]),
     ("device-losses", ["control/deviceLosses.spec.bs"]),
+    ("device-stops", ["control/deviceStops.spec.bs"]),
     ("player-channel-phone", ["player/channelPhone.spec.bs"]),
     ("tv-live-phone", ["tv/livePhone.spec.bs", "tv/sourcePlayer.spec.bs"]),
     # The combined catalog puts the views shard over its heap limit.

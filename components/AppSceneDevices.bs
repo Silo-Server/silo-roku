@@ -45,6 +45,10 @@ sub devicesInit()
     m.deviceTimer = CreateObject("roSGNode", "Timer")
     m.deviceTimer.observeField("fire", "onDeviceTimer")
     m.deviceTimer.repeat = false
+    ' For the sync beside a reply, whose own retries take the other one.
+    m.deviceReplyTimer = CreateObject("roSGNode", "Timer")
+    m.deviceReplyTimer.observeField("fire", "onDeviceReplyTimer")
+    m.deviceReplyTimer.repeat = false
 end sub
 
 function devicesViewer() as String
@@ -76,6 +80,7 @@ sub devicesRefresh(changed = false as Boolean)
     if d <> invalid and d.identity <> identity
         m.devices = invalid
         m.deviceTimer.control = "stop"
+        m.deviceReplyTimer.control = "stop"
         apiRelease(DEVICES_OWNER)
         devicesClearTransition(d, false)
         ' Only a transient network or capability interruption can keep a
@@ -84,7 +89,7 @@ sub devicesRefresh(changed = false as Boolean)
         ' The group stays, so that a player between two episodes does not
         ' come back as an idle screen, which would leave it.
         if d.identity = viewer and supported
-            m.deviceRecovery = { identity: d.identity, selfId: d.selfId, reply: d.reply, receipts: d.receipts, offer: d.offer, yielded: d.yielded, tuned: d.tuned, awaitsTune: d.awaitsTune, group: d.group }
+            m.deviceRecovery = { identity: d.identity, selfId: d.selfId, reply: d.reply, receipts: d.receipts, offer: d.offer, yielded: d.yielded, tuned: d.tuned, opened: d.opened, awaitsTune: d.awaitsTune, group: d.group }
             m.deviceRecovery.Append(devicesKept(d))
         else
             devicesGrouped(false)
@@ -98,12 +103,13 @@ sub devicesRefresh(changed = false as Boolean)
             identity: identity, name: controlDeviceName(), fence: sessionIdentity(),
             revision: 0, selfId: "", receipts: [], failures: 0, active: invalid,
             offer: "", yielded: "", fresh: true,
-            ' The session that the latest tune named, and whether a tune has
-            ' stopped this screen, which it then starts again.
-            tuned: "", awaitsTune: false,
-            ' Whether the reply that waits is about a channel, and the sync
-            ' sent beside it.
-            aboutChannel: false, beside: invalid,
+            ' The session that the latest tune named, the viewings that this
+            ' tune and those it replaced were to open, and whether a tune
+            ' has stopped this screen, which it then starts again.
+            tuned: "", opened: [], awaitsTune: false,
+            ' Whether the reply that waits is about a channel, whether its
+            ' Timer runs, and the sync sent beside it.
+            aboutChannel: false, besideRuns: false, beside: invalid,
             ' The roster's { session, leader } while this screen is in a group.
             group: invalid,
             ' The session last reported, and the last stop job that settled.
@@ -188,7 +194,7 @@ sub devicesRequest()
     d.handle.observeField("status", "onDeviceAnswer")
     d.sent = watchparty.time.epochMs(d.clock)
     apiSend(request, d.handle)
-    if d.reply <> invalid and d.aboutChannel then devicesWait(DEVICES_BESIDE_MS, "beside")
+    if d.reply <> invalid and d.aboutChannel and not d.besideRuns then devicesBesideIn(DEVICES_BESIDE_MS)
 end sub
 
 ' Adds to a sync what this device can do and what plays here.
@@ -229,14 +235,9 @@ sub onDeviceAnswer(event as Object)
     end if
     result = api.resultOf(handle)
     replied = d.reply <> invalid
-    if d.beside <> invalid
-        ' What it would say, the next sync does.
-        apiCancel(d.beside.requestId)
-        d.beside = invalid
-    end if
     if result = invalid or result.ok <> true or not util.isObject(result.body) or not util.isNumber(result.body.revision) or not util.isNumber(result.body.server_ms) or not playback.values.isArray(result.body.commands) or not playback.values.isText(result.body.self_id)
         if result <> invalid and (result.status = 404 or result.status = 409 or result.status = 422)
-            d.reply = invalid
+            devicesReplied()
             d.fresh = true
             ' The profile may not see the channel, or not any more.
             if d.viewing <> invalid and not replied then d.hiddenViewing = d.viewing.session_id
@@ -257,7 +258,7 @@ sub onDeviceAnswer(event as Object)
     end if
     d.selfId = snapshot.self_id
     d.revision = snapshot.revision
-    d.reply = invalid
+    devicesReplied()
     d.failures = 0
     now = watchparty.time.epochMs(d.clock)
     server = playback.values.toDouble(snapshot.server_ms)
@@ -318,8 +319,6 @@ sub onDeviceTimer()
         devicesRefresh()
     else if d.wake = "renew"
         devicesRenew()
-    else if d.wake = "beside"
-        devicesBeside()
     else if d.wake = "gone"
         if d.active = invalid then return
         d.active.gone = true
@@ -338,6 +337,7 @@ sub devicesReceive(command as Object, server as Double)
     for each reply in d.receipts
         if reply.command_id = command.id
             d.reply = reply
+            d.aboutChannel = devicesIsChannel(command)
             devicesWait(100, "request")
             return
         end if
@@ -528,16 +528,17 @@ sub onDeviceRenewed(event as Object)
     handle = event.getRoSGNode()
     if d = invalid or d.active = invalid or d.active.renew = invalid or not d.active.renew.isSameNode(handle) then return
     d.active.renew = invalid
-    if not devicesRenews() then return
     if d.identity <> devicesIdentity()
         devicesRefresh()
         return
     end if
     result = api.resultOf(handle)
     if result = invalid or result.ok <> true or not util.isObject(result.body) then return
-    if result.body.self_id = d.selfId and playback.values.isArray(result.body.commands)
-        ' Every sync tells the server how much of its news arrived here.
-        if util.isNumber(result.body.revision) then d.revision = result.body.revision
+    known = (result.body.self_id = d.selfId) and playback.values.isArray(result.body.commands)
+    ' Every sync tells the server how much of its news arrived here.
+    if known and util.isNumber(result.body.revision) then d.revision = result.body.revision
+    if not devicesRenews() then return
+    if known
         for each command in result.body.commands
             if command.id = d.active.command.id and command.playback_attempt_id = d.active.command.playback_attempt_id
                 ' A channel can also have gone without a word.

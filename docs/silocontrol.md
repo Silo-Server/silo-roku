@@ -958,13 +958,14 @@ server's `docs/playback-api.md` for the protocol.
   `channel_unavailable`.
 - `yield` and `stop` can name a viewing that is still opening, or one that is
   gone. The Roku answers `ended` once the viewing is closed and the server has
-  confirmed every stop the Roku sent. A response that the session is gone
-  counts as confirmation too. Without confirmation, the Roku sends no reply,
-  and the server settles the command at its deadline from the Roku's latest
-  sync.
-- If a reply about a channel waits for more than a second, the Roku sends a
-  sync alongside it. If the reply is lost, that sync tells the server what is
-  playing.
+  confirmed every stop the Roku sent for it, including the stop for an
+  unanswered start. A stop from an earlier channel does not count. A response
+  that the session is gone counts as confirmation too. Without confirmation,
+  the Roku sends no reply, and the server settles the command at its deadline
+  from the Roku's latest sync.
+- If a reply about a channel has not reached the server after a second (whether
+  it is waiting or being retried), the Roku sends a sync alongside it. If the
+  reply is lost, that sync tells the server what is playing.
 - `tune` changes the channel in place. When the new channel is refused, the
   Roku returns to the previous channel and answers `failed` with that
   channel's viewing ID, or without one if nothing is playing. It does the same

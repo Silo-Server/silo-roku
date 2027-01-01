@@ -1,0 +1,236 @@
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/tests/helpers/deviceChannels.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' When the server's playback destinations hear that a channel has ended: once
+    ' its stops are confirmed, and never on a guess.
+    @suite("channels that a destination stops")
+    class DeviceStopTests extends tests.DeviceChannelSuite
+
+        ' The one stop under way.
+        function stopRequest(kind as String) as Object
+            for each entry in tests.scene.sent()
+                if entry.handle.status = "" and ((kind = "source" and entry.request.tvStop = true) or (kind = "scheduled" and util.text(entry.request.playback) = "job" and entry.request.job.kind = "stop")) then return entry
+            end for
+            m.fail("no stop waits")
+            return invalid
+        end function
+
+        ' c5 or c1 plays as viewing v-5 and a stop for it has come. Gives the
+        ' request that stops its session.
+        function stopping(kind as String) as Object
+            m.app()
+            if kind = "source" then m.started() else m.programmed()
+            m.told()
+            m.told(m.command("stop"))
+            m.darkened()
+            return m.stopRequest(kind)
+        end function
+
+        sub jobTried(entry as Object, status as Integer)
+            tests.scene.deliver(entry.handle, { requestId: "r", ok: true, status: status, headers: {}, body: { kind: "transport", status: status }, error: invalid }, "ok")
+        end sub
+
+        @describe("ended")
+
+        @it("waits for a confirmed stop, and is not said without one")
+        sub _()
+            for each kind in ["source", "scheduled"]
+                entry = m.stopping(kind)
+                if kind = "source" then tests.scene.fail(entry) else m.jobTried(entry, 0)
+                m.assertEqual(m.reply().result, "started", kind)
+                m.assertEqual(m.reported(), "", kind + ": the screen is idle all the same")
+                m.host.callFunc("probeElapsed", 20000)
+                m.told(m.command("stop"))
+                m.host.callFunc("probeDeviceTimer")
+                m.assertEqual(m.host.callFunc("probeStage"), "", kind)
+                m.assertEqual(m.reply().result, "started", kind + ": no answer at the deadline")
+            end for
+        end sub
+
+        @it("takes an answer that the session is gone, and a later try")
+        sub _()
+            tests.scene.refuse(m.stopping("source"), 404)
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-5" })
+            entry = m.stopping("scheduled")
+            m.jobTried(entry, 503)
+            m.assertEqual(m.reply().result, "started")
+            m.host.callFunc("probeStopSettled", { id: entry.request.job.id, stopped: true })
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-5" })
+        end sub
+
+        @it("has a sync beside it that names the command's snapshot, should it be lost")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(m.command("stop"))
+            m.stopped()
+            m.assertEqual(m.reply().result, "ended")
+            reply = m.waiting("responses")
+            m.host.callFunc("probeReplyTimer")
+            beside = m.waiting("sync")
+            m.assertNotInvalid(beside)
+            m.assertEqual([beside.request.body.revision, beside.request.body.wait_ms, beside.request.body.DoesExist("session_id")], [2, 0, false])
+            m.assertEqual(reply.handle.status, "", "the reply waits on")
+            ' The server has settled the command by that sync.
+            tests.scene.answer(beside, { self_id: "roku", revision: 9, server_ms: 1700000000000#, commands: [], devices: [] })
+            m.assertInvalid(m.waiting("responses"))
+            m.assertEqual(m.sync().revision, 9)
+        end sub
+
+        @it("has that sync in time also when every try of the reply fails at once")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(m.command("stop"))
+            m.stopped()
+            m.assertEqual(m.host.callFunc("probeReplyClock"), "start")
+            for i = 1 to 3
+                tests.scene.refuse(m.waiting("responses"), 503)
+                m.host.callFunc("probeDeviceTimer")
+                m.assertNotInvalid(m.waiting("responses"))
+                m.assertEqual(m.host.callFunc("probeReplyClock"), "runs", "not set anew")
+            end for
+            tests.scene.refuse(m.waiting("responses"), 503)
+            m.host.callFunc("probeReplyTimer")
+            beside = m.waiting("sync")
+            m.assertNotInvalid(beside, "between two tries too")
+            tests.scene.answer(beside, { self_id: "roku", revision: 9, server_ms: 1700000000000#, commands: [], devices: [] })
+            m.assertEqual(m.host.callFunc("probeReplyClock"), "stop")
+            m.assertEqual(m.sync().revision, 9, "no reply goes out again")
+        end sub
+
+        @describe("the snapshot a sync names")
+
+        sub snapshot(entry as Object, revision as Integer, commands = [] as Object)
+            tests.scene.answer(entry, { self_id: "roku", revision: revision, server_ms: 1700000000000#, commands: commands, devices: [] })
+        end sub
+
+        @it("is the one that came with the answer to a reply")
+        sub _()
+            m.app()
+            m.started()
+            m.host.callFunc("probeReplyTimer")
+            beside = m.waiting("sync")
+            m.snapshot(m.waiting("responses"), 7)
+            m.snapshot(beside, 3)
+            sync = m.sync()
+            m.assertEqual([sync.revision, sync.session_id], [7, "v-5"], "not the sync's, which the answer overtook")
+        end sub
+
+        @it("is also one that came while a failed start was closing")
+        sub _()
+            m.app()
+            start = { action: "start", id: "x2", operation_id: "op", channel_id: "c5", playback_attempt_id: "v-5" }
+            m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c5" })
+            m.told(start)
+            m.resolved("c5")
+            m.readied("c5")
+            m.host.callFunc("probeDeviceTimer")
+            renew = m.waiting("sync")
+            m.host.callFunc("probeElapsed", 20000)
+            m.host.callFunc("probeDeviceTimer")
+            m.assertEqual(m.host.callFunc("probeStage"), "failing")
+            m.snapshot(renew, 4, [start])
+            m.stopped()
+            m.assertEqual(m.reply().result, "failed")
+            m.host.callFunc("probeReplyTimer")
+            m.assertEqual(m.waiting("sync").request.body.revision, 4)
+        end sub
+
+        @describe("the stops that count")
+
+        ' c6 comes on as viewing v-6, and is stopped.
+        sub next(kind as String)
+            m.told()
+            m.told({ action: "offer", id: "x3", operation_id: "op-3", channel_id: "c6" })
+            m.told({ action: "start", id: "x4", operation_id: "op-3", channel_id: "c6", playback_attempt_id: "v-6" })
+            m.resolved("c6")
+            if kind = "on" then m.pictured("c6")
+        end sub
+
+        @it("are those of the viewing, not one of an earlier channel that failed")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.host.callFunc("probeScreen", nav.route.LIVE_TV).callFunc("surfClose")
+            tests.scene.fail(m.stopRequest("source"))
+            m.next("on")
+            m.told()
+            m.told(m.command("stop", { channel_id: "c6", session_id: "v-6" }))
+            m.assertEqual(m.reply().result, "started")
+            m.stopped()
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-6" })
+        end sub
+
+        @it("are not those of the scheduled channel that a tune replaced")
+        sub _()
+            m.app()
+            m.programmed()
+            m.told()
+            m.told(m.tune("c2", "v-6"))
+            m.resolved("c2", "scheduled")
+            m.darkened()
+            m.jobTried(m.stopRequest("scheduled"), 0)
+            tests.scene.answer(tests.scene.last("/api/v2/tv/channels/c2/tune"), tests.tvData.offAir(600, tv.time.wallMs()))
+            m.assertEqual(m.reply(), { result: "started", session_id: "v-6" })
+            m.told()
+            m.told(m.command("stop", { channel_id: "c2", session_id: "v-6" }))
+            m.darkened()
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-6" })
+        end sub
+
+        @it("include a start that was still out, and the session it brought")
+        sub _()
+            for each comes in ["stopped", "lost"]
+                m.app()
+                m.told()
+                m.next("opening")
+                start = tests.scene.last("/api/v2/tv/channels/c6/session")
+                if start = invalid
+                    tests.scene.answer(tests.scene.last("/api/v2/playback/capabilities"), { installation_id: "device" })
+                    start = tests.scene.last("/api/v2/tv/channels/c6/session")
+                end if
+                m.withdrawnFor(m.command("stop", { channel_id: "c6", session_id: "v-6" }))
+                m.assertEqual(m.reply().result, "ready", comes + ": the start is not answered")
+                tests.scene.answer(start, m.session("c6"))
+                m.assertEqual(m.reply().result, "ready", comes + ": its session is not stopped")
+                if comes = "stopped" then m.stopped() else tests.scene.fail(m.stopRequest("source"))
+                result = "ready"
+                if comes = "stopped" then result = "ended"
+                m.assertEqual(m.reply().result, result, comes)
+            end for
+        end sub
+
+        sub withdrawnFor(command as Object)
+            m.host.callFunc("probeDeviceTimer")
+            m.told()
+            m.told(command)
+        end sub
+
+        @it("include the channel that opened in place of the viewing")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(m.tune("c6", "v-6"))
+            m.resolved("c6")
+            m.readied("c6")
+            m.withdrawnFor(m.command("stop"))
+            for each entry in tests.scene.sent()
+                if entry.request.tvStop = true and entry.handle.status = ""
+                    if Instr(1, entry.request.path, "grant-c6") > 0 then tests.scene.fail(entry) else tests.scene.refuse(entry, 404)
+                end if
+            end for
+            m.assertEqual(m.answers(), ["x1 ready", "x2 started v-5"])
+        end sub
+    end class
+end namespace
