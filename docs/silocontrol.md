@@ -491,8 +491,17 @@ as described in `spec.md` section 5.12.
   without an `error` or `handoff_cancel`, and the phone follows only its
   newest `requestId`. A launch from another phone, or a `launch` of a title,
   still gets `launch_pending`.
+- Once the Roku receives `launch_channel`, it owns the launch. If the phone
+  disconnects, the launch continues, including while the Roku is still looking
+  up the channel. The Roku identifies the phone by its device ID across
+  reconnects, so a reconnected phone can send a newer `launch_channel` to
+  replace its opening one without getting `launch_pending`.
 - If the channel is closed or changed on the Roku before it starts, the phone
   gets `handoff_cancel` with `controller_cancelled` for the preceding offer.
+- Pressing Back on the Roku while a phone's channel is opening cancels that
+  launch, even when nothing was playing before or the phone has already sent a
+  newer offer. The phone gets `handoff_cancel` with `controller_cancelled` for
+  its latest offer and stays connected.
 - When the Roku has to load or seek to reach the live point, launching the
   channel that is already playing reports `isLoading` until the live picture
   appears.
@@ -566,11 +575,11 @@ first playing frame and errors immediately to listening phones.
 `launch_channel` (section 6.6) goes through the same checks and the same layer.
 
 - The Roku first reads the profile's Live TV capability and the channel.
-  Current playback continues until both requests finish, and pressing Back or
-  Stop during that check cancels the launch. A channel that the profile cannot
-  access, or that the server marks `unplayable`, gets `channel_unavailable`
-  and leaves the screen unchanged. A channel omitted from the profile's lists
-  (`listed: false`) still opens.
+  Current playback continues until both requests finish. Pressing Back or Stop
+  during that check cancels the launch, but the phone disconnecting does not. A
+  channel that the profile cannot access, or that the server marks
+  `unplayable`, gets `channel_unavailable` and leaves the screen unchanged. A
+  channel omitted from the profile's lists (`listed: false`) still opens.
 - On the Roku's own profile, a channel opens from any screen the same way a
   deep link does: the Live TV page opens and starts the channel. Back returns
   to the Live TV page. If a channel is already playing there, it changes in
@@ -661,9 +670,13 @@ and `serverEndpoints` are never contacted in this phase.
   before logging out. While the launch layer is visible, the Roku returns an
   unused profile on Back, Stop or 30 seconds of inactivity (section 7.2). A
   second timer returns any remaining unused profile 60 seconds after
-  `handoff_ready` and sends `error launch_timeout`. Sign-out and server
-  changes end the handoff too. On app exit the server's 24-hour cap ends the
-  session. The account owner can also revoke it from the session list.
+  `handoff_ready` and sends `error launch_timeout`. Once `launch_channel`
+  arrives, the 60-second timer does not expire during the channel lookup, and a
+  phone disconnect does not drop the borrowed identity. If the lookup fails,
+  the Roku releases the borrowed identity at once when the phone has left, or
+  returns it to the 60-second timer if the phone is still connected. Sign-out
+  and server changes end the handoff too. On app exit the server's 24-hour cap
+  ends the session. The account owner can also revoke it from the session list.
 - One borrowed identity exists at a time. A handoff for a different profile
   ends the current one first, after replace confirmation.
 - Nothing logs the device code, user code, match code, tokens, or the
