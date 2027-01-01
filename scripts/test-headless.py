@@ -79,6 +79,7 @@ SHARDS = [
     ("player-phone", ["player/remote.spec.bs"]),
     # A phone's channels open real pages and players.
     ("control-channels", ["control/channels.spec.bs"]),
+    ("control-launches", ["control/channelLaunches.spec.bs"]),
     ("control-borrowed", ["control/borrowedChannels.spec.bs"]),
     ("device-channels", ["control/deviceChannels.spec.bs"]),
     ("device-tunes", ["control/deviceTunes.spec.bs"]),
