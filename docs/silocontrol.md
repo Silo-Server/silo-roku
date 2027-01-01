@@ -498,10 +498,12 @@ as described in `spec.md` section 5.12.
   replace its opening one without getting `launch_pending`.
 - If the channel is closed or changed on the Roku before it starts, the phone
   gets `handoff_cancel` with `controller_cancelled` for the preceding offer.
-- Pressing Back on the Roku while a phone's channel is opening cancels that
-  launch, even when nothing was playing before or the phone has already sent a
-  newer offer. The phone gets `handoff_cancel` with `controller_cancelled` for
-  its latest offer and stays connected.
+- Pressing Back on the Roku while a phone's channel is opening cancels only
+  that launch. The previous channel returns under its own viewing ID (or the
+  player closes if nothing was playing before), and a relaunch of the current
+  channel leaves that channel playing. The phone gets `handoff_cancel` with
+  `controller_cancelled` for its latest offer and stays connected; the next
+  Back press goes to the player.
 - When the Roku has to load or seek to reach the live point, launching the
   channel that is already playing reports `isLoading` until the live picture
   appears.
@@ -525,18 +527,22 @@ Roku has accepted.
 ### 7.2 What a launch does
 
 An accepted offer from an authorized phone shows its title above the existing
-screen. The same layer covers player replacement, including a change of profile.
-The first playing frame of the incoming player releases the layer. A failure,
-cancellation, Back during startup or 30 seconds without progress clears
-it too. A successful poll renews the timer while the viewer confirms
-the request. The server still decides when the challenge expires.
-Before launch, the layer keeps keys away from the screen it covers. Back,
-an accepted Stop on the outgoing player or an unscoped Stop on an idle
-screen restores focus and revokes readiness. A late launch cannot reopen it.
-Back or Stop sends the phone `handoff_cancel` with `controller_cancelled`.
-The inactivity timer sends `handoff_cancel` with `launch_timeout`.
-After launch, Back belongs to the player. Roku reports the launch, the
-first playing frame and errors immediately to listening phones.
+screen. The same layer covers player replacement, including a change of
+profile. The first playing frame of the incoming player releases the layer. A
+failure, cancellation, Back during startup or 30 seconds without progress
+clears it too. A successful poll renews the timer while the viewer confirms the
+request. The server still decides when the challenge expires. Before launch,
+the layer keeps keys away from the screen it covers. Back, an accepted Stop on
+the outgoing player or an unscoped Stop on an idle screen restores focus and
+revokes readiness. A late launch cannot reopen it. Back or Stop sends the phone
+`handoff_cancel` with `controller_cancelled`. The inactivity timer sends
+`handoff_cancel` with `launch_timeout`. After a title launches, Back belongs to
+the player; while a channel is opening, Back cancels only that launch and
+restores the previous channel under its viewing ID (section 6.6). If the phone
+has already sent a newer offer, an earlier channel starting or failing does not
+dismiss that offer's handoff layer, which stays until its launch arrives or 30
+seconds pass. Roku reports the launch, the first playing frame and errors
+immediately to listening phones.
 
 - `playback` maps onto the player's existing intent: `contentId`; `fileId`
   with `pinsVersion` (the start plays `fileId` either way, and pins it only
