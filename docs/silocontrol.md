@@ -945,11 +945,12 @@ server's `docs/playback-api.md` for the protocol.
 
 - Every sync, including a renewal during startup, lists `channels` in
   `features`.
-- A channel is reported by its viewing ID (section 6.6), `channel_id` and
-  `paused`, with no position, file or tracks. It is reported from its first
+- A channel is reported by its viewing ID (section 6.6), `channel_id`, and
+  `paused`, with no position, file, or tracks. It is reported from its first
   picture until the server has answered the stop of its session. A scheduled
-  channel with nothing airing counts as shown. If the server returns 404 for a
-  channel, the Roku stops reporting it.
+  channel showing its card when nothing is airing counts as shown. Loading,
+  retries, and the seconds between two programs do not count. If the server
+  returns 404 for a channel, the Roku stops reporting it.
 - `start` and `restore` open the channel as a phone's launch on the Roku's own
   profile does (section 7.3), under the command's `playback_attempt_id`. The
   Roku answers `started` once the channel is on. If it cannot be played, the
@@ -957,10 +958,22 @@ server's `docs/playback-api.md` for the protocol.
   `channel_unavailable`.
 - `yield` and `stop` can name a viewing that is still opening, or one that is
   gone. The Roku answers `ended` once the viewing is closed and the server has
-  answered every stop the Roku sent.
+  confirmed every stop the Roku sent. A response that the session is gone
+  counts as confirmation too. Without confirmation, the Roku sends no reply,
+  and the server settles the command at its deadline from the Roku's latest
+  sync.
+- If a reply about a channel waits for more than a second, the Roku sends a
+  sync alongside it. If the reply is lost, that sync tells the server what is
+  playing.
 - `tune` changes the channel in place. When the new channel is refused, the
   Roku returns to the previous channel and answers `failed` with that
-  channel's viewing ID, or without one if nothing is playing.
+  channel's viewing ID, or without one if nothing is playing. It does the same
+  when switching between a scheduled channel and a source channel, which use
+  different players. If the viewer chooses another channel in the meantime,
+  that channel stays on screen.
+- The Roku reads the channel before changing what is playing. If that takes
+  longer than the command remains valid (for example, after the Roku slept),
+  nothing changes.
 - A `stop` or a newer `tune` can replace a `tune` the Roku has not answered.
   The Roku accepts it if its `session_id` matches the viewing on screen or the
   `session_id` carried by its latest `tune`, because the server does not know
@@ -971,7 +984,8 @@ server's `docs/playback-api.md` for the protocol.
   `start` without an `offer`. The Roku accepts that `start` only after that
   `stop`, and only while nothing is playing.
 - Every sync sends the last `revision` the Roku received, including renewals
-  during startup.
+  during startup. The revision, the reported viewing, and an in-progress
+  `tune` survive a brief connection drop.
 - In a group, rewind and skip are disabled, Play goes to live, and a channel
   that falls behind live jumps back to live on its own, at most once every 30
   seconds. The viewer's Pause and Play on the Roku remote reach the other

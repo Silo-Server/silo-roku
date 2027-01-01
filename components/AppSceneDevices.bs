@@ -24,6 +24,13 @@ const DEVICES_RENEW_MS = 2000
 ' before the server accepts the failure and restores the source.
 const DEVICES_GIVE_UP_MS = 8000
 const DEVICES_CLOSE_MS = 3000
+' A tune that did not come on in time has this long for the channel before to
+' show again.
+const DEVICES_BACK_MS = 5000
+' How long nothing plays before a tune counts that: it can change players.
+const DEVICES_GONE_MS = 250
+' A reply about a channel that waits this long gets a sync beside it.
+const DEVICES_BESIDE_MS = 1000
 ' How long a start takes to show its first frame, before one was timed.
 const DEVICES_START_SECONDS = 5
 ' A grouped screen between two episodes keeps its place this long. The
@@ -78,6 +85,7 @@ sub devicesRefresh(changed = false as Boolean)
         ' come back as an idle screen, which would leave it.
         if d.identity = viewer and supported
             m.deviceRecovery = { identity: d.identity, selfId: d.selfId, reply: d.reply, receipts: d.receipts, offer: d.offer, yielded: d.yielded, tuned: d.tuned, awaitsTune: d.awaitsTune, group: d.group }
+            m.deviceRecovery.Append(devicesKept(d))
         else
             devicesGrouped(false)
         end if
@@ -93,6 +101,9 @@ sub devicesRefresh(changed = false as Boolean)
             ' The session that the latest tune named, and whether a tune has
             ' stopped this screen, which it then starts again.
             tuned: "", awaitsTune: false,
+            ' Whether the reply that waits is about a channel, and the sync
+            ' sent beside it.
+            aboutChannel: false, beside: invalid,
             ' The roster's { session, leader } while this screen is in a group.
             group: invalid,
             ' The session last reported, and the last stop job that settled.
@@ -108,6 +119,11 @@ sub devicesRefresh(changed = false as Boolean)
         if m.deviceRecovery <> invalid
             m.devices.Append(m.deviceRecovery)
             m.deviceRecovery = invalid
+        end if
+        if m.devices.active <> invalid
+            ' A tune went on without the server.
+            if devicesDeadline() then devicesObserve()
+            return
         end if
         devicesRequest()
         return
@@ -172,6 +188,7 @@ sub devicesRequest()
     d.handle.observeField("status", "onDeviceAnswer")
     d.sent = watchparty.time.epochMs(d.clock)
     apiSend(request, d.handle)
+    if d.reply <> invalid and d.aboutChannel then devicesWait(DEVICES_BESIDE_MS, "beside")
 end sub
 
 ' Adds to a sync what this device can do and what plays here.
@@ -212,6 +229,11 @@ sub onDeviceAnswer(event as Object)
     end if
     result = api.resultOf(handle)
     replied = d.reply <> invalid
+    if d.beside <> invalid
+        ' What it would say, the next sync does.
+        apiCancel(d.beside.requestId)
+        d.beside = invalid
+    end if
     if result = invalid or result.ok <> true or not util.isObject(result.body) or not util.isNumber(result.body.revision) or not util.isNumber(result.body.server_ms) or not playback.values.isArray(result.body.commands) or not playback.values.isText(result.body.self_id)
         if result <> invalid and (result.status = 404 or result.status = 409 or result.status = 422)
             d.reply = invalid
@@ -296,6 +318,12 @@ sub onDeviceTimer()
         devicesRefresh()
     else if d.wake = "renew"
         devicesRenew()
+    else if d.wake = "beside"
+        devicesBeside()
+    else if d.wake = "gone"
+        if d.active = invalid then return
+        d.active.gone = true
+        if devicesDeadline() then devicesObserve()
     else if d.wake = "apply"
         devicesApply()
     else if d.wake = "deadline"
@@ -330,7 +358,7 @@ sub devicesReceive(command as Object, server as Double)
         budget = remaining - 500
         if mounts or action = "tune" then budget = remaining - DEVICES_GIVE_UP_MS
     end if
-    d.active = { command: command, stage: "pending", server: server, deadline: watchparty.time.monotonicMs(d.clock) + budget }
+    d.active = { command: command, stage: "pending", server: server, deadline: watchparty.time.monotonicMs(d.clock) + budget, wallDeadline: tv.time.wallMs() + budget }
     if action = "offer" or mounts
         ' Next pressed again replaces a restore before its episode showed here.
         ' That player goes first. It belongs to this operation, not a viewer.
@@ -453,7 +481,7 @@ function devicesDeadline() as Boolean
         devicesFail(devicesMounting())
         return false
     end if
-    if devicesMounting() and remaining > DEVICES_RENEW_MS
+    if devicesRenews() and remaining > DEVICES_RENEW_MS
         devicesWait(DEVICES_RENEW_MS, "renew")
     else
         devicesWait(remaining, "deadline")
@@ -466,26 +494,41 @@ function devicesMounting() as Boolean
     return active <> invalid and util.contains(["reading", "starting", "clearing", "tuning", "returning"], active.stage)
 end function
 
+' A channel's stop goes on syncing too. The server settles one that nothing
+' confirmed by what the last sync said.
+function devicesRenews() as Boolean
+    active = m.devices.active
+    return devicesMounting() or (active <> invalid and active.stage = "stopping" and devicesIsChannel(active.command))
+end function
+
 sub devicesRenew()
     d = m.devices
     active = d.active
-    if not devicesMounting() or not devicesDeadline() or active.renew <> invalid then return
-    active.renew = api.newHandle(DEVICES_OWNER)
-    active.renew.observeField("status", "onDeviceRenewed")
-    body = { name: d.name, platform: "roku", revision: d.revision, wait_ms: 0 }
+    if not devicesRenews() or not devicesDeadline() or active.renew <> invalid then return
     ' A tune says what this screen still plays. A title's start stays idle.
     sample = invalid
     if devicesIsChannel(active.command) then sample = deviceSample()
-    devicesDescribe(body, sample)
-    apiSend({ method: "POST", path: "/api/v2/playback/remote/sync", auth: "profile", fence: d.fence, timeoutMs: 10000, body: body }, active.renew)
+    active.renew = devicesSync(sample, "onDeviceRenewed")
 end sub
+
+' A sync that goes on its own while a command or a reply is under way, for an
+' answer at once. Gives its handle.
+function devicesSync(sample as Dynamic, callback as String) as Object
+    d = m.devices
+    handle = api.newHandle(DEVICES_OWNER)
+    handle.observeField("status", callback)
+    body = { name: d.name, platform: "roku", revision: d.revision, wait_ms: 0 }
+    devicesDescribe(body, sample)
+    apiSend({ method: "POST", path: "/api/v2/playback/remote/sync", auth: "profile", fence: d.fence, timeoutMs: 10000, body: body }, handle)
+    return handle
+end function
 
 sub onDeviceRenewed(event as Object)
     d = m.devices
     handle = event.getRoSGNode()
     if d = invalid or d.active = invalid or d.active.renew = invalid or not d.active.renew.isSameNode(handle) then return
     d.active.renew = invalid
-    if not devicesMounting() then return
+    if not devicesRenews() then return
     if d.identity <> devicesIdentity()
         devicesRefresh()
         return
@@ -496,7 +539,11 @@ sub onDeviceRenewed(event as Object)
         ' Every sync tells the server how much of its news arrived here.
         if util.isNumber(result.body.revision) then d.revision = result.body.revision
         for each command in result.body.commands
-            if command.id = d.active.command.id and command.playback_attempt_id = d.active.command.playback_attempt_id then return
+            if command.id = d.active.command.id and command.playback_attempt_id = d.active.command.playback_attempt_id
+                ' A channel can also have gone without a word.
+                if devicesIsChannel(command) then devicesObserve()
+                return
+            end if
         end for
     end if
     ' Cancelled, or replaced by the command the next sync brings.
@@ -570,18 +617,24 @@ end function
 ' Leaves the command unanswered and reads the current state.
 sub devicesDrop()
     d = m.devices
+    if d.active.renew <> invalid then apiCancel(d.active.renew.requestId)
     d.active = invalid
     d.fresh = true
     devicesWait(100, "request")
 end sub
 
 sub onDeviceStop(event as Object)
-    if m.devices = invalid then return
     answer = event.getData()
+    streamStopSettled(answer.id, answer.stopped)
+    if m.devices = invalid then return
     if answer.stopped then m.devices.settled = answer.id
     if m.devices.active = invalid then return
     active = m.devices.active
     if active.stage <> "stopping" then return
+    if devicesIsChannel(active.command)
+        devicesObserve()
+        return
+    end if
     if answer.id <> active.command.session_id + ":stop" then return
     if not answer.stopped
         devicesReply("failed")
@@ -671,6 +724,7 @@ sub devicesFail(report = true as Boolean)
     d = m.devices
     if d.active = invalid then return
     active = d.active
+    if devicesIsChannel(active.command) and devicesLetGo(report) then return
     if (active.stage = "starting" or active.stage = "tuning" or active.stage = "returning") and report
         ' The server refuses a failure while the attempt still holds a
         ' stream. Close the player first, then answer.
@@ -709,8 +763,9 @@ end sub
 
 sub devicesReply(outcome as String, fields = {} as Object, report = true as Boolean)
     d = m.devices
-    reply = { command_id: d.active.command.id, result: outcome }
-    if outcome = "failed" and devicesIsChannel(d.active.command) then devicesExplain(reply)
+    command = d.active.command
+    reply = { command_id: command.id, result: outcome }
+    if outcome = "failed" and devicesIsChannel(command) then devicesExplain(reply)
     reply.Append(fields)
     if d.active.renew <> invalid then apiCancel(d.active.renew.requestId)
     devicesClearTransition(d, outcome = "started")
@@ -718,6 +773,7 @@ sub devicesReply(outcome as String, fields = {} as Object, report = true as Bool
     d.receipts.Push(reply)
     if d.receipts.Count() > 32 then d.receipts.Shift()
     if report then d.reply = reply
+    d.aboutChannel = devicesIsChannel(command)
     d.fresh = true
     m.deviceTimer.control = "stop"
     devicesRequest()
