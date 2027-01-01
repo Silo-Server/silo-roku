@@ -1,0 +1,326 @@
+import "pkg:/components/tv/liveGuide.bs"
+import "pkg:/components/tv/streamStop.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/nav/phase.bs"
+import "pkg:/source/nav/player.bs"
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/nav/stack.bs"
+import "pkg:/source/playback/values.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/ui.bs"
+import "pkg:/source/tv/viewing.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+import "pkg:/source/watchparty/time.bs"
+
+' TV channels among the server's playback destinations (docs/silocontrol.md,
+' "Channels on server playback destinations"; the server's
+' docs/playback-api.md, "TV channels"), part of AppSceneDevices.bs. A server
+' without remote_channels_v1 hears nothing of this.
+'
+' A channel has no attempt, file or position. Its session_id is its viewing
+' (tv.viewing), which a command names as playback_attempt_id. Both players of a
+' channel report it through deviceState():
+'   { channel: true, attempt (the viewing on screen, also while it opens),
+'     ready, body ({ session_id, channel_id, paused } once it is on), before
+'     (the body of one that is held until the next has come on), playing,
+'     title, refusal (tv.viewing.refusal) }
+'
+' A channel's command goes through these stages of m.devices.active, beside a
+' title's: "reading" the channel before anything that plays is touched, then
+' "starting", or "tuning" for a tune and "returning" once that failed and the
+' channel before is on its way back. reason is why it failed.
+
+' How a tune or a start that failed is explained to the server.
+const DEVICES_REASON_LIMIT = "stream_limit_reached"
+const DEVICES_REASON_CHANNEL = "channel_unavailable"
+
+function devicesKnowChannels() as Boolean
+    caps = m.conn.caps
+    return caps <> invalid and util.isTrue(caps.devices) and util.isTrue(caps.channels)
+end function
+
+' What every sync says this device can do; invalid to say nothing.
+function devicesFeatures() as Dynamic
+    if devicesKnowChannels() then return ["channels"]
+    return invalid
+end function
+
+' The player of this device's own profile, or the channel on the Live TV page
+' for a server that knows channels. Invalid for none.
+function devicesTarget() as Dynamic
+    player = controlPlayer()
+    if player <> invalid
+        if nav.player.identityOf(player.entry.params) <> invalid then return invalid
+        return player
+    end if
+    if devicesKnowChannels() then return liveGuide()
+    return invalid
+end function
+
+function devicesIsChannel(command as Object) as Boolean
+    return util.text(command.channel_id) <> ""
+end function
+
+' The playback a sync reports, or invalid for an idle screen. A channel stays
+' reported after it closed, until the server has answered its stop.
+function devicesReported(sample as Dynamic) as Dynamic
+    d = m.devices
+    body = invalid
+    if sample <> invalid and sample.ready
+        body = sample.body
+    else if sample <> invalid and util.isTrue(sample.channel) and util.isObject(sample.before)
+        body = sample.before
+    else if d.viewing <> invalid and devicesStopsWait()
+        return d.viewing
+    end if
+    d.viewing = invalid
+    if sample = invalid or not util.isTrue(sample.channel) or body = invalid then return body
+    ' One the server says this profile cannot see is not reported again.
+    if body.session_id = d.hiddenViewing then return invalid
+    d.viewing = body
+    return body
+end function
+
+' Whether the server still has to answer a channel's stop, or a start that was
+' given up. Tells this file of each answer.
+function devicesStopsWait() as Boolean
+    return streamStopWait(tv.time.wallMs(), "onDeviceChannelStop") <> invalid
+end function
+
+sub onDeviceChannelStop()
+    #if handoff
+        ' The one observer of a stop in this scene.
+        controlBorrow()
+    #end if
+    devicesRefresh(true)
+end sub
+
+' Whether the viewing with that ID is on screen, opening included, or held while
+' the next one opens.
+function devicesShows(sample as Dynamic, viewing as String) as Boolean
+    if sample = invalid or not util.isTrue(sample.channel) then return false
+    return util.text(sample.attempt) = viewing or (util.isObject(sample.before) and sample.before.session_id = viewing)
+end function
+
+' The viewing on screen that a yield, stop or tune is for. One that replaced a
+' tune without an answer names the viewing which that tune did, whatever plays
+' by then: the server does not know how far this screen got.
+function devicesNamed(sample as Dynamic, viewing as String) as String
+    if viewing = m.devices.tuned and sample <> invalid and util.isTrue(sample.channel) then return util.text(sample.attempt)
+    return viewing
+end function
+
+' ---- Commands
+
+' Whether a command that brings a channel can be carried out at all.
+function devicesValidChannel(command as Object) as Boolean
+    return devicesKnowChannels() and playback.values.isText(command.playback_attempt_id)
+end function
+
+' Reads the channel as the profile sees it. Nothing that plays is touched until
+' it is known.
+sub devicesReadChannel(command as Object)
+    d = m.devices
+    d.active.stage = "reading"
+    d.active.channelId = command.channel_id
+    d.active.key = tv.ui.identityKey(d.fence)
+    d.active.asked = tv.ui.ask()
+    if command.action <> "tune"
+        label = i18n.text("remote.devices.moving")
+        title = util.text(command.source_name)
+        if command.action = "restore"
+            label = ""
+            title = ""
+        end if
+        if devicesJoins(command) then label = i18n.text("remote.devices.joining")
+        controlBeginTransition("device:" + command.id, command.operation_id, title, label)
+        if m.transitionWait <> invalid then m.transitionWait.control = "stop"
+    end if
+    if not devicesDeadline() then return
+    d.active.gate = devicesRead(tv.api.capabilities())
+    d.active.station = devicesRead(tv.api.station(command.channel_id))
+end sub
+
+function devicesRead(request as Object) as Object
+    handle = api.newHandle(DEVICES_OWNER)
+    handle.observeField("status", "onDeviceChannelRead")
+    request.fence = m.devices.fence
+    apiSend(request, handle)
+    return handle
+end function
+
+sub onDeviceChannelRead(event as Object)
+    d = m.devices
+    if d = invalid or d.active = invalid or d.active.stage <> "reading" then return
+    active = d.active
+    node = event.getRoSGNode()
+    if active.gate = invalid or active.station = invalid or not (node.isSameNode(active.gate) or node.isSameNode(active.station)) then return
+    if active.gate.status = "" or active.station.status = "" then return
+    station = controlStationRead(active)
+    if station = invalid
+        active.reason = DEVICES_REASON_CHANNEL
+        devicesFail()
+        return
+    end if
+    command = active.command
+    station = tv.viewing.on(station, { id: command.playback_attempt_id, requestId: "", command: command.id })
+    if command.action = "tune" then devicesTune(station) else devicesOpen(station)
+end sub
+
+sub devicesOpen(station as Object)
+    d = m.devices
+    command = d.active.command
+    ' Back during the read, or a viewer who began something else.
+    withdrawn = m.controlOverlay <> invalid and (m.remote.transition = invalid or m.remote.transition.id <> "device:" + command.id)
+    if withdrawn or m.navShell.phase <> nav.phase.MAIN or controlPlayer() <> invalid or liveGuide() <> invalid
+        devicesFail()
+        return
+    end if
+    d.active.stage = "starting"
+    d.active.launchedAt = watchparty.time.monotonicMs(d.clock)
+    if m.remote.transition <> invalid
+        m.remote.transition.launched = true
+        if m.remote.transition.title = "" then m.remote.transition.title = station.name
+        if m.controlOverlay <> invalid then m.controlOverlay.callFunc("present", m.remote.transition)
+    end if
+    deepLinkClose()
+    top = nav.stack.topEntry(m.navStack)
+    d.active.opening = true
+    deepLinkStation({ station: station, replace: top <> invalid and top.route = nav.route.LIVE_TV })
+    if m.devices = invalid or m.devices.active = invalid then return
+    m.devices.active.opening = false
+    if devicesJoins(command) then devicesGrouped(true)
+    devicesObserve()
+end sub
+
+' The player changes channel in place, and goes back to the one before by itself
+' when the new one is refused.
+sub devicesTune(station as Object)
+    d = m.devices
+    command = d.active.command
+    target = devicesTarget()
+    sample = deviceSample()
+    ' A viewer who changed channel during the read keeps theirs.
+    if target = invalid or not (devicesShows(sample, command.session_id) or devicesShows(sample, d.active.shown))
+        devicesFail()
+        return
+    end if
+    d.active.stage = "tuning"
+    if not util.isTrue(target.callFunc("remoteTune", station))
+        devicesFail()
+        return
+    end if
+    devicesObserve()
+end sub
+
+function devicesJoins(command as Object) as Boolean
+    return util.contains(["add", "next", "tune"], util.text(command.operation_action))
+end function
+
+' play, pause, yield, stop and tune, at their time.
+sub devicesApplyChannel()
+    d = m.devices
+    active = d.active
+    command = active.command
+    action = command.action
+    sample = deviceSample()
+    if action = "tune"
+        if devicesShows(sample, devicesNamed(sample, command.session_id))
+            d.tuned = command.session_id
+            active.shown = util.text(sample.attempt)
+            devicesReadChannel(command)
+        else
+            devicesFail()
+        end if
+        return
+    end if
+    if action = "yield" or action = "stop"
+        ' It can name a viewing that is still opening, or one that this screen
+        ' has closed since.
+        active.stage = "stopping"
+        if not devicesDeadline() then return
+        active.closes = devicesNamed(sample, command.session_id)
+        ' One that is held for a viewer's own change goes by itself.
+        if devicesShows(sample, active.closes) and sample.attempt = active.closes then devicesTarget().callFunc("remoteCommand", { name: "stop", sessionId: active.closes, viewing: true })
+        if m.devices <> invalid and m.devices.active <> invalid then devicesObserve()
+        return
+    end if
+    if sample = invalid or not sample.ready or sample.body.session_id <> command.session_id
+        devicesReply("failed")
+        return
+    end if
+    active.stage = "transport"
+    if not devicesDeadline() then return
+    result = devicesTransportChannel(command)
+    if m.devices = invalid or m.devices.active = invalid then return
+    if result = invalid or not result.ok
+        devicesReply("failed")
+    else
+        devicesObserve()
+    end if
+end sub
+
+' In a group every screen plays at its own live point, so Play goes there.
+function devicesTransportChannel(command as Object) as Dynamic
+    name = command.action
+    if name = "play" and m.devices.group <> invalid then name = "go_live"
+    return devicesTarget().callFunc("remoteCommand", { name: name, sessionId: command.session_id, viewing: true })
+end function
+
+' Why a channel did not come, and for a tune the channel that plays on.
+sub devicesExplain(reply as Object)
+    active = m.devices.active
+    if active.reason <> invalid then reply.reason = active.reason
+    if active.command.action <> "tune" then return
+    sample = deviceSample()
+    if sample <> invalid and sample.ready then reply.session_id = sample.body.session_id
+end sub
+
+' The player reported something, or a stop was answered. changed as in
+' devicesObserve.
+sub devicesObserveChannel(changed as Boolean)
+    d = m.devices
+    active = d.active
+    command = active.command
+    sample = deviceSample()
+    if active.stage = "pending" or active.stage = "reading" or util.isTrue(active.opening) then return
+    if sample <> invalid and util.isObject(sample.refusal) and sample.refusal.command = command.id and active.reason = invalid
+        active.reason = DEVICES_REASON_CHANNEL
+        if sample.refusal.code = "stream_limit" then active.reason = DEVICES_REASON_LIMIT
+        if active.stage = "tuning" then active.stage = "returning"
+    end if
+    if active.stage = "failing"
+        if not devicesShows(sample, command.playback_attempt_id) and not devicesStopsWait() then devicesFail()
+        return
+    end if
+    if watchparty.time.monotonicMs(d.clock) >= active.deadline
+        devicesFail(devicesMounting())
+        return
+    end if
+    if active.stage = "stopping"
+        if devicesShows(sample, active.closes) or devicesStopsWait() then return
+        if command.action = "yield" then d.yielded = command.operation_id
+        ' The channel the group changes to comes without an offer, and under
+        ' the operation of a newer change when there was one.
+        d.awaitsTune = command.action = "stop" and util.text(command.operation_action) = "tune"
+        devicesReply("ended", { session_id: command.session_id })
+    else if active.stage = "returning"
+        ' The channel before is on again, or nothing is.
+        if (sample <> invalid and sample.ready) or (sample = invalid and not devicesStopsWait()) then devicesReply("failed")
+    else if active.stage = "starting" or active.stage = "tuning"
+        if active.reason <> invalid or sample = invalid or sample.failed or sample.attempt <> command.playback_attempt_id
+            devicesFail()
+        else if sample.ready and sample.playing
+            devicesReply("started", { session_id: sample.attempt })
+        end if
+    else if sample = invalid or not sample.ready or sample.body.session_id <> command.session_id
+        devicesReply("failed")
+    else if (command.action = "pause" and sample.body.paused) or (command.action = "play" and sample.playing)
+        devicesReply("applied", { session_id: sample.body.session_id })
+    else if changed and ((command.action = "pause" and sample.playing) or (command.action = "play" and sample.body.paused))
+        ' Roku ignores Pause and Play while it buffers.
+        devicesTransportChannel(command)
+    end if
+end sub
