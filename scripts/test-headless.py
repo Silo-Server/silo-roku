@@ -79,6 +79,7 @@ SHARDS = [
     ("player-phone", ["player/remote.spec.bs"]),
     # A phone's channels open real pages and players.
     ("control-channels", ["control/channels.spec.bs"]),
+    ("control-borrowed", ["control/borrowedChannels.spec.bs"]),
     ("player-channel-phone", ["player/channelPhone.spec.bs"]),
     ("tv-live-phone", ["tv/livePhone.spec.bs", "tv/sourcePlayer.spec.bs"]),
     # The combined catalog puts the views shard over its heap limit.

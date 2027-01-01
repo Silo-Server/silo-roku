@@ -485,7 +485,12 @@ completes, and for channels the viewer opens on the Roku, the player retries
 as described in `spec.md` section 5.12.
 
 - A launch stays pending until it succeeds or fails, however long the source
-  takes. Another launch in the meantime gets `launch_pending`.
+  takes. In the meantime, a newer `launch_channel` from the same phone
+  replaces its pending one (for example, pressing channel up twice), and the
+  TV changes channels as it does when a viewer surfs. The older request ends
+  without an `error` or `handoff_cancel`, and the phone follows only its
+  newest `requestId`. A launch from another phone, or a `launch` of a title,
+  still gets `launch_pending`.
 - If the channel is closed or changed on the Roku before it starts, the phone
   gets `handoff_cancel` with `controller_cancelled` for the preceding offer.
 - When the Roku has to load or seek to reach the live point, launching the
