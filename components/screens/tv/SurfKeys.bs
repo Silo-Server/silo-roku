@@ -1,3 +1,4 @@
+import "pkg:/components/player/channel/ChannelRows.bs"
 import "pkg:/components/tv/channelWalk.bs"
 import "pkg:/source/platform/client.bs"
 import "pkg:/source/playback/captionModes.bs"
@@ -6,18 +7,19 @@ import "pkg:/source/tv/live.bs"
 import "pkg:/source/tv/player.bs"
 import "pkg:/source/tv/repeat.bs"
 
-' The remote in the full-screen live player (docs/spec.md section 5.12), as
-' the Apple TV player answers it. Over the picture Up and Down change the
-' channel, in the guide's order: Down is the next one. Left lists the channels,
-' and Right or OK opens the controls. In the controls the arrows move among the
-' buttons and the rewind bar. A channel that failed keeps Up and Down, also
-' among its buttons. Roku's own keys do what they say at any time: Channel Up
-' and Down, Rewind, Fast Forward, Replay, and * for the captions.
+' The remote in the full-screen live player (docs/spec.md section 5.12), as in
+' every player (playback.controls): Up, Down, and OK open the controls on
+' Pause, a held Up or Down lists the channels, Left and Right skip with the
+' timeline alone, and Play/Pause twice goes to the channel before. Roku's own
+' keys do what they say at any time: Channel Up and Down, Rewind, Fast Forward,
+' Replay, and * for the captions.
 
 ' How long the controls stay after a press, and presses are collected before
 ' Video seeks once to where they add up to.
-const SHOWN_MS = 4000
-const SEEK_SETTLE_SECONDS = 0.6
+const SHOWN_MS = 5000
+const SEEK_SETTLE_SECONDS = 0.35
+' The timeline alone after a skip, and why one went nowhere.
+const ALONE_MS = 3000
 ' Replay and the transport keys go this far whatever the profile chose.
 const SKIP_SECONDS = 10
 ' A held Left or Right on the rewind bar runs on: every tick by this many
@@ -26,47 +28,70 @@ const SCAN_TICK_SECONDS = 0.1
 const SCAN_SECONDS = 2
 
 function surfKey(key as String, press as Boolean) as Boolean
-    if not press or m.drawer <> invalid then return true
+    if m.drawer <> invalid or m.stationPanel <> invalid or m.liveMenu <> invalid then return true
     s = m.stream
-    s.hideAt = tv.time.wallMs() + SHOWN_MS
+    if not press
+        if s.pressed = key
+            ' Shorter than a hold: it counts as it is let go.
+            endHold()
+            if key = "OK" then openRowCard() else upDownLive(key)
+            if m.stream <> invalid then showLiveHud()
+        else if s.tap = key
+            s.tap = invalid
+            if s.picking = invalid then stepLive(stepSign(key))
+            showLiveHud()
+        end if
+        return true
+    end if
+    now = tv.time.wallMs()
+    s.hideAt = now + SHOWN_MS
     if s.picking <> invalid
         pickKey(key)
     else if surfRepeated(key)
         keyRepeatArm(key, m.hud)
     else if key = "back"
-        ' Back puts away the controls the viewer opened, except where they stay.
-        if not s.open or not s.playing or s.paused or s.failed or s.zap <> invalid
+        if s.open and s.selected = "row"
+            leaveLiveRow()
+        else if s.failed or not s.open or not s.shown or s.zap <> invalid
             closeLive()
             return true
+        else
+            hideLiveControls()
         end if
-        hideLiveControls()
     else if key = "options"
         openCaptions()
         return true
     else if key = "play"
-        if not s.failed
+        if s.failed
+            if s.message.again then surfWatch(s.channel)
+        else if s.playedAt <> invalid and now - s.playedAt <= playback.controls.DOUBLE_MS and stationBeforeId(s.channel.id) <> ""
+            s.playedAt = invalid
+            ' The first press paused at once; that is taken back.
+            if s.paused then livePause()
+            stationLast(s.channel.id)
+            if m.stream = invalid then return true
+        else
+            s.playedAt = now
             livePause()
-        else if s.message.again
-            surfWatch(s.channel)
         end if
+    else if key = "up" or key = "down"
+        s.pressed = key
+        m.listTimer.control = "stop"
+        m.listTimer.control = "start"
+        return true
     else if not s.open and not s.failed
-        if key = "left"
-            openLiveDrawer()
-            return true
-        end if
-        if key = "right" or key = "OK" then openLiveControls()
+        if key = "OK" then openLiveControls()
     else if key = "left" or key = "right"
         moveLiveButton(key)
-    else if key = "up"
-        if s.selected <> "rewind" and liveRewind() <> invalid
-            s.lastButton = s.selected
-            s.selected = "rewind"
-        end if
-    else if key = "down"
-        if s.selected = "rewind" then s.selected = util.text(s.lastButton)
     else if key = "OK"
         if s.selected = "rewind"
             pickMoment(0)
+        else if s.selected = "row"
+            ' Held it opens the card's panel.
+            s.pressed = key
+            m.listTimer.control = "stop"
+            m.listTimer.control = "start"
+            return true
         else if pressLiveButton()
             return true
         end if
@@ -75,24 +100,179 @@ function surfKey(key as String, press as Boolean) as Boolean
     return true
 end function
 
+sub endHold()
+    m.listTimer.control = "stop"
+    if m.stream <> invalid then m.stream.pressed = invalid
+end sub
+
+' Up or Down is still down: the list.
+sub onLiveHold()
+    s = m.stream
+    if s = invalid or s.pressed = invalid then return
+    held = s.pressed
+    endHold()
+    if held = "OK"
+        ' A card without a panel is pressed.
+        if s.selected = "row" and not stationOpenPanel(m.surfLayer, s.row, s.cards[s.row], { shown: m.shown, clock24: m.clock24, baseUrl: m.baseUrl })
+            openRowCard()
+            if m.stream <> invalid then showLiveHud()
+        end if
+        return
+    end if
+    if m.drawer = invalid then openLiveDrawer()
+end sub
+
+' A short Up or Down: the controls, then along the rows, the buttons, and the
+' timeline.
+sub upDownLive(key as String)
+    s = m.stream
+    if s.failed
+        openLiveDrawer()
+    else if not s.open
+        openLiveControls()
+    else if s.selected = "row"
+        moveLiveRow(key)
+    else if key = "down"
+        if s.selected = "rewind" then s.selected = util.text(s.lastButton) else moveLiveRow(key)
+    else if s.selected <> "rewind"
+        if liveRewind() = invalid
+            liveNote(i18n.text("tv.player.rewindUnavailable"))
+        else
+            if s.selected <> "live" then s.lastButton = s.selected
+            s.selected = "rewind"
+        end if
+    end if
+end sub
+
+' ---- The rows
+
+sub moveLiveRow(key as String)
+    s = m.stream
+    rows = liveRows()
+    at = -1
+    for i = 0 to rows.Count() - 1
+        if s.selected = "row" and rows[i].id = s.row then at = i
+    end for
+    if key = "up" then at = at - 1 else at = at + 1
+    if at >= rows.Count() then return
+    if at < 0
+        leaveLiveRow()
+        return
+    end if
+    if s.selected <> "row" and s.selected <> "live" and s.selected <> "rewind" then s.lastButton = s.selected
+    s.selected = "row"
+    s.row = rows[at].id
+    if s.cards[s.row] = invalid then s.cards[s.row] = rows[at].start
+end sub
+
+sub leaveLiveRow()
+    m.stream.selected = util.text(m.stream.lastButton)
+    m.stream.row = ""
+end sub
+
+' The card with focus, kept inside a row that got shorter; -1 for none.
+function liveCard(rows as Object) as Integer
+    s = m.stream
+    if s.selected <> "row" then return -1
+    for each row in rows
+        if row.id = s.row
+            if s.cards[s.row] >= row.cards.Count() then s.cards[s.row] = row.cards.Count() - 1
+            return s.cards[s.row]
+        end if
+    end for
+    leaveLiveRow()
+    return -1
+end function
+
+function liveRows() as Object
+    s = m.stream
+    rows = stationRows(m.baseUrl)
+    facts = []
+    on = i18n.text("options.off")
+    if m.liveVideo.globalCaptionMode = "On" then on = i18n.text("options.captions.on")
+    facts.Push({ label: i18n.text("player.hud.subtitles"), value: on })
+    if s.nextFact <> "" then facts.Push({ label: i18n.text("tv.player.nextLabel"), value: s.nextFact })
+    overview = ""
+    if s.item <> invalid and s.item.on <> invalid then overview = stationAbout(s.item.on.p, s.item.on.sum)
+    rows.Push({ id: "info", title: i18n.text("options.tabInfo"), kind: "info", start: 0, cards: [{ overview: overview, facts: facts }] })
+    return rows
+end function
+
+sub stationBefore(channel as Object)
+    if m.stream = invalid or m.drawer <> invalid then return
+    ' The controls and their rows are of the channel left.
+    hideLiveControls()
+    watchChannel(channel)
+end sub
+
+function stationTuned() as String
+    if m.stream = invalid or m.stream.zap <> invalid then return ""
+    return m.stream.channel.id
+end function
+
+sub stationPanelClosed()
+    if m.stream = invalid then return
+    m.stream.hideAt = tv.time.wallMs() + SHOWN_MS
+    m.hud.setFocus(true)
+end sub
+
+sub stationRowsChanged()
+    if m.stream <> invalid and m.stream.open then showLiveHud()
+end sub
+
+sub openRowCard()
+    s = m.stream
+    if s.row = "info"
+        openLiveMenu(s.row)
+        return
+    end if
+    picked = stationPick(s.row, s.cards[s.row])
+    if picked = invalid
+        showLiveHud()
+    else if picked.channel = invalid
+        ' The list opens in this group, where the row stopped.
+        key = tv.ui.currentKey()
+        tv.ui.setFilter(key, picked.listing)
+        tv.ui.setListing(key, picked.listing, picked.near)
+        ' Back from it goes to the picture.
+        hideLiveControls()
+        openLiveDrawer(picked.near)
+    else if picked.channel.id = s.channel.id
+        hideLiveControls()
+        showLiveHud()
+    else
+        hideLiveControls()
+        watchChannel(picked.channel)
+    end if
+end sub
+
+' Why a press went nowhere, for a moment.
+sub liveNote(text as String)
+    s = m.stream
+    s.note = text
+    s.noteUntil = tv.time.wallMs() + ALONE_MS
+end sub
+
 ' The keys that go on while they are held. True when key is one of them.
 function surfRepeated(key as String) as Boolean
     s = m.stream
-    if key = "channelup" or (key = "down" and stepsWithArrows())
-        liveStep(1, key = "down")
-    else if key = "channeldown" or (key = "up" and stepsWithArrows())
-        liveStep(-1, key = "up")
+    if key = "channelup"
+        liveStep(1)
+    else if key = "channeldown"
+        liveStep(-1)
     else if key = "rewind" or key = "replay"
         skipWithKey(-SKIP_SECONDS)
     else if key = "fastforward"
         skipWithKey(SKIP_SECONDS)
-    else if (key = "left" or key = "right") and s.open and s.selected = "rewind"
-        ' A tap goes one step. The first repeat of a hold runs on by itself.
+    else if (key = "left" or key = "right") and not s.failed and (not s.open or s.selected = "rewind")
+        ' A tap goes one step as it is let go, so that a hold, which runs on by
+        ' itself from its first repeat, has not jumped before.
         if m.keyRepeat.key = key
             keyRepeatStop()
+            s.tap = invalid
             pickMoment(stepSign(key))
         else
-            liveSkip(skipStep(stepSign(key)))
+            s.tap = key
         end if
     else
         return false
@@ -100,10 +280,36 @@ function surfRepeated(key as String) as Boolean
     return true
 end function
 
-' Whether Up and Down change the channel: over the picture, and among the
-' buttons of a channel that failed.
-function stepsWithArrows() as Boolean
-    return m.stream.failed or not m.stream.open
+' Left or Right over the picture or on the timeline: the first press goes at
+' once, and those that follow it closely add up to one more.
+sub stepLive(sign as Integer)
+    s = m.stream
+    now = tv.time.wallMs()
+    s.aloneUntil = now + ALONE_MS
+    limit = liveLimit(sign)
+    if limit <> ""
+        liveNote(limit)
+        return
+    end if
+    s.note = ""
+    first = s.seek = invalid and (s.skippedAt = invalid or now - s.skippedAt >= SEEK_SETTLE_SECONDS * 1000)
+    s.skippedAt = now
+    liveSkip(skipStep(sign))
+    if first
+        m.seekTimer.control = "stop"
+        sendLiveSeek()
+    end if
+end sub
+
+' Why Left or Right would go nowhere now, or "".
+function liveLimit(sign as Integer) as String
+    s = m.stream
+    if s.seek <> invalid then return ""
+    rewind = liveRewind()
+    if rewind = invalid or not s.playing then return i18n.text("tv.player.rewindUnavailable")
+    if sign > 0 and not s.behind then return i18n.text("tv.player.live")
+    if sign < 0 and rewind.at <= 0 then return i18n.text("tv.player.rewindUnavailable")
+    return ""
 end function
 
 function stepSign(key as String) as Integer
@@ -132,13 +338,28 @@ end sub
 sub openLiveControls()
     s = m.stream
     if s.failed then return
-    if not s.open then s.selected = liveEntry(liveButtons())
+    if not s.open
+        s.selected = liveEntry(liveButtons())
+        s.lastButton = s.selected
+        s.row = ""
+        s.cards = {}
+        stationRowsRead(s.channel)
+    end if
     s.open = true
     s.show = true
 end sub
 
 sub moveLiveButton(key as String)
     s = m.stream
+    if s.selected = "row"
+        for each row in liveRows()
+            if row.id = s.row
+                at = s.cards[s.row] + stepSign(key)
+                if at >= 0 and at < row.cards.Count() then s.cards[s.row] = at
+            end if
+        end for
+        return
+    end if
     for i = 0 to s.buttons.Count() - 1
         if s.buttons[i].key = s.selected
             if key = "left" and i > 0 then s.selected = s.buttons[i - 1].key
@@ -146,7 +367,7 @@ sub moveLiveButton(key as String)
             exit for
         end if
     end for
-    s.lastButton = s.selected
+    if s.selected <> "live" then s.lastButton = s.selected
 end sub
 
 ' OK on the selected button. True when something else took the screen.
@@ -161,13 +382,9 @@ function pressLiveButton() as Boolean
         surfWatch(s.channel)
     else if button = "captions"
         openCaptions()
-    else if button = "close"
-        closeLive()
+    else if button = "playback"
+        openLiveMenu(button)
     else
-        if button = "channelDown" then liveStep(-1)
-        if button = "channelUp" then liveStep(1)
-        if button = "back" then liveSkip(skipStep(-1))
-        if button = "forward" then liveSkip(skipStep(1))
         if button = "pause" then livePause()
         if button = "live" then goLive()
         return false
@@ -405,7 +622,7 @@ function liveRewind() as Dynamic
     if at < first then at = first
     share = 1.0
     if last > first then share = (at - first) / (last - first)
-    s.rewind = { at: share, lag: last - at }
+    s.rewind = { at: share, lag: last - at, first: first, last: last, place: at, position: m.liveVideo.position }
     return s.rewind
 end function
 
@@ -413,6 +630,12 @@ sub onLiveSeek()
     s = m.stream
     if s = invalid or s.seek = invalid or s.seek.sent or not s.loaded then return
     if stillHeld(m.seekTimer) then return
+    sendLiveSeek()
+end sub
+
+sub sendLiveSeek()
+    s = m.stream
+    if s.seek = invalid or s.seek.sent or not s.loaded then return
     if m.keyRepeat.lost
         s.seek = invalid
         showLiveHud()
@@ -474,11 +697,10 @@ end function
 ' Counts the presses, and tunes the channel they add up to once they stop
 ' (components/tv/channelWalk.bs). m.stream.zap is there meanwhile; settled
 ' says that the presses have stopped.
-sub liveStep(delta as Integer, overPicture = false as Boolean)
+sub liveStep(delta as Integer)
     s = m.stream
     s.show = true
-    ' The remote stays with the picture. A button keeps its place for the next.
-    if overPicture then s.open = false
+    s.open = false
     if s.zap = invalid
         s.zap = {}
         if s.refused <> invalid and tv.time.wallMs() < s.refused.until
@@ -554,7 +776,7 @@ sub takeStep()
     if target.id = s.channel.id and not s.failed
         showLiveHud()
     else
-        watchChannel(target, tv.player.buttonStep(s.selected))
+        watchChannel(target)
     end if
 end sub
 
@@ -585,6 +807,7 @@ end sub
 ' A picture of channel came on, in this player or the scheduled one: the
 ' channel before it joins the history, unless the profile's lists leave it out.
 sub livePlayed(channel as Object)
+    if channel.listed <> false and util.isTrue(channel.live) then stationNote(channel.id)
     before = m.lastPlayed
     m.lastPlayed = channel
     if before <> invalid and before.id = channel.id then return
