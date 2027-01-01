@@ -80,7 +80,7 @@ SHARDS = [
     # A phone's channels open real pages and players.
     ("control-channels", ["control/channels.spec.bs"]),
     ("player-channel-phone", ["player/channelPhone.spec.bs"]),
-    ("tv-live-phone", ["tv/livePhone.spec.bs"]),
+    ("tv-live-phone", ["tv/livePhone.spec.bs", "tv/sourcePlayer.spec.bs"]),
     # The combined catalog puts the views shard over its heap limit.
     ("view-components", ["views/components.spec.bs"]),
     # The pairing screens and dialogs push the views shard over its heap limit.

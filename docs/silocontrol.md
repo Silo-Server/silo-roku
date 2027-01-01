@@ -484,6 +484,18 @@ would retry for a viewer (such as an unresponsive server). After the launch
 completes, and for channels the viewer opens on the Roku, the player retries
 as described in `spec.md` section 5.12.
 
+- A launch stays pending until it succeeds or fails, however long the source
+  takes. Another launch in the meantime gets `launch_pending`.
+- If the channel is closed or changed on the Roku before it starts, the phone
+  gets `handoff_cancel` with `controller_cancelled` for the preceding offer.
+- When the Roku has to load or seek to reach the live point, launching the
+  channel that is already playing reports `isLoading` until the live picture
+  appears.
+- `go_live` and relaunching the current channel move playback to the live
+  point when it is more than 5 seconds behind.
+- While a channel is loading, or after its program failed to start, `play`,
+  `pause`, `seek`, and other playback commands get `player_not_ready`.
+
 ## 7. Launch
 
 ### 7.1 Who may launch
@@ -528,15 +540,16 @@ first playing frame and errors immediately to listening phones.
 - A launch while one is starting gets `error launch_pending`. A title that
   fails to start gets no `error` frame: the `state` has the player's message in
   `error`.
-- Replacing what plays: if a title plays under another profile, the
-  handoff that precedes the launch answers `handoff_cancel
-  replace_confirmation_required` with `nowPlaying`, and the phone resends
-  with `replaceConfirmed` and `replacingContentId`. The current player keeps
-  playing until the server approves the handoff (at once for the own
-  profile), then closes, final progress included, before the identity
-  changes. A TV channel counts as a title here, and `nowPlaying.contentId` is
-  its ID. Before changing identity, the Roku waits up to 2 s for the server to
-  answer the stop of a TV channel.
+- Replacing what plays: if a title plays under another profile, the handoff
+  that precedes the launch answers `handoff_cancel
+  replace_confirmation_required` with `nowPlaying`, and the phone resends with
+  `replaceConfirmed` and `replacingContentId`. The current player keeps
+  playing until the server approves the handoff (at once for the own profile),
+  then closes, final progress included, before the identity changes. A TV
+  channel counts as a title here, and `nowPlaying.contentId` is its ID. For a
+  phone without `live_tv_v1`, a scheduled channel uses the library title's ID
+  instead. Before changing identity, the Roku waits up to 2 s for the server
+  to answer the stop of what was playing.
 - A deep link that arrives while a handoff title plays closes that player
   first, as Back would, then runs under the Roku's own identity.
 
@@ -546,8 +559,10 @@ first playing frame and errors immediately to listening phones.
 
 - The Roku first reads the profile's Live TV capability and the channel.
   Current playback continues until both requests finish, and pressing Back or
-  Stop during that check cancels the launch. A channel the profile cannot
-  access gets `channel_unavailable` and leaves the screen unchanged.
+  Stop during that check cancels the launch. A channel that the profile cannot
+  access, or that the server marks `unplayable`, gets `channel_unavailable`
+  and leaves the screen unchanged. A channel omitted from the profile's lists
+  (`listed: false`) still opens.
 - On the Roku's own profile, a channel opens from any screen the same way a
   deep link does: the Live TV page opens and starts the channel. Back returns
   to the Live TV page. If a channel is already playing there, it changes in
@@ -633,13 +648,14 @@ and `serverEndpoints` are never contacted in this phase.
   sends `error temporary_session_expired`, and drops the identity.
 - It ends when its player closes for any reason: after final progress and stop
   (including a source channel's stop), the Roku calls `POST
-  /api/v2/auth/logout` once, without retrying, and forgets the tokens. While
-  the launch layer is visible, the Roku returns an unused profile on Back,
-  Stop or 30 seconds of inactivity (section 7.2). A second timer returns any
-  remaining unused profile 60 seconds after `handoff_ready` and sends `error
-  launch_timeout`. Sign-out and server changes end the handoff too. On app
-  exit the server's 24-hour cap ends the session. The account owner can also
-  revoke it from the session list.
+  /api/v2/auth/logout` once, without retrying, and forgets the tokens. For a
+  source channel, it waits for the stop response until that request times out
+  before logging out. While the launch layer is visible, the Roku returns an
+  unused profile on Back, Stop or 30 seconds of inactivity (section 7.2). A
+  second timer returns any remaining unused profile 60 seconds after
+  `handoff_ready` and sends `error launch_timeout`. Sign-out and server
+  changes end the handoff too. On app exit the server's 24-hour cap ends the
+  session. The account owner can also revoke it from the session list.
 - One borrowed identity exists at a time. A handoff for a different profile
   ends the current one first, after replace confirmation.
 - Nothing logs the device code, user code, match code, tokens, or the
