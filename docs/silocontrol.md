@@ -493,6 +493,9 @@ as described in `spec.md` section 5.12.
   appears.
 - `go_live` and relaunching the current channel move playback to the live
   point when it is more than 5 seconds behind.
+- If playback is paused on the Roku before reaching the live point,
+  relaunching the current channel succeeds with `isPlaying` false. Any channel
+  launch still pending after 90 seconds fails.
 - While a channel is loading, or after its program failed to start, `play`,
   `pause`, `seek`, and other playback commands get `player_not_ready`.
 
