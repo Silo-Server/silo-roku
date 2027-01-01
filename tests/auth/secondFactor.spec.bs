@@ -1,0 +1,199 @@
+namespace tests
+
+    ' The second step of a password sign-in in the account session
+    ' (source/auth/secondFactor.bs), driven through tests.sessions. Bodies
+    ' follow silo-server's docs/auth-api.md, "Two-step sign-in".
+    @suite("auth two-step sign-in")
+    class AuthSecondFactorTests extends rooibos.BaseTestSuite
+
+        function problem(status as Integer, name as String) as Object
+            return { type: "https://siloserver.org/docs/api/v2/problems/" + name, title: name, status: status }
+        end function
+
+        sub signIn(loop as Object, id as String, asks = true as Boolean)
+            tests.sessions.send(loop, { requestId: id, session: "signIn", username: "laura", password: "pw", secondFactor: asks })
+        end sub
+
+        ' A loop whose sign-in s1 was answered with the challenge "ch-secret".
+        function asked(record as Object, methods = ["totp", "recovery_code"] as Object) as Object
+            loop = tests.sessions.create(record)
+            m.signIn(loop, "s1")
+            body = m.problem(403, "second_factor_required")
+            body.second_factor = { challenge: "ch-secret", methods: methods, expires_at: "2026-12-31T00:05:00Z" }
+            tests.sessions.respond(loop, "s1", 403, body)
+            return loop
+        end function
+
+        sub answer(loop as Object, id as String, method = "totp" as String, code = "123456" as String)
+            tests.sessions.send(loop, { requestId: id, session: "secondFactor", method: method, code: code })
+        end sub
+
+        function status(loop as Object) as String
+            return api.auth.coordinator.view(loop.session).status
+        end function
+
+        @describe("the capability")
+
+        @it("is a yes only from a server that says so")
+        sub _()
+            m.assertTrue(api.auth.server.takesSecondFactor({ ok: true, status: 200, body: { state: "available", sign_in: true } }))
+            m.assertFalse(api.auth.server.takesSecondFactor({ ok: true, status: 200, body: { state: "available", sign_in: false } }))
+            m.assertFalse(api.auth.server.takesSecondFactor({ ok: true, status: 200, body: invalid }))
+            m.assertFalse(api.auth.server.takesSecondFactor({ ok: false, status: 404, body: invalid }))
+            for each status in [0, 503]
+                m.assertInvalid(api.auth.server.takesSecondFactor({ ok: false, status: status, body: invalid }))
+            end for
+        end sub
+
+        @it("sends second_factor only when the sign-in says the server takes it")
+        sub _()
+            loop = tests.sessions.create(tests.sessions.signedOut())
+            m.signIn(loop, "s1")
+            m.assertEqual(loop.running.s1.request.body, { username: "laura", password: "pw", second_factor: true })
+            m.signIn(loop, "s2", false)
+            m.assertEqual(loop.running.s2.request.body, { username: "laura", password: "pw" })
+        end sub
+
+        @describe("the challenge")
+
+        @it("stays in the session: the screen gets the methods it knows, in its order")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut(), ["webauthn", "recovery_code", "totp"])
+            result = loop.delivered.s1
+            m.assertEqual([result.ok, result.error.problemType], [false, "second_factor_required"])
+            m.assertEqual(result.body, { methods: ["totp", "recovery_code"] })
+            m.assertFalse(FormatJson(result).Instr("ch-secret") >= 0)
+            m.assertFalse(FormatJson(api.auth.coordinator.view(loop.session)).Instr("ch-secret") >= 0)
+            m.assertEqual(loop.persisted, [])
+        end sub
+
+        @it("gives no method when it knows none")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut(), ["webauthn"])
+            m.assertEqual(loop.delivered.s1.body, { methods: [] })
+            m.answer(loop, "c1")
+            m.assertEqual(loop.delivered.c1.error.kind, "challenge_gone")
+        end sub
+
+        @describe("the code")
+
+        @it("signs in as the password alone would, and counts a used recovery code")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            m.answer(loop, "c1", "recovery_code", "abcd-efgh")
+            request = loop.running.c1.request
+            m.assertEqual(tests.sessions.pathOf(request), "/api/v2/auth/login/second-factor")
+            m.assertEqual(request.body, { challenge: "ch-secret", method: "recovery_code", code: "abcd-efgh" })
+            m.assertTrue(api.auth.coordinator.sendsSecret(loop.session, "c1"), "never written to a file")
+            tests.sessions.respond(loop, "c1", 200, tests.sessions.fixture("login_ok"))
+            m.assertEqual(loop.delivered.c1.body, { account: { id: "1", username: "laura", role: "user", passwordChangeRequired: false } })
+            m.assertEqual(loop.persisted.Peek().accessToken, "acc")
+            view = api.auth.coordinator.view(loop.session)
+            m.assertEqual([view.status, view.recoveryCodesUsed], ["signed_in", 1])
+        end sub
+
+        @it("tells of a used recovery code only in the session it began")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            m.answer(loop, "c1", "recovery_code", "abcd-efgh")
+            tests.sessions.respond(loop, "c1", 200, tests.sessions.fixture("login_ok"))
+            m.signIn(loop, "s2")
+            tests.sessions.respond(loop, "s2", 200, tests.sessions.fixture("login_ok"))
+            view = api.auth.coordinator.view(loop.session)
+            m.assertEqual([view.status, view.recoveryCodesUsed], ["signed_in", 0])
+        end sub
+
+        @it("counts no recovery code for an app's code")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            m.answer(loop, "c1")
+            tests.sessions.respond(loop, "c1", 200, tests.sessions.fixture("login_ok"))
+            m.assertEqual(api.auth.coordinator.view(loop.session).recoveryCodesUsed, 0)
+        end sub
+
+        @it("keeps the challenge after a wrong code and after no answer, and never sends a code again on its own")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            m.answer(loop, "c1")
+            tests.sessions.respond(loop, "c1", 422, m.problem(422, "validation_failed"))
+            m.answer(loop, "c2")
+            tests.sessions.respond(loop, "c2", -28)
+            m.assertEqual(loop.delivered.c2.error.kind, "timeout")
+            m.assertEqual(tests.sessions.count(loop, "start /api/v2/auth/login/second-factor"), 2)
+            m.answer(loop, "c3")
+            m.assertEqual(loop.running.c3.request.body.challenge, "ch-secret")
+        end sub
+
+        @it("neither refreshes nor signs out the open account on a 401, which ends the challenge")
+        sub _()
+            loop = m.asked(tests.sessions.signedIn())
+            m.answer(loop, "c1")
+            m.assertInvalid(loop.running.c1.headers.Authorization)
+            tests.sessions.respond(loop, "c1", 401, m.problem(401, "challenge_invalid"))
+            m.assertEqual(loop.delivered.c1.error.problemType, "challenge_invalid")
+            m.assertEqual(tests.sessions.count(loop, "start /api/v2/auth/refresh"), 0)
+            m.assertEqual([m.status(loop), loop.session.saved.accessToken], ["signed_in", "acc"])
+            m.answer(loop, "c2")
+            m.assertEqual(loop.delivered.c2.error.kind, "challenge_gone")
+        end sub
+
+        @describe("leaving")
+
+        @it("signs nobody in with an answer that comes after the viewer left")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            m.answer(loop, "c1")
+            tests.sessions.send(loop, { requestId: "x1", session: "secondFactorCancel" })
+            m.assertTrue(loop.delivered.x1.ok)
+            tests.sessions.respond(loop, "c1", 200, tests.sessions.fixture("login_ok"))
+            m.assertEqual(loop.delivered.c1.error.kind, "identity_changed")
+            m.assertEqual([m.status(loop), loop.persisted.Count()], ["signed_out", 0])
+        end sub
+
+        @it("never sends a code still waiting for its turn when the viewer left")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            for each id in ["w1", "w2", "w3"]
+                tests.sessions.send(loop, { requestId: id, path: "/api/v2/auth/providers" })
+            end for
+            m.answer(loop, "c1")
+            m.assertInvalid(loop.running.c1, "queued behind three interactive transfers")
+            tests.sessions.cancel(loop, { requestId: "c1" })
+            tests.sessions.send(loop, { requestId: "x1", session: "secondFactorCancel" })
+            tests.sessions.respond(loop, "w1", 200, {})
+            m.assertEqual(tests.sessions.count(loop, "start /api/v2/auth/login/second-factor"), 0)
+        end sub
+
+        @it("signs in once when a phone approves first, and drops the challenge")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            tests.sessions.send(loop, { requestId: "d1", session: "deviceStart", deviceName: "Living Room" })
+            tests.sessions.respond(loop, "d1", 201, { device_code: "dev-secret", user_code: "4821-7730", expires_in: 600, interval: 4 })
+            m.answer(loop, "c1")
+            tests.sessions.send(loop, { requestId: "p1", session: "devicePoll" })
+            tests.sessions.respond(loop, "p1", 200, { status: "approved", poll_after: 4, temporary: false, tokens: { access_token: "cacc", refresh_token: "cref", expires_in: 3600, user: { id: "7", username: "sam", role: "user" } } })
+            m.assertEqual([m.status(loop), loop.session.saved.username], ["signed_in", "sam"])
+            tests.sessions.respond(loop, "c1", 200, tests.sessions.fixture("login_ok"))
+            m.assertEqual(loop.delivered.c1.error.kind, "identity_changed")
+            m.assertEqual([loop.session.saved.username, loop.session.saved.accessToken], ["sam", "cacc"])
+            m.answer(loop, "c2")
+            m.assertEqual(loop.delivered.c2.error.kind, "challenge_gone")
+        end sub
+
+        @it("drops the challenge when the server changes, or another sign-in starts")
+        sub _()
+            loop = m.asked(tests.sessions.signedOut())
+            tests.sessions.send(loop, { requestId: "v1", session: "server", address: "https://other.example", allowHttp: false })
+            tests.sessions.respond(loop, "v1", 200, tests.sessions.systemInfo("https://other.example"))
+            m.answer(loop, "c1")
+            m.assertEqual(loop.delivered.c1.error.kind, "challenge_gone")
+
+            loop = m.asked(tests.sessions.signedOut())
+            m.signIn(loop, "s2")
+            m.answer(loop, "c1")
+            m.assertEqual(loop.delivered.c1.error.kind, "challenge_gone")
+        end sub
+
+    end class
+
+end namespace

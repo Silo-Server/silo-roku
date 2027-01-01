@@ -697,6 +697,31 @@ their existing HD/FHD assets.
     the card, so a focused Change server stays clear of it (a Roku fit
     adjustment: tvOS cuts the labels off instead).
   - A failure shows "Incorrect username or password." (tvOS's wording).
+  - Second step (an account with two-step sign-in on, after its password was
+    right): "Two-step sign-in"; what to enter; one field, a 6-digit code from
+    the authenticator app (numeric keyboard) or a recovery code; the error
+    line; while nearby phones can find the Roku, "Or open Silo on your phone
+    or tablet and approve there." (not focusable, said with the step); then
+    Continue and, when the account has both, a switch between the
+    two; then Use your phone instead and Back to sign-in. Back does the same
+    as Back to sign-in, also while a code is checked, when nothing else acts:
+    its late answer signs nobody in. An answer the app had already received
+    when Back is processed still signs in. A wrong code clears the field and
+    stays; one that could not be checked stays with the code kept, to try
+    again, and focus on Continue; a step the server ended returns to the
+    password form with the username kept and "Enter your password again."; so
+    does a code the server took for a session this Roku could not keep, with
+    the password's own message. A phone's or browser's approval of this
+    screen's code closes the step: the code typed, the challenge, and the
+    password go, and no code is sent after it. After a sign-in with a
+    recovery code, a
+    dialog says once that the code is used up, over the first screen that
+    takes keys ("Who's watching?" included) with no deep link under way, and
+    before "Open {name} automatically?". After a deep link that played, that
+    is the screen under the player once it closes; a deep link that closes
+    the dialog before the viewer does leaves it to show again. It belongs to
+    that session, and goes unsaid once the account, the server, or the
+    session changes.
 - **Server not ready.** When `GET /api/v2/system/setup` reports
   `needs_setup`, sign-in becomes tvOS's message screen: the server card with
   a "SETUP NEEDED" badge in the warning colour, "This server isn't ready",
@@ -4176,7 +4201,28 @@ including an older server's 404, goes on:
    not allow: the client explains that the server administrator must enable
    password sign-in, and stops there.
 2. The username and password are entered with the Roku voice keyboard and
-   posted to `POST /api/v2/auth/login`.
+   posted to `POST /api/v2/auth/login`. `GET
+   /api/v2/auth/second-factor/capability` is read with the providers and its
+   answer kept while the screen is open; only when its `sign_in` is true does
+   the login carry `second_factor: true`. A pressed Sign in waits at most a
+   second for a read still running. An older server's 404, or no answer,
+   leaves the member out and the sign-in as it was. When there was no answer
+   and the login says `local_login_disabled`, which is also how a server
+   refuses an account with two-step sign-in without the member, the
+   capability is read once more: a yes sends the login once more with the
+   member, a no shows that passwords are off, and no answer the network
+   error. A login answered 403 `second_factor_required`
+   opens the second step with the methods it lists that Roku can use (`totp`
+   and `recovery_code`), or says that none can be used here.
+   `POST /api/v2/auth/login/second-factor` then takes the challenge and a
+   code, and answers with a session as a login does: 422 is a wrong code, 401
+   a challenge that ended (never a refresh or a sign-out), 429 waits for
+   `Retry-After`. The challenge stays in the ApiTask's memory, is never
+   logged or stored, and leaving the step drops it, so a late answer signs
+   nobody in. A code is never sent twice without a press. While the step is
+   open the screen's device code is polled as on the form, and not while a
+   code is checked; an approval it collects signs in and drops the challenge
+   ([`companion-pairing.md`](companion-pairing.md) section 5).
 3. Access and refresh tokens are written to an app-specific registry section
    only after sign-in succeeds.
 4. `GET /api/v2/account/me` validates a restored session.

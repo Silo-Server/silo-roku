@@ -60,6 +60,13 @@ the session going from signed out to signed in, which cannot happen with an
 account open. Change Account's Add server advertises `setup` instead, and
 the phone may push any server there, the one in use included.
 
+The code step of a password sign-in (two-step sign-in, spec section 7.2) is
+part of the sign-in screen: the receiver and that screen's device code go on
+while it is open, so a phone can sign the Roku in instead. The step says so
+in one line, and only while the receiver is really advertised: its multicast
+DNS socket has joined the group and the Roku has an address (`ControlTask`'s
+`listening` event, `advertised`), and the server takes device sign-in.
+
 It advertises through the app's own mDNS responder (as SiloControl does,
 [`silocontrol.md`](silocontrol.md) section 5.1):
 
@@ -196,6 +203,12 @@ one, and a card on the right for each step.
    the sign-in screen that screen polls, so its code signs the Roku in
    whoever approves it first, the phone or a browser; a new code on that
    screen (an expired one replaced) fails the phone's attempt `expired`.
+   Polling stops while that screen sends a password or a two-step code. The
+   Companion screen covering it drops a request still in flight, and polling
+   goes on. The first session installed wins: an approval closes an open
+   code step, drops its challenge, its code, and the password, and sends
+   nothing more. The account approved on the phone need not be the one typed
+   on the Roku.
 5. **Signed in.** On `approved`, the tokens go into the registry exactly as
    after a password sign-in (`installAccount`: the saved account with the
    poll's `tokens.user.id` on that server takes them, otherwise a new one),
@@ -239,6 +252,12 @@ screen opens directly on password entry while keeping the device-code loop
 running in the background (showing "Have Silo on your phone? Open it on the
 same Wi‑Fi to sign in this TV." when the viewer opens "Use your phone
 instead", spec section 5.4).
+
+Whether the phone asks its user for a two-step code before it approves is
+between the phone and the server. The official apps tell the server when they
+found the Roku on the local network, and a phone session that gave a code
+itself may then approve with the tap alone; the server cannot verify that
+claim. The Roku takes no part in it, and the comparison of the code stays.
 
 Tokens, device codes, the binding secret, and the poll answer stay inside
 the auth coordinator (`ApiTask`); the receiver and screens see only the
@@ -310,8 +329,10 @@ on a device.
 
 Several accounts in one session, `acct` and `lim`, `accountName`,
 `limit_reached`, the end of a session on Change Account, session binding,
-and the sign-in screen without the nearby hint while an account is open are
-covered by the headless tests (`tests/control/companionScene.spec.bs`,
+the sign-in screen without the nearby hint while an account is open, and a
+phone's approval during the two-step code step are covered by the headless
+tests (`tests/control/companionScene.spec.bs`,
 `tests/control/pairing.spec.bs`, `tests/auth/companion.spec.bs`,
-`tests/auth/savedServers.spec.bs`, `tests/views/signInNearbyHint.spec.bs`)
+`tests/auth/savedServers.spec.bs`, `tests/views/signInNearbyHint.spec.bs`,
+`tests/views/signInTwoStep.spec.bs`)
 and not yet verified on hardware.

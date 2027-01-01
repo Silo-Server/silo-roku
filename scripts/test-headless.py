@@ -81,7 +81,8 @@ SHARDS = [
     ("view-components", ["views/components.spec.bs"]),
     # The pairing screens and dialogs push the views shard over its heap limit.
     ("views-accounts", ["views/accountsScreen.spec.bs", "views/firstRun.spec.bs",
-                        "views/serversScreen.spec.bs", "views/signInNearbyHint.spec.bs"]),
+                        "views/serversScreen.spec.bs", "views/signInNearbyHint.spec.bs",
+                        "views/signInTwoStep.spec.bs"]),
     ("views", ["views"]),
     # The multi-episode row specs build detail pages; the views shard sat at
     # its heap limit without them.
