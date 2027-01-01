@@ -43,6 +43,7 @@
   channels.png, guide.png, star.png, on_now.png, collections.png
                           Live TV's 36 px station list, schedule grid, favorite,
                           On Now tiles and stacked cards (rectangle.stack.fill)
+  moon.png                the sleep timer (moon.fill), 36 px
   channel_up.png, channel_down.png
                           station change controls
   seek_back.png, seek_forward.png
@@ -235,6 +236,11 @@ def radio_waves():
         dx, dy = abs(x - 24), y - 24
         return any(abs(math.hypot(dx, dy) - radius) <= 1.7 and abs(math.atan2(dy, dx)) < .82 for radius in (11, 19))
     return glyph(36, waves, lambda x, y: math.hypot(x - 24, y - 24) <= 4)
+
+
+def moon():
+    """moon.fill: a disc with a disc cut out of its corner."""
+    return glyph(36, lambda x, y: math.hypot(x - 23, y - 25) <= 19.5, cut=(lambda x, y: math.hypot(x - 32, y - 16) <= 16.5,))
 
 
 def screen():
@@ -487,6 +493,7 @@ def images():
     yield "star_outline.png", favorite_outline()
     yield "filter.png", filter_lines()
     yield "screen.png", screen()
+    yield "moon.png", moon()
     yield "radio_waves.png", radio_waves()
     yield "close.png", cross()
     yield "seek_back.png", seek(True)
