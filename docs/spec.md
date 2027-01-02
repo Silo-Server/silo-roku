@@ -3787,18 +3787,21 @@ the rules in `source/tv/live.bs`.
   Apple TV. Until then the picture is at live, however far the playlist's end
   runs ahead: it does right after a start, when the server adds what it has
   stored, and the playlist of an uneven source grows in bursts. From then on
-  live moves with the clock, and up to 5 s behind it is at live. A load starts
+  live moves with the clock, but never past the playlist's end: a channel that
+  stood still itself leaves nobody behind. Up to 5 s behind it is at live. A load
+  starts
   `live_offset_seconds` from the playlist's end on an uneven source, else at
   Roku's own live point; a first position more than 25 s from the former does
-  not count as live. Fast Forward to the end goes to live, and counts as live
-  where Roku lands, up to 25 s from it. While it plays from its buffer, Roku
+  not count as live. Fast Forward to the end goes to where live is once the seek
+  is sent, and counts as live where Roku lands, up to 25 s from it. While it plays from its buffer, Roku
   reads no playlist and `duration` stands still, so Rewind stops at what the
   server still has by the clock, also when a moment picked earlier is no longer
   kept, and Fast Forward past the end Roku knows loads the channel again at
   live. Replay means the same on scheduled
   channels.
-- A pause that outlasts the window goes on at the earliest moment the channel
-  still has, and a line says so, as on Apple TV.
+- A pause that leaves the picture further behind live than the window goes on at
+  the earliest moment the channel still has, and a line says so, as on Apple TV.
+  Rewind in such a pause does nothing.
 - `*` offers Roku's caption modes, which are the TV's own setting. A Roku TV
   opens its own settings instead. Roku draws captions over the app, so while
   the controls show `captionRenderArea` moves them above.

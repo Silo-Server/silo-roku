@@ -193,7 +193,6 @@ sub livePause()
         s.paused = false
         s.resumePaused = false
         s.resumed = true
-        s.pausedAt = invalid
         if lost
             playEarliest()
             return
@@ -209,7 +208,7 @@ sub livePause()
     endStall()
     leaveEdge()
     s.paused = true
-    s.pausedAt = pauseAt(livePlace())
+    s.pausedAt = liveMs()
     ' A rewind can still buffer, or be about to: its picture stops as soon as
     ' it is there.
     s.resumePaused = not s.playing or s.moving
@@ -239,6 +238,7 @@ sub reloadLive()
     endStall()
     s.asleep = false
     s.final = invalid
+    s.earliest = false
     s.loaded = false
     s.tail = false
     s.playing = false
@@ -256,29 +256,33 @@ end sub
 
 ' ---- Rewind
 
-' From the oldest moment the server still has, by the clock, to live.
+' The oldest moment the server still has, in Roku's positions: its window ends
+' at the playlist's end, by the clock, which right after a start is past live.
+' It can be past all that Roku has read of the playlist.
+function oldestKept() as Double
+    kept = m.liveVideo.duration + liveAhead()
+    edge = liveEdge()
+    if edge > kept then kept = edge
+    return kept - m.stream.window + tv.live.WINDOW_MARGIN_SECONDS
+end function
+
+' From the oldest moment the server still has to live.
 function seekLimits() as Object
     edge = liveEdge()
     ' Fast Forward never goes back from where the picture is.
     if edge < livePlace() then edge = livePlace()
-    first = m.liveVideo.duration + liveAhead() - m.stream.window + tv.live.WINDOW_MARGIN_SECONDS
+    first = oldestKept()
     if first < 0 then first = 0
     if first > edge then first = edge
     return { first: first, last: edge }
 end function
 
-' The picture stands at position from now on: { at, lag }, lag how far behind the
-' playlist's end that is. Roku reads no playlist in a pause, so the clock says
-' what the server still keeps of it.
-function pauseAt(position as Double) as Object
-    return { at: liveMs(), lag: m.liveVideo.duration + liveAhead() - position }
-end function
-
-' Whether what the pause stands at is no longer kept.
+' Whether the pause has lasted until what it stands at is no longer kept, as on
+' Apple TV.
 function pausedPastWindow() as Boolean
     s = m.stream
-    if not s.shift or not s.loaded or s.seek <> invalid or s.pausedAt = invalid then return false
-    return s.pausedAt.lag + (liveMs() - s.pausedAt.at) / 1000 > s.window
+    if not s.shift or not s.loaded or s.seek <> invalid then return false
+    return liveLag() > s.window
 end function
 
 ' On from the earliest moment the channel still has. When Roku has not read of
@@ -286,43 +290,43 @@ end function
 sub playEarliest()
     s = m.stream
     s.banner = { title: i18n.text("tv.live.pausedPastWindow"), body: "", until: tv.time.wallMs() + BANNER_MS }
-    limits = seekLimits()
-    if m.liveVideo.duration - s.window + tv.live.WINDOW_MARGIN_SECONDS + liveAhead() > m.liveVideo.duration
+    if oldestKept() > m.liveVideo.duration
         reloadLive()
         s.earliest = true
         return
     end if
-    s.seek = { target: limits.first, first: limits.first, last: limits.last, toLive: false, sent: false }
+    limits = seekLimits()
+    s.seek = { target: limits.first, first: limits.first, last: limits.last, live: false, sent: false }
     onLiveSeek()
 end sub
 
 ' Presses add up into one seek, kept inside what the channel holds. While it
 ' plays from its buffer Roku reads no playlist, and live can pass the end it
-' knows. Roku can seek only to that end, so a step past it goes to live, which
-' loads the channel again, and in a pause stops there.
+' knows. Roku can seek only to that end, so a step past it goes to live, and in a
+' pause stops there. One that reaches live says so (live), wherever that is once
+' the seek is sent.
 sub liveSkip(seconds as Integer)
     s = m.stream
-    if not s.shift or not s.seen or not s.loaded or (seconds > 0 and not s.behind and s.seek = invalid) then return
+    ' Without a picture of this load Video still tells the position of the last.
+    if not s.shift or not s.shown or not s.loaded or (seconds > 0 and not s.behind and s.seek = invalid) then return
     from = livePlace()
     limits = seekLimits()
     if s.seek <> invalid
         from = s.seek.target
         if s.seek.last > limits.last then limits.last = s.seek.last
-    else if seconds < 0 and limits.first >= from and not s.paused
-        ' The playlist has left this place, or is about to.
-        return
     end if
+    ' The playlist has left this place, or is about to: Rewind never goes forward.
+    if seconds < 0 and limits.first >= from then return
     target = tv.live.clampSeek(from + seconds, limits)
     reach = m.liveVideo.duration * 1#
-    toLive = false
-    if target > reach
-        ' An end that is late by one step of the playlist is not past.
-        toLive = seconds > 0 and not s.paused and limits.last - reach > END_STEP_SECONDS
+    toLive = seconds > 0 and target >= limits.last - AT_LIVE_SECONDS
+    if limits.last - reach > END_STEP_SECONDS and target > reach
+        toLive = seconds > 0 and not s.paused
         target = reach
-        if toLive then target = limits.last
     end if
+    if toLive then target = limits.last
     endStall()
-    s.seek = { target: target, first: limits.first, last: limits.last, toLive: toLive, sent: false }
+    s.seek = { target: target, first: limits.first, last: limits.last, live: toLive, sent: false }
     m.seekTimer.control = "stop"
     ' A moment that is being picked waits for OK.
     if s.picking = invalid then m.seekTimer.control = "start"
@@ -387,7 +391,7 @@ end sub
 function liveRewind() as Dynamic
     s = m.stream
     if s.failed or s.asleep or not s.shift or not s.seen then return invalid
-    if not s.loaded or m.liveVideo.duration <= 0
+    if not s.loaded or not s.shown or m.liveVideo.duration <= 0
         if s.rewind = invalid then return { at: 1.0, lag: 0# }
         return s.rewind
     end if
@@ -404,10 +408,14 @@ function liveRewind() as Dynamic
         at = last
     end if
     if at > last then at = last
-    if at < first then at = first
+    lag = last - at
     share = 1.0
-    if last > first then share = (at - first) / (last - first)
-    s.rewind = { at: share, lag: last - at }
+    if at <= first and lag > 0
+        share = 0.0
+    else if last > first
+        share = (at - first) / (last - first)
+    end if
+    s.rewind = { at: share, lag: lag }
     return s.rewind
 end function
 
@@ -420,25 +428,40 @@ sub onLiveSeek()
         showLiveHud()
         return
     end if
-    if s.seek.toLive
-        s.seek = invalid
-        reloadLive()
-        return
+    ' The channel has gone on since the press, Roku can have read the playlist,
+    ' and the viewer can have paused.
+    limits = seekLimits()
+    target = s.seek.target
+    if s.seek.live
+        target = limits.last
+    else if target < limits.first
+        if target < livePlace() and limits.first >= livePlace()
+            ' What Rewind asked for is gone, and so is all before the picture.
+            s.seek = invalid
+            showLiveHud()
+            return
+        end if
+        target = limits.first
     end if
-    ' The channel has gone on while the moment was picked.
-    first = seekLimits().first
-    if s.seek.target < first then s.seek.target = first
+    if target > m.liveVideo.duration
+        ' An end that is late by one step of the playlist is as good as live.
+        if not s.paused and limits.last - m.liveVideo.duration > END_STEP_SECONDS
+            s.seek = invalid
+            reloadLive()
+            return
+        end if
+        target = m.liveVideo.duration * 1#
+    end if
+    s.seek.target = target
     s.seek.sent = true
-    if s.paused then s.pausedAt = pauseAt(s.seek.target)
+    s.soughtAt = liveMs()
     s.moving = true
     ' Roku plays on after a seek, also from a pause.
     s.resumePaused = s.paused
     leaveEdge()
-    ' To live, or as near as the end Roku knows.
-    atEdge = not s.paused and s.seek.target >= s.seek.last - AT_LIVE_SECONDS and s.seek.target >= m.liveVideo.position
-    s.landing = { target: s.seek.target, from: m.liveVideo.position, at: liveMs(), toEdge: atEdge }
+    s.landing = { target: target, from: m.liveVideo.position, at: liveMs(), still: s.paused or not s.playing, toEdge: s.seek.live, held: invalid }
     if liveLag() > AT_LIVE_SECONDS then s.behind = true
-    m.liveVideo.seek = s.seek.target
+    m.liveVideo.seek = target
     showLiveHud()
 end sub
 
@@ -452,7 +475,7 @@ end function
 function seekText() as String
     seek = m.stream.seek
     if seek = invalid then return ""
-    return tv.live.behindText(seek.last - seek.target, i18n.table())
+    return lagSaid(seek.last - seek.target)
 end function
 
 ' How far behind live the picture is, or the moment chosen: "" at live.
@@ -462,7 +485,12 @@ function lagText() as String
     if not s.behind and not s.paused then return ""
     rewind = liveRewind()
     if rewind = invalid then return ""
-    return tv.live.behindText(rewind.lag, i18n.table())
+    return lagSaid(rewind.lag)
+end function
+
+function lagSaid(lag as Double) as String
+    if lag <= AT_LIVE_SECONDS then return ""
+    return tv.live.behindText(lag, i18n.table())
 end function
 
 ' ---- Up and Down

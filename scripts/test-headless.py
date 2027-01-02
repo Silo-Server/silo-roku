@@ -166,6 +166,7 @@ SHARDS = [
     ("tv-search-choice", ["tv/searchChoice.spec.bs"]),
     ("tv-live-remote", ["tv/liveRemote.spec.bs"]),
     ("tv-live-rewind", ["tv/liveRewindBar.spec.bs"]),
+    ("tv-live-seeks", ["tv/liveSeeks.spec.bs"]),
     ("tv-live-handover", ["tv/liveHandover.spec.bs", "tv/liveListing.spec.bs"]),
     ("tv-panels", ["tv/panels.spec.bs", "tv/logoTints.spec.bs", "tv/heldOk.spec.bs"]),
     ("tv-live-ends", ["tv/liveEnds.spec.bs", "tv/liveSpeech.spec.bs"]),
