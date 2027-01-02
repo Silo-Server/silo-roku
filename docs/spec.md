@@ -3530,9 +3530,11 @@ and the title has room. Pictures show in the hero, program details and On Now.
 to the events socket (`AppSceneEvents.bs`, `EventsTask`), for the `user_state`
 and `tv` channels. It is the only one: Home, the guide and the channel player
 hear their changes from it and open none of their own, so a Roku with little
-memory never holds two. A Watch Party's room has its own socket. The connection opens five seconds after a profile opens, clear of Home's
-initial reads. Each time it closes, it reconnects after 1 s, backing off by
-doubling up to 30 s. A borrowed phone profile opens no connection.
+memory never holds two. A Watch Party's room has its own socket. The
+connection opens five seconds after a profile opens, clear of Home's initial
+reads. Each time it closes, it reconnects after 1 s, backing off by doubling
+up to 30 s. While a phone's profile is borrowed, there is no events
+connection, and a channel played under it polls.
 
 Every `tv` frame but `tv.session_ended` triggers a new capability read:
 `tv.guide_changed`,
@@ -3754,21 +3756,25 @@ the rules in `source/tv/live.bs`.
   behind it. Play starts the channel at live and says why, or shows why the
   server refuses. Pause while a rewind buffers keeps the session and stops the
   picture once it is there.
-- **Leaving closes the channel.** A channel is on only while its player is
-  on screen, live or scheduled, and nothing plays behind the page (Apple's
+- **Leaving closes the channel.** A channel is on only while its player is on
+  screen, live or scheduled, and nothing plays behind the page (Apple's
   silo-apple#1661). Back and the Guide button of a channel that failed stop
   the stream and release the server's session at once. Focus returns to the
-  last watched channel, including after channel changes in the player and
-  when the page must load another part of the lineup for it. A channel the
-  profile hides from its lists (`listed: false`) is in none of them, so the
-  page keeps its place and does not ask for one around it. When the page's
-  filter leaves the channel out, the server answers 404 and the page reads
-  its own place again. Back keeps the page's view and time; the
-  Guide button opens the guide on that channel, at now. Watching the
-  channel again tunes it again. A phone's Stop closes a live channel as Back
-  does. While the picture plays with the controls visible, Back hides them
-  first, as on Apple TV, also while it is paused. While a channel tunes or has
-  failed, Back leaves at once.
+  last watched channel, including after channel changes in the player and when
+  the page must load another part of the lineup for it. A channel the profile
+  hides from its lists (`listed: false`) is in none of them, so the page keeps
+  its place and does not ask for one around it. When the page's filter leaves
+  the channel out, the server answers 404 and the page reads its own place
+  again. Back keeps the page's view and time; the Guide button opens the guide
+  on that channel, at now. Watching the channel again tunes it again. A
+  phone's Stop closes a live channel as Back does; a phone that supports TV
+  channels can also open, change, pause, and seek a channel
+  ([`silocontrol.md`](silocontrol.md) section 6.6). For a phone on another
+  profile, a live channel plays in its own player over the current page, and
+  Back returns to that page ([`silocontrol.md`](silocontrol.md) section 8.3).
+  While the picture plays with the controls visible, Back hides them first, as
+  on Apple TV, also while it is paused. While a channel tunes or has failed,
+  Back leaves at once.
 - **The controls** are section 5.7's, on live and scheduled channels alike.
   After a tune the channel's logo, name and program show at the top alone.
   - At the top: the program, and under it LIVE or how far behind it is, after
@@ -3980,9 +3986,11 @@ the tune's answer.
   but not for another live start: the server ends one player's unfinished
   start for its next. A title that starts over a channel, as from a phone,
   waits for the channel's stop, or for its start that is still out, for 2 s
-  at most. A start with no clear answer (no response, or a `5xx`) holds up
-  nothing: the next program, another channel and Back go ahead at once, and
-  the request task replays the start and stops the session it finds.
+  at most. A channel that replaces a title, from a phone or a deep link, waits
+  up to 15 s for the server to answer that title's stop, as it does for
+  another channel. A start with no clear answer (no response, or a `5xx`)
+  holds up nothing: the next program, another channel and Back go ahead at
+  once, and the request task replays the start and stops the session it finds.
 - Pause and rewind are allowed. No seek passes the channel's position, on
   any path: the one function every seek reaches clamps it (remote, voice, a
   phone, a chapter), and the controls stop a skip or scan there. A viewer

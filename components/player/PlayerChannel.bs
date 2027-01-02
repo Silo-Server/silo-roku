@@ -18,6 +18,7 @@ import "pkg:/source/tv/player.bs"
 import "pkg:/source/tv/time.bs"
 import "pkg:/source/tv/tuner.bs"
 import "pkg:/source/tv/ui.bs"
+import "pkg:/source/tv/viewing.bs"
 
 ' The player's channel mode (docs/spec.md section 5.12), the scripts of
 ' ChannelPlayer (components/player/channel/ChannelPlayer.xml): the Player
@@ -108,13 +109,21 @@ sub channelBegin(entry as Object)
     m.channelTimer = m.top.findNode("channelTimer")
     m.channelTimer.observeField("fire", "onChannelTimer")
     tvSocketInit()
-    stationRowsInit(m.top.owner)
+    stationRowsInit()
     stationKeep("")
     m.channel = {
         channelId: entry.channelId,
         ' The channel as the lists name it, invalid until something does, and
         ' the title it shows as the page before knew it, or "".
         station: entry.known,
+        ' This viewing of it, as phones know it (tv.viewing).
+        viewing: tv.viewing.of(entry.known),
+        ' Why the last channel a phone asked for did not come, and the channel
+        ' that a launch which fails goes back to, invalid for none.
+        refusal: invalid,
+        before: invalid,
+        ' Since when a phone's launch waits for its picture.
+        launchedAt: tv.time.wallMs(),
         airing: entry.airing,
         viewer: tvSocketIdentity(),
         baseUrl: "",
@@ -202,6 +211,7 @@ sub channelBegin(entry as Object)
         begunAt: tv.time.wallMs(),
         snapshots: 0
     }
+    if entry.known <> invalid and tv.viewing.isLaunch(m.channel.viewing) then m.channel.before = entry.known.before
     session = api.session.current()
     if session <> invalid then m.channel.baseUrl = util.text(session.origin)
     ' The live player's hand-over names the channel until its picture.
@@ -224,6 +234,9 @@ sub channelBegin(entry as Object)
     api.send(tv.api.settingsRequest(), stored)
     tvSocketOpen()
     channelTuner({ type: "start", channelId: m.channel.channelId })
+    ' A channel gone back to, or stepped to, says it no more.
+    line = nav.player.handoffLine(m.top.entry.params)
+    if line <> "" and (entry.known = invalid or not util.isNumber(entry.known.more)) then notice(line)
     if entry.known <> invalid and util.isObject(entry.known.refused) then channelCameBack(entry.known.refused)
 end sub
 
@@ -231,6 +244,7 @@ end sub
 ' the presses made meanwhile go on from there.
 sub channelCameBack(told as Object)
     c = m.channel
+    c.refusal = told.refusal
     if tv.time.wallMs() >= told.until then return
     c.refused = told
     ' The card is the live player's own.
@@ -290,9 +304,15 @@ end sub
 sub leaveWord()
     if not m.global.hasField("tvReturn") then m.global.addFields({ tvReturn: {} })
     c = m.channel
-    if not tvIdentityCurrent(c.viewer)
-        c.handoff = invalid
+    ' A phone's borrowed identity leaves the page beneath, which is of the
+    ' Roku's own, nothing of its channels but the way to the guide.
+    guest = tvGuest() <> invalid
+    if guest or not tvIdentityCurrent(c.viewer)
+        ' A guest's live player takes this one's place by itself (handoffLive),
+        ' and goes on with the sleep timer (channelHandsOn).
+        if not guest then c.handoff = invalid
         m.global.tvReturn = {}
+        if guest and c.toGuide then m.global.tvReturn = { key: tv.ui.currentKey(), id: c.channelId, listed: false, handoff: invalid, guide: true }
         return
     end if
     m.global.tvReturn = { key: tv.ui.currentKey(), id: c.channelId, listed: channelListed(), handoff: c.handoff, guide: c.toGuide }
@@ -306,6 +326,7 @@ end function
 
 ' A press while this player makes way for the live one is a step there.
 sub channelLastKey(key as String)
+    if key = "back" and remoteCancel() then return
     handoff = m.channel.handoff
     if handoff = invalid then return
     more = 0
@@ -376,7 +397,7 @@ sub channelTurnedOff()
     c = m.channel
     if c = invalid or c.leaving then return
     log.info(CHANNEL_LOG, "TV channels were turned off", {})
-    tv.ui.disabled(tv.ui.currentKey())
+    tv.ui.disabled(tvViewerKey())
     channelTuner({ type: "off" })
 end sub
 
@@ -395,6 +416,14 @@ sub channelShown(shown as Object)
     measured = channelLiveTune()
     c.shown = shown
     if shown.status = "tuning" then c.cardAction = ""
+    if channelLaunching()
+        if util.contains(["not_found", "disabled", "error"], shown.status)
+            channelLaunchOver(false)
+            return
+        end if
+        ' On, with nothing to play until its next program.
+        if shown.status = "unavailable" then c.viewing.settled = true
+    end if
     if shown.status = "disabled"
         channelDropStep()
         keyRepeatStop()
@@ -750,6 +779,10 @@ sub channelRefused(command as Object, retryable as Boolean)
         reason = util.text(command.message)
         if command.reason = "no_alternate_version" and playback.intent.isOnly4K(m.watch) then reason = i18n.text("tv.player.startFailed.only4K")
     end if
+    if channelLaunching()
+        channelLaunchOver(util.contains(["stream_limit_reached", "transcode_limit_reached"], command.reason))
+        return
+    end if
     channelStartFailed(retryable, reason)
 end sub
 
@@ -760,6 +793,10 @@ sub channelStartFailed(retryable as Boolean, reason = "" as String)
     c = m.channel
     if c = invalid or c.leaving then return
     m.flags.starting = false
+    if channelLaunching()
+        channelLaunchOver(false)
+        return
+    end if
     c.reason = reason
     c.startFailed = "next"
     c.failedAt = c.wallMs()
@@ -867,6 +904,7 @@ function channelKey(key as String, press as Boolean) as Boolean
     c = m.channel
     if c = invalid then return false
     keyRepeatTrack(key, press)
+    if press and key = "back" and not channelHasRemote() and remoteCancel() then return true
     if c.leaving and c.handoff <> invalid and key <> "back"
         ' The controls would name the old channel.
         if press then channelLastKey(key)
@@ -1048,10 +1086,23 @@ sub channelTune(channel as Object)
         channelTuner({ type: "verify" })
         return
     end if
+    c.before = channelBack(channel)
     c.channelId = channel.id
+    c.viewing = tv.viewing.of(channel)
+    c.launchedAt = c.wallMs()
+    c.refusal = invalid
     channelLogoVisit()
     c.station = channel
     c.airing = ""
+    channelAnew()
+    walkKnow(channel.id)
+    channelTuner({ type: "start", channelId: channel.id })
+    m.top.remotePresentation = true
+end sub
+
+' Nothing of an earlier play of the channel counts for the one to come.
+sub channelAnew()
+    c = m.channel
     c.arriving = true
     c.unseen = true
     c.pending = invalid
@@ -1059,11 +1110,10 @@ sub channelTune(channel as Object)
     c.failures = 0
     c.notBefore = invalid
     c.startFailed = ""
+    c.reason = ""
     c.retryAt = invalid
     c.next = invalid
     c.bannerUntil = c.wallMs() + tv.player.BANNER_MS
-    walkKnow(channel.id)
-    channelTuner({ type: "start", channelId: channel.id })
 end sub
 
 ' Leaves for the live player on the guide. The last picture takes a moment to
@@ -1074,7 +1124,23 @@ sub handoffLive(channel as Object)
     c.handoff.unfinished = m.titlePlayed <> true and c.playKey <> ""
     ' A refusal comes back here, unless nothing would play here either.
     card = tv.player.card(c.shown, c.startFailed)
-    if card = invalid or util.contains(["tuning", "unreachable"], card.kind) then c.handoff.before = tv.player.handed(channelItself())
+    back = ["tuning", "unreachable"]
+    ' A phone's launch that fails comes back also where nothing is on now.
+    if tv.viewing.isLaunch(channel.viewing) then back.Append(["nothing", "between"])
+    if util.isObject(channel.told)
+        ' This is the way back.
+        c.handoff.told = channel.told
+    else if tv.viewing.isLaunch(channel.viewing) and channelLaunching()
+        c.handoff.before = c.before
+    else if card = invalid or util.contains(back, card.kind)
+        c.handoff.before = tv.viewing.on(tv.player.handed(channelItself()), tv.viewing.kept(c.viewing))
+    end if
+    if tvGuest() <> invalid
+        ' Under a phone's borrowed identity the live player is an entry of its
+        ' own, which takes this one's place.
+        nav.replace(nav.route.PLAYER, tv.player.paramsAfter(c.handoff, m.top.entry.params))
+        return
+    end if
     c.zap = { channel: channel, at: 0# }
     dispatchControls({ type: "hide" })
     channelChrome()
@@ -1120,7 +1186,7 @@ sub channelOpenList(at = "" as String, opener = "" as String)
     dispatchControls({ type: "hide" })
     m.channelOverlay.visible = false
     if c.shown.status = "on_air" then c.drawer.program = c.shown.tune.program
-    c.drawer.callFunc("open", { at: at, opener: opener, channel: { id: c.channelId, listed: channelListed() }, owner: m.top.owner, zone: { setting: c.zoneSetting, device: c.deviceZone } })
+    c.drawer.callFunc("open", { at: at, opener: opener, channel: { id: c.channelId, listed: channelListed() }, owner: m.top.owner, zone: { setting: c.zoneSetting, device: c.deviceZone }, viewer: tvViewerKey(), guest: tvGuest() <> invalid })
 end sub
 
 sub onDrawerSearch()
@@ -1204,6 +1270,7 @@ sub channelChrome()
         c.unseen = false
         applyFocus()
     end if
+    channelCameOn()
     card = channelCard()
     ' A channel being zapped to shows its name alone until it is tuned.
     zapping = c.zap <> invalid
@@ -1330,6 +1397,7 @@ sub channelSchedule()
     now = c.wallMs()
     wake = tv.tuner.nextWake(c.tuner, now)
     wake = sooner(wake, c.retryAt)
+    if channelLaunching() then wake = sooner(wake, c.launchedAt + tv.player.LAUNCH_LIMIT_MS)
     wake = sooner(wake, c.nextAt)
     if c.zap <> invalid and c.zap.channel <> invalid then wake = sooner(wake, c.zap.at)
     if stepWaits() then wake = sooner(wake, m.walk.readAfter)
@@ -1353,6 +1421,10 @@ sub onChannelTimer()
     c = m.channel
     if c = invalid or c.leaving or m.closed then return
     now = c.wallMs()
+    if channelLaunching() and now >= c.launchedAt + tv.player.LAUNCH_LIMIT_MS
+        channelLaunchOver(false)
+        return
+    end if
     ' The Timer slept with the device: whatever else is due, the channel
     ' is asked again, and the player keeps its place if the program is
     ' still on.
@@ -1413,7 +1485,9 @@ sub onChannelSettings(event as Object)
     if c = invalid or c.leaving then return
     kept = tv.api.settingsOf(api.resultOf(event.getRoSGNode()).body)
     c.zoneSetting = kept.timezone
-    lastChannelRead(kept.lastChannel)
+    ' tv.last_channel is this Roku's for its own profile: under a phone's
+    ' borrowed identity it is never known, and so never written.
+    if tvGuest() = invalid then lastChannelRead(kept.lastChannel)
     channelSchedule()
 end sub
 
@@ -1607,7 +1681,7 @@ sub channelOpenRow(rowId as String, index as Integer)
     if picked = invalid then return
     if picked.channel = invalid
         ' The list opens in this group, where the row stopped.
-        tv.ui.setFilter(tv.ui.currentKey(), picked.listing)
+        tv.ui.setFilter(tvViewerKey(), picked.listing)
         channelOpenList(picked.near)
         return
     end if

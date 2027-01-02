@@ -10,6 +10,7 @@ import "pkg:/source/tv/live.bs"
 import "pkg:/source/tv/mark.bs"
 import "pkg:/source/tv/onNow.bs"
 import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/viewing.bs"
 
 ' The live player's session on the guide (docs/spec.md section 5.12; the
 ' server's docs/tv-api.md, "Live channels"): it starts a channel, keeps it
@@ -19,13 +20,16 @@ import "pkg:/source/tv/player.bs"
 ' SurfHevc.bs what a start says of HEVC.
 '
 ' m.stream is the player while it is open:
-'   channel      the channel chosen, with its session's id ("" for none)
+'   channel      the channel chosen, with its session's id ("" for none) and
+'                its viewing (tv.viewing), which a channel gone back to keeps
 '   home         a refused change comes back to this channel: its session was
 '                ready once, or a refusal came back to it before
 '   held         { id, channel, beatAt }: while a new channel starts, the last
-'                home. Its session is kept alive until the new one is ready.
+'                home. Its session is kept alive until the new one is ready; a
+'                launch keeps the channel itself, without one, until its picture
 '   before       the scheduled channel the player opened from, which a refused
-'                change goes back to until a live one was ready. Invalid for none
+'                change goes back to until a live one was ready, and a launch until
+'                its picture. Invalid for none
 '   former       sessions before, which the server ends once Video has come
 '   strayUntil   until then a stream limit can be the scheduled player's
 '   cleared      the streams from before the player opened have stopped. Its own
@@ -94,7 +98,7 @@ end sub
 
 ' A capability reply can arrive while the Watch Party dialog is open.
 function surfCanStart() as Boolean
-    if m.covered or tvSocketIdentity() = invalid or m.profileKey <> tv.ui.currentKey() then return false
+    if m.covered or tvSocketIdentity() = invalid or m.profileKey <> tvViewerKey() then return false
     gate = tv.ui.storedGate(m.profileKey)
     if gate <> invalid and not util.isTrue(gate.live)
         notice(i18n.text("tv.unavailable.title"))
@@ -140,6 +144,10 @@ sub surfStart(channel as Object)
         m.liveBitrate = invalid
         readSkips()
         tuneStream(channel)
+        if util.isObject(channel.told)
+            m.remoteRefusal = channel.told.refusal
+            if channel.told.title <> "" then m.stream.banner = { title: channel.told.title, body: channel.told.body, until: tv.time.wallMs() + BANNER_MS }
+        end if
         m.liveTimer.control = "start"
         platform.subscribe(m.top.owner + ":live", [platform.topic.NETWORK, platform.topic.TV_SESSION_ENDED, platform.topic.HDMI], "onLivePlatform")
     else if m.stream.channel.id <> channel.id or m.stream.failed or m.stream.asleep
@@ -159,6 +167,7 @@ sub surfStart(channel as Object)
     ' The server ends an unfinished start for the one just sent. One that
     ' does not know it is ours to end keeps no stream either way.
     if unwanted <> "" then stopGrant(unwanted)
+    surfAnnounce()
 end sub
 
 ' How far the profile's Skip back and Skip forward go.
@@ -177,6 +186,7 @@ end sub
 
 ' Everything the player knows of one channel starts over with it.
 sub tuneStream(channel as Object)
+    channel = tv.viewing.on(channel, tv.viewing.of(channel))
     ' An attempt stands until its answer: out, or lost on the way.
     if util.isObject(m.stream.attempt) then ownChange(LET_GO_MS)
     ownChange(OVERTAKE_MS)
@@ -262,12 +272,15 @@ function changeStream(channel as Object) as String
     form = invalid
     unwanted = ""
     back = false
+    gone = ""
     if s.channel.id <> channel.id
-        if s.home and not s.failed
+        if s.home and not s.failed and (s.seen or not surfLaunching())
             endStall()
             held = { id: s.id, channel: s.channel, beatAt: s.beatAt, stalls: s.stalls, form: s.form }
         else
-            unwanted = s.id
+            ' A launch given up before its picture is nothing to come back to. The
+            ' next start takes the place of its session.
+            if s.home and not s.failed then gone = s.id else unwanted = s.id
             if unwanted <> "" then ownChange(LET_GO_MS)
             if held <> invalid and held.channel.id = channel.id
                 back = true
@@ -279,7 +292,10 @@ function changeStream(channel as Object) as String
         end if
     end if
     m.liveRequest = invalid
+    ' The session before is stopped with it, and may still hold the source.
+    if gone <> "" then s.cleared = s.former.Count() = 0
     tuneStream(channel)
+    s.gone = gone
     s.id = resume
     if stalls <> invalid then s.stalls = stalls
     if form <> invalid
@@ -334,6 +350,8 @@ sub surfStop(onward = false as Boolean)
     end for
     m.top.getScene().callFunc("connectionMedia", false)
     m.zone = ZONE_GRID
+    ' Another player, or the page over this one, says what plays next.
+    if not onward and not m.covered then surfAnnounce()
 end sub
 
 ' Whatever this device plays next after the player waits for the stop
@@ -406,7 +424,7 @@ sub sendStart(now as Double)
         takes = hevcTakes()
         s.form = { asked: takes.Count() > 0, given: takes.Count() > 0, hevc: takes.Count() > 0, takes: takes, pictured: false, leftOut: s.form.leftOut, doubt: false }
         replaced = s.gone
-        if s.held <> invalid then replaced = s.held.id
+        if s.held <> invalid and s.held.id <> "" then replaced = s.held.id
         ' A lost answer is asked for again with the very same request.
         s.attempt = { id: CreateObject("roDeviceInfo").GetRandomUUID(), replaced: replaced, takes: takes }
     end if
@@ -547,8 +565,8 @@ sub liveSession(body as Object, now as Double)
     ' The server ends it once Video comes for the new one, not before.
     if s.held <> invalid and s.held.id <> "" then s.former.Push(s.held.id)
     if s.gone <> "" then s.former.Push(s.gone)
-    s.held = invalid
-    s.before = invalid
+    if s.held <> invalid then s.held.id = ""
+    if not surfLaunching() then surfArrived()
     s.gone = ""
     if hevcInDoubt() then return
     ' The screen can have changed since its start was sent.
@@ -723,7 +741,7 @@ sub liveEnded(body as Object, now as Double)
         s.loaded = false
         if not s.playing then m.liveVideo.control = "stop"
         liveTrouble(ending, now)
-        if not s.trouble.replaced
+        if s.trouble <> invalid and not s.trouble.replaced
             ' The waits are for a server that does not answer. This one just
             ' did: the new session is asked for at once, and only one that
             ' ends as well waits.
@@ -808,46 +826,88 @@ end function
 
 ' The scheduled channel plays in its own player again, which says why and
 ' counts its next step from the refused one (PlayerChannel.bs).
-sub returnToScheduled(why as Object, now as Double)
+sub returnToScheduled(why as Dynamic, now as Double)
     s = m.stream
+    if why = invalid
+        before = tv.player.handed(s.before)
+        surfStop(true)
+        if util.isTrue(before.live) then surfStart(before) else openScheduled(before)
+        return
+    end if
+    if util.isTrue(s.before.live)
+        ' A phone went on from a scheduled channel that had not come on.
+        told = switchFailed(s.channel, why)
+        told.refusal = surfRefusal(why)
+        before = tv.player.handed(s.before)
+        before.told = told
+        surfStop(true)
+        surfStart(before)
+        return
+    end if
     refused = switchFailed(s.channel, why)
-    refused.Append({ channel: tv.player.handed(s.channel), until: now + REFUSED_MS, more: 0 })
+    refused.Append({ channel: tv.player.handed(s.channel), until: now + REFUSED_MS, more: 0, refusal: surfRefusal(why) })
     if s.zap <> invalid then refused.more = m.walk.steps
     back = tv.player.handed(s.before)
     back.refused = refused
     surfStop(true)
-    nav.push(nav.route.PLAYER, tv.player.params(back))
+    openScheduled(back)
 end sub
 
-' The channel that had the picture comes back.
-sub returnToHeld(why as Object, now as Double)
+' A scheduled channel plays in its own player, over this page.
+sub openScheduled(channel as Object, airing = "" as String)
+    nav.push(nav.route.PLAYER, tv.player.params(channel, airing))
+end sub
+
+' Nothing is gone back to from here on.
+sub surfArrived()
+    m.stream.held = invalid
+    m.stream.before = invalid
+end sub
+
+' The channel that had the picture comes back. why: invalid when nobody waits
+' for the other one any more, and nothing is said.
+sub returnToHeld(why as Dynamic, now as Double)
     s = m.stream
     held = s.held
     asked = s.channel
+    m.remoteRefusal = invalid
+    if why <> invalid then m.remoteRefusal = surfRefusal(why)
     if s.id <> "" then stopGrant(s.id)
     m.liveRequest = invalid
     tuneStream(held.channel)
+    ' Content of the other one can be in Video already.
+    m.liveVideo.control = "stop"
     s.held = invalid
     s.id = held.id
     s.stalls = held.stalls
     s.form = held.form
     s.home = true
     s.returning = true
-    s.refused = { channel: asked, until: now + REFUSED_MS }
-    s.banner = switchFailed(asked, why)
-    s.banner.until = now + BANNER_MS
+    ' Its own start comes after the stops of the sessions given up.
+    if held.id = "" then s.cleared = false
+    s.banner = invalid
+    if why <> invalid
+        s.refused = { channel: asked, until: now + REFUSED_MS }
+        s.banner = switchFailed(asked, why)
+        s.banner.until = now + BANNER_MS
+        tvSay(s.banner.title + ". " + s.banner.body)
+    end if
     s.show = true
     s.hideAt = now + SHOWN_MS
     m.top.ready = true
-    tvSay(s.banner.title + ". " + s.banner.body)
     showLiveHud()
     onLiveTimer()
+    surfAnnounce()
 end sub
 
 ' Tries again after the ladder's next wait, and never before the time the
 ' server asked for, whatever else fails until then.
 sub liveTrouble(cause as Object, now as Double)
     s = m.stream
+    if surfLaunching()
+        surfLaunchOver(cause, now)
+        return
+    end if
     if s.trouble = invalid then s.trouble = { kind: cause.kind, tries: 0, notBefore: 0#, replaced: false }
     s.trouble.kind = cause.kind
     asked = now + cause.waitSeconds * 1000#
@@ -865,6 +925,10 @@ sub liveFailed(message as Object)
     s = m.stream
     if s.tail and s.playing
         s.final = message
+        return
+    end if
+    if surfLaunching()
+        surfLaunchOver(message, tv.time.wallMs())
         return
     end if
     endStall()
@@ -889,6 +953,7 @@ sub liveFailed(message as Object)
     m.top.ready = true
     m.liveVideo.control = "stop"
     showLiveHud()
+    surfAnnounce()
 end sub
 
 ' ---- The clock
@@ -946,6 +1011,11 @@ function liveDark(now as Double) as Boolean
         liveFailed(tv.live.gaveUp(kind))
         return true
     end if
+    if surfLaunching() and now - s.darkAt >= tv.player.LAUNCH_LIMIT_MS
+        ' Each wait below is for a viewer, who sees why and can go on waiting.
+        surfLaunchOver(tv.live.ending("upstream_lost"), now)
+        return true
+    end if
     if s.openedAt <> invalid and s.id <> "" and now - s.openedAt >= tv.live.START_LIMIT_MS
         stopGrant(s.id)
         s.id = ""
@@ -955,6 +1025,7 @@ function liveDark(now as Double) as Boolean
         return m.stream = invalid
     else if s.loaded and not s.waiting and now - s.loadedAt >= tv.live.STALL_MS and now - s.darkAt >= tv.live.STALL_MS
         if not hevcFailed() then playerFailed(now)
+        return m.stream = invalid
     else if liveCoverKey(now) <> s.coverKey
         showLiveHud()
     end if
@@ -1058,19 +1129,30 @@ sub onLiveState()
             lastChannelShown(s.channel.id)
             s.hideAt = now + SHOWN_MS
         end if
+        first = not s.seen or surfLaunching()
         if not s.seen then walkKnow(s.channel.id)
+        s.channel.viewing.settled = true
         s.playing = true
         s.paused = s.resumePaused
         s.resumePaused = false
         s.seen = true
         s.shown = true
         s.former = []
+        surfArrived()
         if s.loaded then hevcPictured()
         s.moving = false
         s.resumed = false
         if s.seek <> invalid and s.seek.sent then s.seek = invalid
+        if first then surfAnnounce()
     else if state = "paused"
         s.playing = true
+        if s.loaded and surfLaunching()
+            ' Roku stopped on the first picture.
+            s.seen = true
+            surfArrived()
+            s.channel.viewing.settled = true
+            surfAnnounce()
+        end if
         if s.pausedAt = invalid then s.pausedAt = pauseAt(m.liveVideo.position)
         s.paused = true
         s.behind = true

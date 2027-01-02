@@ -5,7 +5,7 @@
 the development phone script (`scripts/silocontrol-phone.mjs`), after the
 discovery spike on a TCL Roku TV (section 5.1); not yet with the Silo phone apps or on low-memory hardware
 
-**Last updated:** 2026-10-25
+**Last updated:** 2027-01-01
 
 **Companion to:** [`spec.md`](spec.md) (product and platform rules) and
 [`silocontrol-plan.md`](silocontrol-plan.md) (build order). This document
@@ -17,7 +17,7 @@ play them as the phone's own profile (profile handoff).
 
 | Topic | Decision |
 | --- | --- |
-| Scope | Control what is playing, launch a title from the phone, and profile handoff, all against the Roku's own Silo server. Cross-server handoff comes later (section 8.4) |
+| Scope | Control what is playing, launch a title or a TV channel from the phone, and profile handoff, all against the Roku's own Silo server. Cross-server handoff comes later (section 8.4) |
 | Protocol | SiloControl v2 messages and framing as the Apple and Android TVs speak them (section 6), with the Roku differences in section 12 |
 | Finding the Roku | Automatic: the app runs its own multicast DNS responder and advertises `_silocast-roku._tcp`, which updated phone apps browse beside `_silocast._tcp`. A hardware spike on 2026-10-24 showed it works beside Roku OS's own responder. The Connect a Phone screen's address and QR code are the fallback for networks that block multicast. No DIAL, no ECP (section 5) |
 | Transport security | No TLS: Roku sockets have none. Level `plain` is the default, so a phone connects with no setup, as with the other Silo TVs. Level `sealed` (a pairing key from a one-time QR scan, AES-128-CBC with HMAC-SHA256) follows as an opt-in, "Require pairing" (section 9) |
@@ -135,9 +135,10 @@ previous screen. Connected phones stay connected while the viewer browses.
 ### 4.3 What the phone can do
 
 Play, pause, seek, stop, next episode, audio and subtitle tracks, quality,
-mute, and launch with a chosen version, tracks, and start point. Speed,
-aspect, subtitle timing and position, and a volume level are not on Roku
-(section 6.5).
+mute, and launch with a chosen version, tracks, and start point. A phone that
+supports TV channels can also open a channel, change channels, and go to live
+(section 6.6). Speed, aspect, subtitle timing and position, and a volume level
+are not on Roku (section 6.5).
 
 ### 4.4 Phone-side expectations
 
@@ -282,7 +283,7 @@ The Roku writes its hello as soon as a connection is accepted (and, at
 | `serverName` | The server's name from `GET /api/v2/system/info` |
 | `serverIdentity` | `server_id` from `GET /api/v2/system/identity`, read at sign-in and each launch |
 | `supportedVersions` | `[2]` |
-| `features` | `multi_controller`, `close_reason`, `resume_token`, `replace_confirmation`, `presence`, `handoff_approved`, `context_actions_v1`, `command_receipt_v1`, `volume_mute_only`, `no_playback_speed` (section 6.5) |
+| `features` | `multi_controller`, `close_reason`, `resume_token`, `replace_confirmation`, `presence`, `handoff_approved`, `context_actions_v1`, `command_receipt_v1`, `volume_mute_only`, `no_playback_speed` (section 6.5), `live_tv_v1` (section 6.6) |
 
 A phone hello must have `role: "phone"`, a non-empty `serverId`, and list 2;
 otherwise the Roku sends `error version_unsupported` and `close
@@ -383,16 +384,136 @@ frames and state fields.
 | `set_playback_speed`, `set_video_gravity`, `set_subtitle_sync_ms`, `set_subtitle_position` | `error command_failed` "Not available on Roku"; Roku's `Video` node has no supported playback rate or scaling (spec section 5.9, assumptions AG-433 and AG-434) |
 | `set_hdr_enabled` | Ignored, as on the other TVs |
 
-A live channel plays on the Live TV page, outside the player. As on tvOS, a
-phone sees the idle state meanwhile. A `stop` without a `sessionId` closes
-the channel and releases its session; every other control gets
-`player_not_ready`. A scheduled channel plays in the player and takes the
-controls above.
+While a TV channel plays, a phone that lists `live_tv_v1` gets the state and
+controls of section 6.6. For any other phone, a scheduled channel appears as
+the library title on air and takes the controls above. A source channel
+reports the idle state; a `stop` without a `sessionId` closes it, and every
+other control gets `player_not_ready`.
 
 `volume_mute_only` in the Roku's hello tells phones that understand it to
 show a mute button instead of a slider, and to leave the phone's volume
 buttons alone. `no_playback_speed` tells them to hide the speed menu. Phones
 that do not know them show both, and the Roku answers as above.
+
+### 6.6 TV channels: `live_tv_v1`
+
+A TV that can play channels and a phone that understands them each list
+`live_tv_v1` in `hello.features`. The protocol version stays 2. Nothing in
+this section is sent to a peer that did not list it. Apple TV, Android TV, and
+the phone apps follow the same contract.
+
+A channel's kind is `scheduled` for one that plays files from the library, and
+`live` for a source channel, from a playlist or a tuner.
+
+**Viewing ID.** A lowercase UUID for one channel on one screen. It stays the
+same across a scheduled channel's programs and is new after every channel
+change, so a late command for an earlier viewing is refused. When a new
+channel is refused and the TV returns to the previous channel, it restores
+that channel's viewing ID.
+
+**`launch_channel`**, from the phone:
+
+```json
+{"type":"launch_channel","v":2,"launchChannel":{"serverId":"srv-1","channelId":"ch-5","requestId":"6f1c1c0e-7a55-4a6e-9d0e-0b6f3a1f2c11"}}
+```
+
+- It needs the same authorization as `launch`, with the handoff before it when
+  the profiles differ (section 7.1).
+- The TV stops what is playing, or changes the channel in place if a channel
+  is already playing.
+- The launch succeeds once a `state` arrives with this `requestId` in
+  `channel.requestId`, `isLoading` false, and no `error`.
+- The launch fails when an `error` frame arrives. `channel_unavailable`: the
+  channel is unknown or hidden for the profile, cannot be played, or Live TV
+  is off. `stream_limit`: no stream is free, whatever the limit.
+  `launch_pending`, `player_not_ready`, and `unauthorized` have the same
+  meaning as for `launch`. The phone ends its pending launch on any of them.
+- The phone also ends its pending launch on `launch_timeout`, or on
+  `handoff_cancel` with any reason for the preceding offer (for example, the
+  viewer pressed Back on the TV or the launch timed out).
+- A failed launch is over. After sending the `error`, the TV stops retrying:
+  for both channel kinds, it returns to the previous channel or closes the
+  channel. Nothing starts later on its own.
+- A `launch_channel` for the channel that is already playing keeps its viewing
+  ID, updates `channel.requestId` to the new `requestId`, and goes live.
+- In `handoff_cancel` with `replace_confirmation_required`,
+  `nowPlaying.contentId` is the channel ID while a channel plays, for both
+  kinds, so a change of program does not ask again.
+- The phone asks before it replaces a title with a channel or a channel with a
+  title, as it does between two titles. It does not ask between two channels.
+
+**State.** While a channel plays, `state` has a `channel`:
+
+```json
+{"channel":{"id":"ch-5","kind":"live","canPause":true,"seekStart":12.0,"livePosition":1812.0,"requestId":"6f1c1c0e-7a55-4a6e-9d0e-0b6f3a1f2c11"}}
+```
+
+| State field | Value |
+| --- | --- |
+| `channel.seekStart`, `channel.livePosition` | Seconds on the same timeline as `currentTime`. Both absent when the channel cannot seek now |
+| `channel.requestId` | The `requestId` from the `launch_channel` that opened this viewing. Absent when the viewer tuned on the TV |
+| `sessionId` | The viewing ID |
+| `contentId` | `scheduled`: the program's library item. `live`: null |
+| `title` | The program's title, or the channel's name when there is none |
+| `subtitle` | The channel's number and name, `5 News` |
+| `duration` | `scheduled`: the title's duration. `live`: `livePosition`, or 0 when absent |
+| `hasNextEpisode`, `supportsPlaybackSpeed` | false |
+
+`channel` stays present while the channel loads, between programs, and during
+an error. A phone treats a state as idle only when `contentId` is empty and
+`channel` is absent. Discovery's `playing` is `1` while either kind plays.
+
+**Commands.**
+
+- `sessionId` is compared with the viewing ID.
+- Supported commands are `play`, `pause`, `play_pause`, `seek`, `stop`, plus
+  track, quality, mute, and volume controls where the player supports them.
+  Anything else returns `command_failed`.
+- `seek` is clamped between `seekStart` and `livePosition`. It does not change
+  play or pause state.
+- `go_live` jumps to the live point and starts playing, even when paused. It
+  also works when `seekStart` is absent.
+- Channel up and down are a `launch_channel` for the neighbor in the phone's
+  lineup.
+
+On Roku, a source channel supports mute and volume (section 6.5), but not
+tracks or quality. A launch completes when the channel shows its first
+picture, or, for a scheduled channel with nothing airing, when the Roku learns
+that. Until then, any failure ends the launch, including failures the Roku
+would retry for a viewer (such as an unresponsive server). After the launch
+completes, and for channels the viewer opens on the Roku, the player retries
+as described in `spec.md` section 5.12.
+
+- A launch stays pending until it succeeds or fails, however long the source
+  takes. In the meantime, a newer `launch_channel` from the same phone
+  replaces its pending one (for example, pressing channel up twice), and the
+  TV changes channels as it does when a viewer surfs. The older request ends
+  without an `error` or `handoff_cancel`, and the phone follows only its
+  newest `requestId`. A launch from another phone, or a `launch` of a title,
+  still gets `launch_pending`.
+- Once the Roku receives `launch_channel`, it owns the launch. If the phone
+  disconnects, the launch continues, including while the Roku is still looking
+  up the channel. The Roku identifies the phone by its device ID across
+  reconnects, so a reconnected phone can send a newer `launch_channel` to
+  replace its opening one without getting `launch_pending`.
+- If the channel is closed or changed on the Roku before it starts, the phone
+  gets `handoff_cancel` with `controller_cancelled` for the preceding offer.
+- Pressing Back on the Roku while a phone's channel is opening cancels only
+  that launch. The previous channel returns under its own viewing ID (or the
+  player closes if nothing was playing before), and a relaunch of the current
+  channel leaves that channel playing. The phone gets `handoff_cancel` with
+  `controller_cancelled` for its latest offer and stays connected; the next
+  Back press goes to the player.
+- When the Roku has to load or seek to reach the live point, launching the
+  channel that is already playing reports `isLoading` until the live picture
+  appears.
+- `go_live` and relaunching the current channel move playback to the live
+  point when it is more than 5 seconds behind.
+- If playback is paused on the Roku before reaching the live point,
+  relaunching the current channel succeeds with `isPlaying` false. Any channel
+  launch still pending after 90 seconds fails.
+- While a channel is loading, or after its program failed to start, `play`,
+  `pause`, `seek`, and other playback commands get `player_not_ready`.
 
 ## 7. Launch
 
@@ -406,18 +527,22 @@ Roku has accepted.
 ### 7.2 What a launch does
 
 An accepted offer from an authorized phone shows its title above the existing
-screen. The same layer covers player replacement, including a change of profile.
-The first playing frame of the incoming player releases the layer. A failure,
-cancellation, Back during startup or 30 seconds without progress clears
-it too. A successful poll renews the timer while the viewer confirms
-the request. The server still decides when the challenge expires.
-Before launch, the layer keeps keys away from the screen it covers. Back,
-an accepted Stop on the outgoing player or an unscoped Stop on an idle
-screen restores focus and revokes readiness. A late launch cannot reopen it.
-Back or Stop sends the phone `handoff_cancel` with `controller_cancelled`.
-The inactivity timer sends `handoff_cancel` with `launch_timeout`.
-After launch, Back belongs to the player. Roku reports the launch, the
-first playing frame and errors immediately to listening phones.
+screen. The same layer covers player replacement, including a change of
+profile. The first playing frame of the incoming player releases the layer. A
+failure, cancellation, Back during startup or 30 seconds without progress
+clears it too. A successful poll renews the timer while the viewer confirms the
+request. The server still decides when the challenge expires. Before launch,
+the layer keeps keys away from the screen it covers. Back, an accepted Stop on
+the outgoing player or an unscoped Stop on an idle screen restores focus and
+revokes readiness. A late launch cannot reopen it. Back or Stop sends the phone
+`handoff_cancel` with `controller_cancelled`. The inactivity timer sends
+`handoff_cancel` with `launch_timeout`. After a title launches, Back belongs to
+the player; while a channel is opening, Back cancels only that launch and
+restores the previous channel under its viewing ID (section 6.6). If the phone
+has already sent a newer offer, an earlier channel starting or failing does not
+dismiss that offer's handoff layer, which stays until its launch arrives or 30
+seconds pass. Roku reports the launch, the first playing frame and errors
+immediately to listening phones.
 
 - `playback` maps onto the player's existing intent: `contentId`; `fileId`
   with `pinsVersion` (the start plays `fileId` either way, and pins it only
@@ -436,18 +561,37 @@ first playing frame and errors immediately to listening phones.
   returns to that screen. On the profile picker, sign-in, or setup, the
   answer is `error player_not_ready`.
 - A launch while one is starting gets `error launch_pending`. A title that
-  fails to start sends `error launch_failed` with the player's message.
-- Replacing what plays: if a title plays under another profile, the
-  handoff that precedes the launch answers `handoff_cancel
-  replace_confirmation_required` with `nowPlaying`, and the phone resends
-  with `replaceConfirmed` and `replacingContentId`. The current player keeps
-  playing until the server approves the handoff (at once for the own
-  profile), then closes, final progress included, before the identity
-  changes. A live channel counts as a title here: `nowPlaying` has its ID,
-  number, and name. Before changing identity, the Roku waits up to 15 s
-  for the server to answer the stop of a TV channel.
+  fails to start gets no `error` frame: the `state` has the player's message in
+  `error`.
+- Replacing what plays: if a title plays under another profile, the handoff
+  that precedes the launch answers `handoff_cancel
+  replace_confirmation_required` with `nowPlaying`, and the phone resends with
+  `replaceConfirmed` and `replacingContentId`. The current player keeps
+  playing until the server approves the handoff (at once for the own profile),
+  then closes, final progress included, before the identity changes. A TV
+  channel counts as a title here, and `nowPlaying.contentId` is its ID. For a
+  phone without `live_tv_v1`, a scheduled channel uses the library title's ID
+  instead. Before changing identity, the Roku waits up to 2 s for the server
+  to answer the stop of what was playing.
 - A deep link that arrives while a handoff title plays closes that player
   first, as Back would, then runs under the Roku's own identity.
+
+### 7.3 Launching a channel
+
+`launch_channel` (section 6.6) goes through the same checks and the same layer.
+
+- The Roku first reads the profile's Live TV capability and the channel.
+  Current playback continues until both requests finish. Pressing Back or Stop
+  during that check cancels the launch, but the phone disconnecting does not. A
+  channel that the profile cannot access, or that the server marks
+  `unplayable`, gets `channel_unavailable` and leaves the screen unchanged. A
+  channel omitted from the profile's lists (`listed: false`) still opens.
+- On the Roku's own profile, a channel opens from any screen the same way a
+  deep link does: the Live TV page opens and starts the channel. Back returns
+  to the Live TV page. If a channel is already playing there, it changes in
+  place.
+- The launch layer clears when `channel.requestId` matches the request, not by
+  title, since the same title can air on two channels.
 
 ## 8. Profile handoff
 
@@ -508,19 +652,37 @@ and `serverEndpoints` are never contacted in this phase.
   and Up Next's catalog reads. Every one of these is on the server's
   `remote_playback` route list. Screens below the player keep the Roku's own
   identity.
+- Both scheduled and source channels play under the borrowed identity in their
+  own player entry: a source channel does not use the Live TV page, which
+  stays on the Roku's own profile. That player keeps the borrowed identity
+  across channel changes, including between scheduled and source channels. The
+  server allows that identity to read capabilities, channels, groups,
+  collections, guide, on-now, and programs; tune a channel; and start, read,
+  heartbeat, and stop a live session. Everything else under `/tv/` returns
+  403, and the Roku ignores it quietly (for example, toggling a favorite in
+  the player reverts).
+- That player saves no state on the Roku: no `tv.last_channel`, no recent
+  channels, and no Live TV page filter. It opens no events connection and
+  polls instead.
 - Requests send `X-Profile-Id` and, for a PIN profile, `X-Profile-Token` from
   the poll answer.
 - It refreshes through the coordinator's single-flight refresh, in its own
   lane. A refused refresh, or reaching `session_expires_at`, stops playback,
   sends `error temporary_session_expired`, and drops the identity.
-- It ends when its player closes for any reason: after the final progress and
-  stop, the Roku calls `POST /api/v2/auth/logout` once, without retrying,
-  and forgets the tokens. While the launch layer is visible, the Roku returns
-  an unused profile on Back, Stop or 30 seconds of inactivity (section 7.2). A second
-  timer returns any remaining unused profile 60 seconds after `handoff_ready`
-  and sends `error launch_timeout`. Sign-out and server changes end the
-  handoff too. On app exit the server's 24-hour cap ends the session. The
-  account owner can also revoke it from the session list.
+- It ends when its player closes for any reason: after final progress and stop
+  (including a source channel's stop), the Roku calls `POST
+  /api/v2/auth/logout` once, without retrying, and forgets the tokens. For a
+  source channel, it waits for the stop response until that request times out
+  before logging out. While the launch layer is visible, the Roku returns an
+  unused profile on Back, Stop or 30 seconds of inactivity (section 7.2). A
+  second timer returns any remaining unused profile 60 seconds after
+  `handoff_ready` and sends `error launch_timeout`. Once `launch_channel`
+  arrives, the 60-second timer does not expire during the channel lookup, and a
+  phone disconnect does not drop the borrowed identity. If the lookup fails,
+  the Roku releases the borrowed identity at once when the phone has left, or
+  returns it to the 60-second timer if the phone is still connected. Sign-out
+  and server changes end the handoff too. On app exit the server's 24-hour cap
+  ends the session. The account owner can also revoke it from the session list.
 - One borrowed identity exists at a time. A handoff for a different profile
   ends the current one first, after replace confirmation.
 - Nothing logs the device code, user code, match code, tokens, or the
@@ -667,11 +829,13 @@ itself, accepted while `plain` is the default.
 | Policy | `source/control/policy.bs` | Peer check, eviction order, command budget, identity reuse, replace consent, launch intent (pure functions) |
 | Sealing | `source/control/sealed.bs` | Key derivation and frame seal and open |
 | Hub | `components/AppSceneControl.bs` | Starts and stops the receiver with the session; state ticks; commands, launch, and section 8's handoff flow; Connect a Phone's status, pairing, and the connected notice |
-| State | `source/control/state.bs` | Builds `state` from the player's snapshot |
+| State | `source/control/state.bs` | Builds `state` from the player's snapshot, including channel state for phones that support `live_tv_v1` |
+| Channels | `components/AppSceneControlChannel.bs` | Handles `launch_channel` and phone controls for TV channels (sections 6.6 and 7.3) |
 | Launch layer | `components/RemoteTransition.xml/.bs` | Presents the incoming title, holds focus through approval and reveals the player after its first frame |
 | Server destinations | `components/AppSceneDevices.bs` | Registers the active profile, receives commands and reports outcomes through ApiTask. See [Server playback destinations](#server-playback-destinations) |
 | Borrowed identity | `source/auth/handoff.bs` (part of the coordinator) | The device-login operations and the second identity lane (section 8.3); `AppScene.apiSend` fences a borrowed player's requests by owner, and the playback worker keeps that identity's jobs live |
-| Player bridge | `components/player/PlayerRemote.bs` | `remoteState()` supplies phone controls. `deviceState()` reports the actual plan, playback attempt and presentation state for transfers. `remoteCommand()` uses the same actions as the Roku remote. |
+| Player bridge | `components/player/PlayerRemote.bs` | `remoteState()` supplies phone controls. `deviceState()` reports the actual plan, playback attempt and presentation state for transfers. `remoteCommand()` uses the same actions as the Roku remote. `PlayerChannelRemote.bs` adds what phones see of a scheduled channel. |
+| Source channels | `components/screens/tv/SurfRemote.bs`, `components/player/source/` | `remoteState()` and `remoteCommand()` for the live player on the Live TV page, plus the standalone live player for a borrowed identity |
 | Screen | `components/screens/connect/` | Connect a Phone and its QR code |
 | QR encoder | `source/util/qr.bs` | Byte-mode encoder and PNG writer |
 | `QrTask` | `components/tasks/QrTask.xml/.bs` | Writes Connect a Phone's QR code to `tmp:/` and deletes the previous one |

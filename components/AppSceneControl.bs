@@ -1,3 +1,4 @@
+import "pkg:/components/AppSceneControlChannel.bs"
 import "pkg:/components/tv/liveGuide.bs"
 import "pkg:/components/tv/streamStop.bs"
 import "pkg:/source/api/client.bs"
@@ -35,7 +36,7 @@ const CONTROL_SESSION_SECONDS = 86400
 const CONTROL_LAUNCH_WAIT_MS = 30000
 
 sub controlInit()
-    m.remote = { task: invalid, taskReady: false, queued: [], origin: "", serverIdentity: "", listening: invalid, controllers: [], ready: {}, issued: invalid, launchAt: invalid, launchContentId: "", launchSeen: false, launchClock: CreateObject("roTimespan"), stateKey: "", starts: 0, playing: false, identityHandle: invalid, handoff: invalid, borrowed: invalid, pairingKey: "", pairingHandle: invalid, starting: false, retiring: [], memoryPaused: false }
+    m.remote = { task: invalid, taskReady: false, queued: [], origin: "", serverIdentity: "", listening: invalid, controllers: [], ready: {}, issued: invalid, launchAt: invalid, launchContentId: "", launchRequest: invalid, channelLaunch: invalid, launchSeen: false, launchClock: CreateObject("roTimespan"), stateKey: "", starts: 0, playing: false, identityHandle: invalid, handoff: invalid, borrowed: invalid, pairingKey: "", pairingHandle: invalid, starting: false, retiring: [], memoryPaused: false }
     m.controlOverlay = m.top.findNode("transition")
     m.transitionWait = m.top.findNode("transitionWait")
     m.transitionWait.observeField("fire", "onTransitionTimeout")
@@ -128,8 +129,7 @@ end sub
 
 sub controlStop(reason as String)
     controlFinishTransition()
-    m.remote.launchAt = invalid
-    m.remote.launchSeen = false
+    controlLaunchOver()
     m.remote.starting = false
     if m.remote.pairingHandle <> invalid
         m.remote.pairingHandle.unobserveField("status")
@@ -277,6 +277,8 @@ sub onControlEvent(event as Object)
         controlApply(data)
     else if kind = "launch"
         controlLaunch(data)
+    else if kind = "launchChannel"
+        controlLaunchChannel(data)
     else if kind = "offer"
         controlOffer(data)
     else if kind = "failed"
@@ -403,7 +405,7 @@ sub controlBeginTransition(id as String, requestId as String, title as String, c
         id: id,
         requestId: requestId,
         title: CreateObject("roRegex", "[[:cntrl:]]+", "").ReplaceAll(Left(title.Trim(), 140), " "),
-        switching: controlPlayer() <> invalid,
+        switching: controlTarget() <> invalid,
         staticView: m.memoryState = invalid or m.memoryState.tier = "low" or CreateObject("roDeviceInfo").IsAudioGuideEnabled(),
         launched: false
     }
@@ -416,10 +418,35 @@ end sub
 sub controlCancelTransition(id as String, requestId = "" as String)
     pending = m.remote.transition
     if pending = invalid or pending.launched or pending.id <> id then return
-    if requestId = "" or requestId = pending.requestId then controlFinishTransition()
+    if requestId <> "" and requestId <> pending.requestId then return
+    launch = m.remote.channelLaunch
+    if launch = invalid
+        controlFinishTransition()
+    else
+        ' From here on it stands for the channel being read alone, whatever its
+        ' phone does next.
+        pending.Append({ id: launch.id, requestId: launch.offerId })
+    end if
 end sub
 
+' The launch under way is over. The layer of an offer that its phone has made
+' since stays: Back is that one's until its launch comes, or the wait for it is
+' over.
+sub controlFinishLaunch(rendered = false as Boolean)
+    if controlNextOffer() then controlDropChannelLaunch() else controlFinishTransition(rendered)
+end sub
+
+' Whether the layer is of an offer whose launch has yet to come, and not of the
+' launch under way.
+function controlNextOffer() as Boolean
+    pending = m.remote.transition
+    if pending = invalid or pending.launched then return false
+    launch = m.remote.channelLaunch
+    return launch = invalid or pending.id <> launch.id or pending.requestId <> launch.offerId
+end function
+
 sub controlFinishTransition(rendered = false as Boolean)
+    controlDropChannelLaunch()
     if m.remote.transition = invalid then return
     m.remote.transition = invalid
     m.transitionWait.control = "stop"
@@ -431,7 +458,7 @@ sub controlFinishTransition(rendered = false as Boolean)
         current = nav.stack.topEntry(m.navStack)
         if current <> invalid and current.id = restore.entry then restore.node.setFocus(true)
     end if
-    if not rendered and m.remote.task <> invalid and controlPlayer() = invalid and m.remote.stateKey <> "idle"
+    if not rendered and m.remote.task <> invalid and controlTarget() = invalid and m.remote.stateKey <> "idle"
         m.remote.stateKey = "idle"
         controlCommand({ kind: "state", body: silocontrol.state.idle() })
     end if
@@ -454,7 +481,14 @@ end sub
 
 function controlHandleKey(key as String, press as Boolean) as Boolean
     if m.remote = invalid or m.remote.transition = invalid or m.remote.transition.launched then return false
-    if press and key = "back" then controlWithdrawTransition()
+    if press and key = "back"
+        ' The channel that opens beneath the layer of its phone's next offer.
+        opens = m.remote.launchRequest <> invalid
+        if opens then controlLaunchOver()
+        controlWithdrawTransition()
+        target = controlTarget()
+        if opens and target <> invalid then target.callFunc("remoteCancel")
+    end if
     return true
 end function
 
@@ -463,6 +497,7 @@ end function
 sub controlWithdrawTransition(timedOut = false as Boolean, notify = true as Boolean)
     pending = m.remote.transition
     if pending = invalid or pending.launched then return
+    controlDropChannelLaunch()
     m.remote.ready.Delete(pending.id)
     if m.remote.issued <> invalid and m.remote.issued.connection = pending.id then m.remote.issued = invalid
     handoff = m.remote.handoff
@@ -520,16 +555,17 @@ end function
 ' Starts the state ticks while an authorized phone listens and a title is
 ' up, sends the state now, and updates the TXT's playing flag.
 sub controlRefresh()
-    if m.remote.task = invalid then return
+    ' Also with the receiver stopped: a player it opened goes on without it.
     controlFollowBorrowed()
+    if m.remote.task = invalid then return
     controlHoldTransition()
-    player = controlPlayer()
-    playing = player <> invalid
+    playing = controlTarget() <> invalid
     if playing <> m.remote.playing
         m.remote.playing = playing
         controlCommand({ kind: "update", config: controlConfig(), txt: controlTxt() })
     end if
-    listening = false
+    ' A launch goes on without its phone, and its layer with it.
+    listening = m.remote.launchRequest <> invalid
     for each controller in m.remote.controllers
         if util.isTrue(controller.authorized) then listening = true
     end for
@@ -552,60 +588,74 @@ end sub
 ' Sends the state when it changed, or while a title plays. ControlTask
 ' encodes it, keeping JSON off the render thread.
 sub controlSendState()
-    player = controlPlayer()
-    if player = invalid
+    target = controlTarget()
+    channelBody = invalid
+    if target = invalid
         ' A profile change can close the outgoing player before launch.
         ' Keep the previous state until the launch identifies its replacement.
         if m.remote.transition <> invalid and not m.remote.transition.launched and m.remote.transition.switching then return
         ' The launched title's player closed before it finished loading.
+        controlChannelGone(invalid)
         if m.remote.launchSeen
             m.remote.launchAt = invalid
-            controlFinishTransition()
+            controlFinishLaunch()
         end if
         m.remote.launchSeen = false
         key = "idle"
         body = silocontrol.state.idle()
-        if controlLaunchPending()
+        pending = controlLaunchPending()
+        if pending and m.remote.launchRequest <> invalid
+            key = "loading:" + m.remote.launchRequest.requestId
+            channelBody = controlOpeningChannel()
+        else if pending and m.remote.launchContentId <> ""
             key = "loading:" + m.remote.launchContentId
             body = silocontrol.state.loading(m.remote.launchContentId)
         end if
         if key = m.remote.stateKey then return
         m.remote.stateKey = key
     else
-        snapshot = player.callFunc("remoteState")
-        if util.isObject(snapshot)
-            if util.isNumber(m.remote.launchAt) and util.text(snapshot.contentId) = m.remote.launchContentId then m.remote.launchSeen = true
+        snapshot = target.callFunc("remoteState")
+        if util.isObject(snapshot) and not controlChannelRefused(snapshot)
+            controlChannelGone(snapshot)
+            if (m.remote.launchRequest <> invalid or util.isNumber(m.remote.launchAt)) and controlIsLaunched(snapshot) then m.remote.launchSeen = true
             if m.remote.launchSeen
                 pending = m.remote.transition
-                if not util.isTrue(snapshot.isLoading)
-                    m.remote.launchAt = invalid
-                    m.remote.launchSeen = false
-                    controlFinishTransition(util.text(snapshot.error) = "")
+                shown = snapshot
+                if util.isObject(snapshot.view) then shown = snapshot.view
+                if not util.isTrue(shown.isLoading)
+                    controlLaunchOver()
+                    controlFinishLaunch(util.text(shown.error) = "")
                 else if pending <> invalid
                     if pending.title = "" and snapshot.title <> "Loading" and util.text(snapshot.title) <> ""
                         pending.title = snapshot.title
                         m.controlOverlay.callFunc("present", pending)
                     end if
-                    if pending.title <> "" then snapshot.title = pending.title
+                    ' A channel's player names it itself.
+                    if pending.title <> "" and m.remote.launchRequest = invalid then snapshot.title = pending.title
                 end if
             end if
         end if
-        body = silocontrol.state.build(snapshot)
+        bodies = controlBodies(snapshot, controlPlaysSource(target))
+        body = bodies.body
+        channelBody = bodies.channelBody
         m.remote.stateKey = ""
     end if
-    controlCommand({ kind: "state", body: body })
+    controlCommand({ kind: "state", body: body, channelBody: channelBody })
 end sub
 
 ' ---- Commands (section 6.5)
 
 sub controlApply(data as Object)
     command = data.payload
-    player = controlPlayer()
+    player = controlTarget()
+    ' Such a phone names a channel by its viewing, others by the session.
+    command.viewing = controlKnowsChannels(data.controller)
+    if player <> invalid and controlPlaysSource(player) and not command.viewing then player = invalid
     outcome = invalid
     if player <> invalid then outcome = player.callFunc("remoteCommand", command)
     if player = invalid and command.name = "stop" and util.text(command.sessionId) = ""
-        ' A live channel has no session or state on the phone, as on tvOS:
-        ' Stop is all a phone can do with it.
+        ' A source channel has no session or state on a phone that does not
+        ' know channels: Stop is all that one can do with it.
         controlStopPlayer()
         outcome = { ok: true, code: "" }
     end if
@@ -673,7 +723,7 @@ sub controlOffer(data as Object)
     end if
     ' A newer offer supersedes a handoff awaiting approval, however it is
     ' answered (section 8.2).
-    if controlLaunchPending()
+    if controlLaunchPending() and not controlSurfs(data, offer.profileId)
         controlCancel(id, requestId, "launch_pending", "A title is already starting on this Roku.")
         return
     end if
@@ -729,6 +779,14 @@ function controlConsentNeeded(data as Object) as Dynamic
     end if
     if player <> invalid
         snapshot = player.callFunc("remoteState")
+        if not util.isObject(snapshot) then return invalid
+        ' The channel, not the program on it, which can change before the phone
+        ' has answered. A phone that does not know channels sees the library
+        ' title, and confirms that.
+        if util.isObject(snapshot.channel) and (controlKnowsChannels(data.controller) or util.text(snapshot.contentId) = "")
+            snapshot.contentId = snapshot.channel.id
+            if util.isObject(snapshot.view) then snapshot.title = snapshot.view.title
+        end if
     else
         channel = guide.callFunc("surfChannel")
         snapshot = { contentId: channel.id, title: tv.player.channelLabel(channel) }
@@ -758,6 +816,7 @@ sub controlReady(data as Object, key as String, profileId as String, sessionExpi
     ' Readiness is this controller's alone (tvOS completeHandoff).
     m.remote.ready = {}
     m.remote.ready[id] = key
+    m.remote.offered = { id: id, requestId: data.payload.requestId }
     controlTransitionProgress(id, data.payload.requestId)
     controlSend(id, silocontrol.protocol.handoffReady(data.payload.requestId, data.payload.serverId, profileId, sessionExpiresAt, reused, token), true)
 end sub
@@ -920,6 +979,8 @@ end function
             return
         end if
         controlTransitionProgress(pending.controllerId, pending.requestId)
+        ' The phone may open a channel next, which waits for the stop.
+        deepLinkAwaitStop()
         controlStopPlayer()
         now = tv.time.wallMs()
         ' One wait for all of it: a start that is answered meanwhile brings a
@@ -1006,6 +1067,11 @@ end function
     sub onControlLaunchTimeout()
         borrowed = m.remote.borrowed
         if borrowed = invalid or borrowed.launched then return
+        if m.remote.channelLaunch <> invalid
+            ' The launch came, and its channel is still being read.
+            m.controlLaunchTimer.control = "start"
+            return
+        end if
         ' Only a phone still ready under the borrowed identity hears it; a
         ' newer offer's readiness stays.
         key = controlBorrowedKey()
@@ -1017,6 +1083,17 @@ end function
         for each id in expiring
             controlSend(id, silocontrol.protocol.error("launch_timeout", "No content was launched, so the phone's profile was handed back."))
         end for
+    end sub
+
+    ' A launch failed before anything opened for it. An identity that no phone is
+    ' ready under any more, as its own has left, goes back at once.
+    sub controlReturnUnused()
+        if m.remote.borrowed = invalid or m.remote.borrowed.launched then return
+        key = controlBorrowedKey()
+        for each id in m.remote.ready
+            if m.remote.ready[id] = key then return
+        end for
+        controlEndBorrowed()
     end sub
 
     ' Ends the borrowed identity: the coordinator logs it out once its
@@ -1045,6 +1122,7 @@ end function
         if not present and borrowed.seen
             if view <> invalid and view.borrowedReason = "expired" then controlBroadcast(silocontrol.protocol.error("temporary_session_expired", "The phone profile session expired."))
             m.remote.borrowed = invalid
+            controlForgetLaunch()
             controlStopPlayer()
             return
         end if
@@ -1061,6 +1139,9 @@ end function
     end function
 #else
     sub controlFollowBorrowed()
+    end sub
+
+    sub controlReturnUnused()
     end sub
 
     sub controlDropHandoff()
@@ -1099,42 +1180,51 @@ end function
 
 ' ---- Launch (section 7)
 
-sub controlLaunch(data as Object)
+' What every launch needs (sections 7.1 and 7.2). False once the phone was told
+' what is missing. replaces: the launch may take the place of one under way.
+function controlMayLaunch(data as Object, serverId as Dynamic, replaces = false as Boolean) as Boolean
     id = data.id
-    launch = data.payload
-    controller = data.controller
     key = m.remote.ready[id]
-    borrowedKey = controlBorrowedKey()
-    playsBorrowed = key <> invalid and key <> "" and key = borrowedKey
-    if key = invalid or (key <> controlOwnKey() and not playsBorrowed)
+    if key = invalid or key = "" or (key <> controlOwnKey() and key <> controlBorrowedKey())
         controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("handoff_required", "Prepare the phone profile before playing."))
-        return
+        return false
     end if
     ' A phone on another address of the Roku's deployment names its own
     ' server; its hello's identity matched (section 6.2).
     peerIdentity = ""
-    if util.isString(launch.serverId) and launch.serverId <> "" then peerIdentity = util.text(controller.serverIdentity)
-    if not silocontrol.protocol.serverMatches(launch.serverId, peerIdentity, m.remote.origin, m.remote.serverIdentity)
+    if util.isString(serverId) and serverId <> "" then peerIdentity = util.text(data.controller.serverIdentity)
+    if not silocontrol.protocol.serverMatches(serverId, peerIdentity, m.remote.origin, m.remote.serverIdentity)
         controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("server_mismatch", "This Roku is connected to a different Silo server."))
-        return
+        return false
     end if
     if m.navShell.phase <> nav.phase.MAIN
         controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("player_not_ready", "The Roku player is not ready yet."))
-        return
+        return false
     end if
-    if controlLaunchPending()
+    if controlLaunchPending() and not replaces
+        ' The layer of an offer that came while this phone's channel opens.
+        controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("launch_pending", "A title is already starting on this Roku."))
-        return
+        return false
     end if
     ' A Watch Party plays the room's title (docs/watch-party.md section 9).
     if watchPartyActive()
         controlCancelTransition(id)
         controlSend(id, silocontrol.protocol.error("command_failed", i18n.text("watchParty.player.notAllowed")))
-        return
+        return false
     end if
+    return true
+end function
+
+sub controlLaunch(data as Object)
+    id = data.id
+    launch = data.payload
+    controller = data.controller
+    if not controlMayLaunch(data, launch.serverId) then return
+    playsBorrowed = m.remote.ready[id] = controlBorrowedKey()
     wanted = silocontrol.policy.launchIntent(launch.playback)
     log.info("silocontrol", "launch", { startPositionRule: wanted.startPositionRule, tracks: wanted.tracks <> invalid, borrowed: playsBorrowed })
     if m.remote.transition = invalid or m.remote.transition.id <> id then controlBeginTransition(id, "", "")
@@ -1146,6 +1236,7 @@ sub controlLaunch(data as Object)
     end if
     m.remote.launchAt = controlClockMs()
     m.remote.launchContentId = wanted.contentId
+    m.remote.launchRequest = invalid
     m.remote.launchSeen = false
     body = silocontrol.state.loading(wanted.contentId)
     if m.remote.transition <> invalid and m.remote.transition.title <> "" then body.title = m.remote.transition.title
@@ -1173,6 +1264,9 @@ end sub
 
 function controlLaunchPending() as Boolean
     if m.devices <> invalid and m.devices.active <> invalid and util.contains(["starting", "clearing", "failing"], m.devices.active.stage) then return true
+    ' A source can take longer to start than a title. A channel's launch ends
+    ' when it comes on, is refused or goes away.
+    if m.remote.channelLaunch <> invalid or m.remote.launchRequest <> invalid then return true
     at = m.remote.launchAt
     if not util.isNumber(at) then return false
     if m.remote.launchClock.TotalMilliseconds() - at > CONTROL_LAUNCH_WAIT_MS

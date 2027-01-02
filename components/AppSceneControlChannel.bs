@@ -1,0 +1,307 @@
+import "pkg:/components/tv/liveGuide.bs"
+import "pkg:/source/api/client.bs"
+import "pkg:/source/api/request.bs"
+import "pkg:/source/control/protocol.bs"
+import "pkg:/source/control/state.bs"
+import "pkg:/source/nav/phase.bs"
+import "pkg:/source/nav/player.bs"
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/nav/stack.bs"
+import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/map.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/ui.bs"
+import "pkg:/source/tv/viewing.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/log.bs"
+import "pkg:/source/util/values.bs"
+
+' TV channels for phones (docs/silocontrol.md section 6.6), part of the hub in
+' AppSceneControl.bs: what of them a phone controls, and a phone's
+' launch_channel. A scheduled channel plays in the player; a source channel on
+' the Live TV page, or for a phone's borrowed identity in a player of its own.
+'
+' A launch is the Roku's from its launch_channel on: it goes on when its phone
+' leaves. deviceId is that phone on any connection, id the one it asked on.
+'
+' m.remote.channelLaunch is a launch whose channel is still being read, before
+' anything that plays is touched: { id, deviceId, requestId, offerId
+' (of the offer before it), channelId, identity, borrowed, controllerName, key,
+' asked, gate, station }, the last two its requests' handles.
+' m.remote.launchRequest is the one that was opened, until its channel plays, is
+' refused or goes away: { id, deviceId, requestId, offerId, borrowed, channel,
+' opening }.
+
+' What a phone controls: the player, or the channel on the Live TV page.
+' Invalid while neither is open.
+function controlTarget() as Dynamic
+    player = controlPlayer()
+    if player <> invalid then return player
+    return liveGuide()
+end function
+
+' Whether target plays a source channel, which phones that do not know
+' channels see as nothing playing.
+function controlPlaysSource(target as Object) as Boolean
+    return target.entry.route = nav.route.LIVE_TV or tv.player.isSource(target.entry.params)
+end function
+
+function controlKnowsChannels(controller as Dynamic) as Boolean
+    return util.isObject(controller) and util.contains(controller.features, silocontrol.protocol.LIVE_TV)
+end function
+
+' The Live TV page started, showed, refused or stopped a channel.
+sub onControlChannel(event as Object)
+    if m.remote.task = invalid then return
+    top = nav.stack.topEntry(m.navStack)
+    if top = invalid or not event.getRoSGNode().isSameNode(m.navScreens[top.id]) then return
+    controlRefresh()
+end sub
+
+' { body, channelBody } for the state frame: what phones that do not know
+' channels get, and what the others do, invalid while no channel plays.
+function controlBodies(snapshot as Dynamic, playsSource as Boolean) as Object
+    if not util.isObject(snapshot) then return { body: silocontrol.state.idle(), channelBody: invalid }
+    channelBody = invalid
+    if util.isObject(snapshot.channel) then channelBody = silocontrol.state.channel(snapshot)
+    if playsSource then return { body: silocontrol.state.idle(), channelBody: channelBody }
+    return { body: silocontrol.state.build(snapshot), channelBody: channelBody }
+end function
+
+' The channel a launch is opening, before its player reports.
+function controlOpeningChannel() as Object
+    channel = m.remote.launchRequest.channel
+    kind = "scheduled"
+    if util.isTrue(channel.live) then kind = "live"
+    return silocontrol.state.channel({ channel: { id: channel.id, kind: kind, canPause: false, requestId: channel.viewing.requestId }, sessionId: channel.viewing.id, title: channel.name, subtitle: tv.player.displayName(channel), isLoading: true })
+end function
+
+' ---- launch_channel
+
+sub controlLaunchChannel(data as Object)
+    wanted = data.payload
+    id = data.id
+    replaces = controlOpensFor(data)
+    if not controlMayLaunch(data, wanted.serverId, replaces) then return
+    if replaces
+        ' Channel up pressed twice: the phone follows its newest request alone.
+        controlDropChannelLaunch()
+        m.remote.launchRequest = invalid
+        if m.remote.transition <> invalid and m.remote.transition.launched then controlBeginTransition(id, controlOfferOf(id), "")
+    end if
+    identity = sessionIdentity()
+    borrowed = m.remote.ready[id] = controlBorrowedKey()
+    if borrowed then identity = m.remote.borrowed.identity
+    log.info("silocontrol", "channel launch", { borrowed: borrowed })
+    if m.remote.transition = invalid or m.remote.transition.id <> id then controlBeginTransition(id, controlOfferOf(id), "")
+    if m.remote.transition <> invalid then controlTransitionProgress(id, m.remote.transition.requestId)
+    launch = { id: id, deviceId: util.text(data.controller.deviceId), requestId: wanted.requestId, offerId: controlOfferOf(id), channelId: wanted.channelId, identity: identity, borrowed: borrowed, controllerName: util.text(data.controller.deviceName), key: tv.ui.identityKey(identity), asked: tv.ui.ask() }
+    m.remote.channelLaunch = launch
+    m.remote.launchAt = controlClockMs()
+    m.remote.launchContentId = ""
+    m.remote.launchRequest = invalid
+    m.remote.launchSeen = false
+    launch.gate = controlReadChannel(tv.api.capabilities(), identity)
+    launch.station = controlReadChannel(tv.api.station(wanted.channelId), identity)
+end sub
+
+function controlReadChannel(request as Object, identity as Object) as Object
+    handle = api.newHandle(CONTROL_OWNER)
+    handle.observeField("status", "onControlChannelRead")
+    request.fence = identity
+    apiSend(request, handle)
+    return handle
+end function
+
+' The channel's launch under way, or invalid.
+function controlChannelLaunch() as Dynamic
+    if m.remote.channelLaunch <> invalid then return m.remote.channelLaunch
+    return m.remote.launchRequest
+end function
+
+' Whether the launch under way is a channel's, by the phone that data is from,
+' on this connection or an earlier one. A newer one by it replaces that as for a
+' viewer who surfs.
+function controlOpensFor(data as Object) as Boolean
+    if m.devices <> invalid and m.devices.active <> invalid then return false
+    launch = controlChannelLaunch()
+    if launch = invalid then return false
+    return launch.id = data.id or (launch.deviceId <> "" and launch.deviceId = util.text(data.controller.deviceId))
+end function
+
+' Whether an offer comes from that phone, for the profile it already opens the
+' channel under. What it launches then decides.
+function controlSurfs(data as Object, profileId as String) as Boolean
+    if not controlOpensFor(data) then return false
+    if controlChannelLaunch().borrowed then return controlBorrowedKey() = "borrowed:" + profileId
+    return controlOwnKey() = "own:" + profileId
+end function
+
+' The offer that made phone id ready, which a cancel names; "" when another
+' phone has been since.
+function controlOfferOf(id as String) as String
+    offered = m.remote.offered
+    if offered = invalid or offered.id <> id then return ""
+    return offered.requestId
+end function
+
+' The borrowed identity expired, and its phone was told: a launch under it is
+' over without another word.
+sub controlForgetLaunch()
+    launch = controlChannelLaunch()
+    if launch = invalid or not launch.borrowed then return
+    controlLaunchOver()
+    controlFinishTransition()
+end sub
+
+' Nothing is being launched any more, or its title or channel has come.
+sub controlLaunchOver()
+    m.remote.launchRequest = invalid
+    m.remote.launchAt = invalid
+    m.remote.launchSeen = false
+end sub
+
+' The launch ends before its channel opened.
+sub controlDropChannelLaunch()
+    launch = m.remote.channelLaunch
+    if launch = invalid then return
+    m.remote.channelLaunch = invalid
+    m.remote.launchAt = invalid
+    for each handle in [launch.gate, launch.station]
+        if handle <> invalid
+            handle.unobserveField("status")
+            if handle.status = "" then apiCancel(handle.requestId)
+        end if
+    end for
+end sub
+
+sub onControlChannelRead(event as Object)
+    launch = m.remote.channelLaunch
+    node = event.getRoSGNode()
+    if launch = invalid or launch.gate = invalid or launch.station = invalid then return
+    if not node.isSameNode(launch.gate) and not node.isSameNode(launch.station) then return
+    if launch.gate.status = "" or launch.station.status = "" then return
+    ' An answer the server refused the borrowed identity says nothing of Live
+    ' TV, and neither does one that did not come: what was known stands.
+    tv.ui.remember(launch.key, api.resultOf(launch.gate), launch.asked, true)
+    station = invalid
+    read = api.resultOf(launch.station)
+    if read.ok then station = tv.map.station(read.body, launch.channelId)
+    gate = tv.ui.storedGate(launch.key)
+    offered = gate <> invalid and util.isTrue(gate.available) and station <> invalid
+    ' One the lists leave out may be opened, as by a deep link. One that the
+    ' server says cannot play would only end what plays now.
+    if offered and (util.isTrue(station.unplayable) or (station.live and not util.isTrue(gate.live))) then offered = false
+    if not offered
+        log.info("silocontrol", "channel refused", { status: read.status, known: gate <> invalid })
+        controlRefuseChannel(launch.id, "channel_unavailable")
+        return
+    end if
+    if m.navShell.phase <> nav.phase.MAIN or not controlLaunchStands(launch)
+        controlFinishLaunch()
+        controlReturnUnused()
+        controlSend(launch.id, silocontrol.protocol.error("player_not_ready", "The Roku player is not ready yet."))
+        return
+    end if
+    station = tv.viewing.on(station, tv.viewing.create(launch.requestId))
+    controlOpenChannel(launch, station)
+end sub
+
+' Whether the identity a launch was made under is still the one it would play
+' as.
+function controlLaunchStands(launch as Object) as Boolean
+    if launch.borrowed then return m.remote.borrowed <> invalid and tv.ui.identityKey(m.remote.borrowed.identity) = launch.key
+    return tv.ui.identityKey(sessionIdentity()) = launch.key
+end function
+
+' code is channel_unavailable or stream_limit. The phone stops waiting.
+sub controlRefuseChannel(id as String, code as String)
+    message = "This channel is not available."
+    if code = "stream_limit" then message = "Too many streams are playing right now."
+    controlLaunchOver()
+    controlFinishLaunch()
+    controlReturnUnused()
+    controlSend(id, silocontrol.protocol.error(code, message))
+end sub
+
+' Changes the channel in place when one plays under the same identity. Else the
+' Roku's own opens the Live TV page with it, from any screen, as a deep link
+' does, and a phone's a player of its own.
+sub controlOpenChannel(launch as Object, channel as Object)
+    if m.remote.transition <> invalid and not controlNextOffer()
+        m.remote.transition.launched = true
+        if m.remote.transition.title = "" then m.remote.transition.title = channel.name
+        m.controlOverlay.callFunc("present", m.remote.transition)
+        m.transitionWait.control = "stop"
+        m.transitionWait.control = "start"
+    end if
+    m.remote.channelLaunch = invalid
+    m.remote.launchAt = controlClockMs()
+    m.remote.launchSeen = false
+    ' opening: the page or player it opens in may still have to be built.
+    m.remote.launchRequest = { id: launch.id, deviceId: launch.deviceId, requestId: launch.requestId, offerId: launch.offerId, borrowed: launch.borrowed, channel: channel, opening: true }
+    if launch.borrowed
+        m.remote.borrowed.launched = true
+        m.controlLaunchTimer.control = "stop"
+    end if
+    deepLinkClose()
+    top = nav.stack.topEntry(m.navStack)
+    over = top <> invalid and top.route = nav.route.PLAYER
+    taken = false
+    playing = invalid
+    if over and tv.player.channelOf(top.params) <> invalid and (nav.player.identityOf(top.params) <> invalid) = launch.borrowed then playing = m.navScreens[top.id]
+    if not launch.borrowed and not over then playing = liveGuide()
+    if playing <> invalid then taken = util.isTrue(playing.callFunc("remoteTune", channel))
+    if not taken
+        if not launch.borrowed
+            deepLinkStation({ station: channel, replace: over or (top <> invalid and top.route = nav.route.LIVE_TV) })
+        else
+            params = tv.player.paramsAfter(channel, { identity: launch.identity, profileName: m.remote.borrowed.profileName, controller: launch.controllerName })
+            deepLinkAwaitStop()
+            if over then navReplace(nav.route.PLAYER, params) else navPush(nav.route.PLAYER, params)
+        end if
+    end if
+    if m.remote.launchRequest <> invalid then m.remote.launchRequest.opening = false
+    controlRefresh()
+end sub
+
+' The opened launch's viewing went away before it came on: someone closed it or
+' changed the channel on the Roku, and the phone hears what it hears for Back
+' before that. snapshot is what plays now, invalid for nothing. Until the
+' viewing was seen, the player before may still be on its way out.
+sub controlChannelGone(snapshot as Dynamic)
+    request = m.remote.launchRequest
+    if request = invalid or request.opening then return
+    if snapshot <> invalid and (not m.remote.launchSeen or controlIsLaunched(snapshot)) then return
+    controlLaunchCancelled()
+end sub
+
+' Back ended the launch that its player opens (remoteCancel).
+sub onControlCancelled(event as Object)
+    request = m.remote.launchRequest
+    if request <> invalid and request.requestId = event.getData() then controlLaunchCancelled()
+end sub
+
+sub controlLaunchCancelled()
+    request = m.remote.launchRequest
+    controlLaunchOver()
+    controlFinishLaunch()
+    controlSend(request.id, silocontrol.protocol.handoffCancel(request.offerId, "controller_cancelled", i18n.text("overlays.cancelled")), true)
+end sub
+
+' The opened launch against what its player reports: it is over once the player
+' says why its channel did not come. True then.
+function controlChannelRefused(snapshot as Object) as Boolean
+    request = m.remote.launchRequest
+    if request = invalid or not util.isObject(snapshot.refusal) or snapshot.refusal.requestId <> request.requestId then return false
+    controlRefuseChannel(request.id, snapshot.refusal.code)
+    return true
+end function
+
+' Whether snapshot is of what a launch opened: its title, or for a channel its
+' request, since a title can be on two channels.
+function controlIsLaunched(snapshot as Object) as Boolean
+    request = m.remote.launchRequest
+    if request <> invalid then return util.isObject(snapshot.channel) and snapshot.channel.requestId = request.requestId
+    return m.remote.launchContentId <> "" and util.text(snapshot.contentId) = m.remote.launchContentId
+end function

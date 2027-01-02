@@ -1,0 +1,262 @@
+import "pkg:/source/tv/live.bs"
+import "pkg:/source/tv/player.bs"
+import "pkg:/source/tv/viewing.bs"
+import "pkg:/source/util/i18n.bs"
+import "pkg:/source/util/values.bs"
+
+' The live player as a phone sees it (docs/silocontrol.md section 6.6): the
+' guide's part of what PlayerRemote.bs is to the film player. AppScene calls
+' remoteState() for each state frame, remoteCommand() for each command, and
+' remoteTune() to change the channel in place. A command takes the path of the
+' viewer's own key.
+'
+' m.remoteRefusal: why the last channel a phone asked for did not come
+' (tv.viewing.refusal), until the next one is asked for.
+sub surfRemoteInit()
+    m.remoteRefusal = invalid
+end sub
+
+sub surfAnnounce()
+    m.top.remotePresentation = true
+end sub
+
+' why is a tv.live message.
+function surfRefusal(why as Object) as Dynamic
+    return tv.viewing.refusal(m.stream.channel.viewing, why.kind = tv.live.KIND_LIMIT)
+end function
+
+' Whether a phone waits for the channel on screen: until its picture, or until
+' the next one when the launch loads a channel that plays again.
+function surfLaunching() as Boolean
+    return tv.viewing.isLaunch(m.stream.channel.viewing)
+end function
+
+' The channel that a phone's launch of a scheduled one goes back to when it
+' fails, invalid for none. One launch over another that has not come on goes back
+' to what was on before both.
+function surfBack() as Dynamic
+    s = m.stream
+    if surfLaunching()
+        if s.held <> invalid then return tv.player.handed(s.held.channel)
+        return s.before
+    end if
+    if s.failed then return invalid
+    return tv.viewing.on(tv.player.handed(s.channel), tv.viewing.kept(s.channel.viewing))
+end function
+
+' That launch failed for why: the channel before comes back, or the player
+' closes.
+sub surfLaunchOver(why as Object, now as Double)
+    if goBack(why, now) then return
+    m.remoteRefusal = surfRefusal(why)
+    ' Not settled: a state that names the request and loads nothing would tell
+    ' the phone that its channel came on.
+    surfAnnounce()
+    notice(i18n.text(why.title))
+    surfClose()
+end sub
+
+' TV channels are off for the profile, and the player closes: a phone that waits
+' for its channel hears why first.
+sub surfTurnedOff()
+    if m.stream = invalid or not surfLaunching() then return
+    m.remoteRefusal = tv.viewing.refusal(m.stream.channel.viewing, false)
+    surfAnnounce()
+end sub
+
+' What a phone sees, as silocontrol.state.channel's snapshot; invalid while no
+' channel is open.
+function remoteState() as Dynamic
+    s = m.stream
+    if s = invalid then return invalid
+    name = tv.player.displayName(s.channel)
+    title = s.program
+    if title = "" or s.unlisted then title = util.text(s.channel.name)
+    channel = { id: s.channel.id, kind: "live", canPause: not s.failed, requestId: s.channel.viewing.requestId }
+    snapshot = {
+        channel: channel,
+        sessionId: s.channel.viewing.id,
+        title: title,
+        subtitle: name,
+        currentTime: 0,
+        duration: 0,
+        isPlaying: s.playing and not s.paused,
+        isLoading: surfLoads(),
+        isBuffering: not surfLoads() and not s.failed and not s.asleep and not s.playing,
+        isMuted: m.liveVideo.mute,
+        refusal: m.remoteRefusal
+    }
+    if s.failed then snapshot.error = i18n.text(s.message.title)
+    rewind = surfSpan()
+    if rewind <> invalid
+        channel.seekStart = rewind.first
+        channel.livePosition = rewind.last
+        snapshot.currentTime = rewind.place
+        snapshot.duration = rewind.last
+    end if
+    return snapshot
+end function
+
+' Whether the channel has yet to come on, when no command has anything to act on.
+function surfLoads() as Boolean
+    s = m.stream
+    return not s.failed and not s.asleep and (not s.seen or surfLaunching())
+end function
+
+' liveRewind while the channel can seek now, or invalid. Without a playlist it
+' gives the last one's numbers, which say nothing of the next.
+function surfSpan() as Dynamic
+    if not m.stream.loaded or m.liveVideo.duration <= 0 then return invalid
+    rewind = liveRewind()
+    if rewind = invalid or rewind.last = invalid or rewind.last <= rewind.first then return invalid
+    return rewind
+end function
+
+function remoteCommand(command as Object) as Object
+    s = m.stream
+    if s = invalid then return surfRefused("player_not_ready", "The Roku player is not ready yet.")
+    session = util.text(command.sessionId)
+    if session <> "" and session <> s.channel.viewing.id then return surfRefused("command_failed", "Playback has changed.")
+    name = util.text(command.name)
+    if name = "stop"
+        surfClose()
+        return surfDone()
+    end if
+    if name = "set_muted"
+        m.liveVideo.mute = util.isTrue(command.enabled)
+        return surfDone()
+    end if
+    if name = "set_volume"
+        ' Roku apps cannot set a level: 0 mutes, anything above unmutes.
+        if util.isNumber(command.volume) then m.liveVideo.mute = command.volume <= 0
+        return surfDone()
+    end if
+    if not util.contains(["play", "pause", "play_pause", "seek", "go_live"], name) then return surfRefused("command_failed", "Not available on Roku.")
+    if s.failed or surfLoads() then return surfRefused("player_not_ready", "The Roku player is not ready yet.")
+    if name = "seek"
+        if not util.isNumber(command.seconds) then return surfRefused("command_failed", "No position to seek to.")
+        if not surfSeek(command.seconds) then return surfRefused("command_failed", "Seeking is not available right now.")
+    else if name = "go_live"
+        surfGoLive()
+    else
+        stopped = s.paused or s.asleep
+        if name = "play_pause" or stopped = (name = "play") then livePause()
+    end if
+    ' A Watch Party's prompt, a handoff or a refusal can have closed it.
+    if m.stream <> invalid
+        m.stream.hideAt = tv.time.wallMs() + SHOWN_MS
+        showLiveHud()
+    end if
+    return surfDone()
+end function
+
+' To the live point and playing, from a pause too. At live already, or on the
+' way there, nothing is loaded again.
+sub surfGoLive()
+    s = m.stream
+    endPick()
+    s.seek = invalid
+    ' A reload on its way to the oldest moment goes to live instead.
+    s.earliest = false
+    if s.paused or s.asleep or s.behind or not (s.playing or s.moving) or surfLag() > tv.player.AT_LIVE_SECONDS then goLive()
+end sub
+
+' How far the picture is behind the place the channel is played live at, in
+' seconds; 0 while that is not known.
+function surfLag() as Dynamic
+    if not m.stream.loaded or not m.stream.shift or m.liveVideo.duration <= 0 then return 0
+    distance = liveDistance()
+    if distance = invalid then return 0
+    return m.liveVideo.duration + liveAhead() - distance - m.liveVideo.position
+end function
+
+' To a place of the span a phone was given. False while there is none.
+function surfSeek(seconds as Dynamic) as Boolean
+    s = m.stream
+    rewind = surfSpan()
+    if rewind = invalid then return false
+    target = seconds
+    if target < rewind.first then target = rewind.first
+    endPick()
+    m.seekTimer.control = "stop"
+    s.seek = invalid
+    ' Past the last place Roku knows is live, which loads the channel again. In
+    ' a pause it stops at that place (liveSkip).
+    limits = seekLimits()
+    if not s.paused and (target >= rewind.last - 1 or target > limits.last)
+        surfGoLive()
+        return true
+    end if
+    if target > limits.last then target = limits.last
+    endStall()
+    s.seek = { target: target, first: limits.first, last: rewind.last, toLive: false, sent: false }
+    sendLiveSeek()
+    ' A key held until it got lost takes the seek back.
+    return s.seek <> invalid
+end function
+
+' A phone's launch of channel, which carries its viewing, in the player that is
+' open. The same channel goes on under the new request, at live. Gives whether it
+' was taken.
+function remoteTune(channel as Object) as Boolean
+    s = m.stream
+    if s = invalid or m.covered then return false
+    m.remoteRefusal = invalid
+    dropSheet()
+    closeStationPanel()
+    closeLiveMenu()
+    if m.drawer <> invalid
+        m.drawer.callFunc("closeDrawer")
+        removeLiveDrawer()
+    end if
+    cancelStep()
+    if channel.id = s.channel.id and not s.failed
+        if s.seen or s.asleep then surfGoLive()
+        ' Loaded again for it, the channel has to come on once more.
+        s.channel.viewing = { id: s.channel.viewing.id, requestId: channel.viewing.requestId, settled: s.seen and s.playing }
+        m.hud.setFocus(true)
+        showLiveHud()
+        surfAnnounce()
+    else
+        hideLiveControls()
+        watchChannel(channel)
+    end if
+    return true
+end function
+
+' Back while a phone's channel opens (TvGuideScreen.xml): the launch ends, and
+' what it took the place of plays again. Without that the player closes.
+function remoteCancel() as Boolean
+    s = m.stream
+    if s = invalid or not surfLaunching() then return false
+    m.remoteRefusal = invalid
+    m.top.remoteCancelled = s.channel.viewing.requestId
+    if s.seen
+        ' It only went to live for the launch, and plays on.
+        s.channel.viewing = tv.viewing.kept(s.channel.viewing)
+        surfAnnounce()
+    else
+        surfReturn()
+    end if
+    return true
+end function
+
+' The channel before the one that opens comes back, and nothing is said of it.
+sub surfReturn()
+    now = tv.time.wallMs()
+    if m.stream.held <> invalid
+        returnToHeld(invalid, now)
+    else if m.stream.before <> invalid
+        returnToScheduled(invalid, now)
+    else
+        surfClose()
+    end if
+end sub
+
+function surfDone() as Object
+    return { ok: true, code: "", message: "" }
+end function
+
+function surfRefused(code as String, message as String) as Object
+    return { ok: false, code: code, message: message }
+end function
