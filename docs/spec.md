@@ -3781,7 +3781,8 @@ the rules in `source/tv/live.bs`.
   controls show. Nothing is said twice in a row, and a button that shows by
   itself waits until the current speech ends.
 - Rewind, Fast Forward and Replay move ten seconds on the rewind bar, whatever
-  has focus. Every seek is kept inside the session's window, and
+  has focus. A seek waits until the one before it has landed, and presses
+  meanwhile add up. Every seek is kept inside the session's window, and
   the controls show how far behind live it lands. Live is where the viewer
   would be had they not paused or rewound and had the channel not stalled, as on
   Apple TV. Until then the picture is at live, however far the playlist's end
