@@ -3420,8 +3420,10 @@ The hero uses the summaries the guide page carries (`include=summary`). The low
 memory tier reads the guide without them. There, and for a live program on
 every Roku, the description is only in `GET /tv/programs/{id}`: the hero reads
 it after focus rests on the program for 0.3 s, and drops the read if focus moves
-on. That answer's `summary` gives a scheduled program its picture on the low
-memory tier. The page keeps up to 200 answers (50 on the low memory tier)
+on or the details open, which read it themselves. Without `program_details` a
+scheduled program's answer has nothing for the hero, so it is not read. With it,
+the answer's `summary` gives a scheduled program its picture on the low memory
+tier. The page keeps up to 200 answers (50 on the low memory tier)
 for the hero and program details, then starts over, and an empty line holds
 the place while one loads. The picture has rounded corners where the cards' pictures do. A
 program cell is text only on every channel, as on Apple TV, so the rows match
