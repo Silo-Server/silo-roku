@@ -1,5 +1,6 @@
 import "pkg:/source/api/client.bs"
 import "pkg:/source/tv/ui.bs"
+import "pkg:/source/util/values.bs"
 
 ' The stops that the next stream waits for after a channel (docs/spec.md
 ' section 5.12). The server counts scheduled and live channels against one
@@ -16,24 +17,35 @@ const STREAM_STOP_WAIT_MS = 15000
 const TITLE_STOP_WAIT_MS = 2000
 
 ' A handle for the request that stops a channel's stream. No screen owns it,
-' so none takes its answer along when it closes. now is this device's clock.
-function streamStopHandle(now as Double) as Object
+' so none takes its answer along when it closes. now is this device's clock,
+' viewing the channel's (tv.viewing), by its ID.
+function streamStopHandle(now as Double, viewing = "" as String) as Object
     if not m.global.hasField("streamStop") then m.global.addField("streamStop", "node", false)
     if m.global.streamStop = invalid then m.global.streamStop = CreateObject("roSGNode", "Node")
     stops = m.global.streamStop
+    ' Answered ones stay as long: streamStopsConfirmed reads what came of them.
     for each sent in stops.getChildren(-1, 0)
-        if not streamStopCounts(sent, now, STREAM_STOP_WAIT_MS) then stops.removeChild(sent)
+        if now >= sent.sentAt + STREAM_STOP_WAIT_MS then stops.removeChild(sent)
     end for
     handle = api.newHandle("streamStop")
-    handle.addFields({ viewer: tv.ui.currentKey(), sentAt: now })
+    handle.addFields({ viewer: tv.ui.currentKey(), sentAt: now, viewing: viewing })
     stops.appendChild(handle)
     return handle
 end function
 
 ' Counts the start requestId, still without an answer, as a stream that closes.
-sub streamStopAwait(requestId as String, now as Double)
-    streamStopHandle(now).addFields({ startId: requestId })
+sub streamStopAwait(requestId as String, now as Double, viewing as String)
+    streamStopHandle(now, viewing).addFields({ startId: requestId })
 end sub
+
+' The viewing of that start, "" when it is not one of these.
+function streamStopViewing(requestId as String) as String
+    if not m.global.hasField("streamStop") or m.global.streamStop = invalid then return ""
+    for each sent in m.global.streamStop.getChildren(-1, 0)
+        if sent.hasField("startId") and sent.startId = requestId then return sent.viewing
+    end for
+    return ""
+end function
 
 ' That start was answered, and the stop of a session it brought was sent.
 sub streamStopAnswered(requestId as String)
@@ -54,19 +66,66 @@ end sub
 ' Until when a start waits for those stops, each for waitMs at most, or
 ' invalid. While it does, callback is called once one of them is answered.
 ' A live start does not wait for a live start before it (starts false): the
-' server ends one player's unfinished start for its next.
-function streamStopWait(now as Double, callback as String, waitMs = STREAM_STOP_WAIT_MS as Integer, starts = true as Boolean) as Dynamic
+' server ends one player's unfinished start for its next. viewings: only the
+' stops of those count.
+function streamStopWait(now as Double, callback as String, waitMs = STREAM_STOP_WAIT_MS as Integer, starts = true as Boolean, viewings = invalid as Dynamic) as Dynamic
     if not m.global.hasField("streamStop") or m.global.streamStop = invalid then return invalid
     until = invalid
     for each sent in m.global.streamStop.getChildren(-1, 0)
-        if streamStopCounts(sent, now, waitMs) and (starts or not sent.hasField("startId"))
-            sent.unobserveField("status")
-            sent.observeField("status", callback)
+        if streamStopCounts(sent, now, waitMs) and (starts or not sent.hasField("startId")) and (viewings = invalid or util.contains(viewings, sent.viewing))
+            streamStopHear(sent, callback)
             if until = invalid or sent.sentAt + waitMs > until then until = sent.sentAt + waitMs
         end if
     end for
     return until
 end function
+
+' Has callback hear of that stop, once however often it is asked about. Every
+' component that waits has its own observer, which unobserveField in one would
+' take from all.
+sub streamStopHear(sent as Object, callback as String)
+    heard = []
+    if m.streamStopsHeard <> invalid
+        for each one in m.streamStopsHeard
+            if one.callback = callback and one.sent.isSameNode(sent) then return
+            if one.sent.status = "" then heard.Push(one)
+        end for
+    end if
+    heard.Push({ sent: sent, callback: callback })
+    m.streamStopsHeard = heard
+    sent.observeField("status", callback)
+end sub
+
+' Whether the server has confirmed every stop of those viewings that was sent
+' from since on, their unfinished starts included. A first try that got no answer
+' confirms nothing: ApiTask tries a job's stop again, and says so in the end
+' (streamStopSettled).
+function streamStopsConfirmed(since as Double, viewings as Object) as Boolean
+    if not m.global.hasField("streamStop") or m.global.streamStop = invalid then return true
+    for each sent in m.global.streamStop.getChildren(-1, 0)
+        if sent.viewer = tv.ui.currentKey() and sent.sentAt >= since and util.contains(viewings, sent.viewing) and not streamStopConfirmed(sent) then return false
+    end for
+    return true
+end function
+
+' An answer that the session is gone confirms its stop too.
+function streamStopConfirmed(sent as Object) as Boolean
+    if sent.status = "" then return false
+    ' A start that was answered: the session it brought has a stop of its own.
+    if sent.hasField("startId") then return true
+    if sent.hasField("settled") and sent.settled then return true
+    result = api.resultOf(sent)
+    if result = invalid then return false
+    return (result.status >= 200 and result.status < 300) or result.status = 404 or result.status = 410
+end function
+
+' ApiTask's word on the stop job with that ID.
+sub streamStopSettled(jobId as String, stopped as Boolean)
+    if not stopped or not m.global.hasField("streamStop") or m.global.streamStop = invalid then return
+    for each sent in m.global.streamStop.getChildren(-1, 0)
+        if sent.hasField("jobId") and sent.jobId = jobId then sent.addFields({ settled: true })
+    end for
+end sub
 
 function streamStopCounts(sent as Object, now as Double, waitMs as Integer) as Boolean
     return sent.status = "" and sent.viewer = tv.ui.currentKey() and now < sent.sentAt + waitMs

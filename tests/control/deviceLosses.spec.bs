@@ -1,0 +1,185 @@
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/tests/helpers/deviceChannels.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/util/values.bs"
+
+namespace tests
+
+    ' What the server's playback destinations hear of a channel when answers are
+    ' lost or late, and when a channel counts as on.
+    @suite("channels whose answers are lost")
+    class DeviceLossTests extends tests.DeviceChannelSuite
+
+        @describe("a short loss of the connection")
+
+        @it("keeps what the server knew, and a tune under way")
+        sub _()
+            for each ends in ["on", "refused"]
+                m.app()
+                m.started()
+                m.told()
+                m.told(m.tune("c6", "v-6"))
+                m.resolved("c6")
+                m.host.callFunc("probeConnected", false)
+                if ends = "on" then m.pictured("c6")
+                m.host.callFunc("probeConnected", true)
+                if ends = "on"
+                    m.assertEqual(m.reply(), { result: "started", session_id: "v-6" })
+                else
+                    m.assertEqual(m.host.callFunc("probeStage"), "tuning")
+                    m.unavailable("c6")
+                    m.resumed()
+                    m.assertEqual(m.reply(), { result: "failed", reason: "channel_unavailable", session_id: "v-5" })
+                end if
+            end for
+        end sub
+
+        @it("keeps the revision, and the viewing until its stop is answered")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.assertEqual(m.reported(), "v-5")
+            m.host.callFunc("probeScreen", nav.route.LIVE_TV).callFunc("surfClose")
+            m.host.callFunc("probeConnected", false)
+            m.host.callFunc("probeConnected", true)
+            body = m.sync()
+            m.assertEqual([body.revision, util.text(body.session_id)], [2, "v-5"])
+            m.stopped()
+            m.assertEqual(m.reported(), "")
+        end sub
+
+        @describe("a command that is carried out late")
+
+        @it("touches nothing when its channel was read after its deadline")
+        sub _()
+            for each action in ["tune", "start"]
+                m.app()
+                if action = "tune"
+                    m.started()
+                    m.told()
+                    m.told(m.tune("c6", "v-6"))
+                else
+                    m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c6" })
+                    m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c6", playback_attempt_id: "v-6" })
+                end if
+                m.host.callFunc("probeAsleep", 100000)
+                m.resolved("c6")
+                m.assertEqual(m.reply().result, "failed", action)
+                if action = "tune" then m.assertEqual(m.surfing(), "c5") else m.assertEqual(m.surfing(), "")
+            end for
+        end sub
+
+        @it("opens nothing over what the viewer began while it was read")
+        sub _()
+            m.app()
+            m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c6" })
+            m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c6", playback_attempt_id: "v-6" })
+            m.chosen("c8")
+            m.resolved("c6")
+            m.assertEqual([m.reply().result, m.surfing()], ["failed", "c8"])
+        end sub
+
+        @describe("a change of channel that the viewer leaves")
+
+        @it("ends with Back alone, and names the channel that is on again")
+        sub _()
+            for each kind in ["live", "scheduled"]
+                m.app()
+                m.started()
+                m.told()
+                m.told(m.tune("c6", "v-6"))
+                m.resolved("c6", kind)
+                route = m.host.callFunc("probeRoutes").Peek()
+                m.assertTrue(m.host.callFunc("probeScreen", route).callFunc("remoteCancel"), kind)
+                m.assertEqual(m.surfing(), "c5", kind)
+                m.assertEqual(m.reply().result, "started", kind + ": not before it is on")
+                if kind = "live"
+                    m.resumed()
+                else
+                    ' The change of player had ended its session.
+                    m.stopped()
+                    m.pictured("c5")
+                end if
+                m.assertEqual(m.reply(), { result: "failed", session_id: "v-5" }, kind)
+            end for
+        end sub
+
+        @it("opens nothing after a sleep between its stop and its start, or in an app opened anew")
+        sub _()
+            for each away in ["slept", "opened anew"]
+                m.app()
+                if away = "slept"
+                    m.started()
+                    m.told()
+                    m.told(m.command("stop", { operation_action: "tune" }))
+                    m.stopped()
+                    m.assertEqual(m.reply().result, "ended")
+                    m.host.callFunc("probeAsleep", 30000)
+                end if
+                m.told({ action: "start", id: "x9", operation_id: "op-2", operation_action: "tune", channel_id: "c6", playback_attempt_id: "v-6" })
+                m.assertEqual(m.reply(), { result: "failed" }, away)
+                m.assertEqual(m.surfing(), "", away)
+            end for
+        end sub
+
+        @describe("a paused channel in a group")
+
+        @it("plays on at live for everyone's Play, which is carried out once")
+        sub _()
+            m.app()
+            m.programmed()
+            film = m.film()
+            grouped = { group_id: "g-1", session_id: "v-5" }
+            m.told(m.command("pause"), grouped)
+            film.state = "paused"
+            m.assertEqual(m.reply(), { result: "applied", session_id: "v-5" })
+            m.told(invalid, grouped)
+            port = CreateObject("roMessagePort")
+            film.observeField("seek", port)
+            m.told(m.command("play"), grouped)
+            m.assertNotInvalid(port.GetMessage())
+            m.assertInvalid(port.GetMessage(), "one seek to live")
+            film.state = "buffering"
+            film.state = "playing"
+            m.assertEqual(m.reply(), { result: "applied", session_id: "v-5" })
+            m.assertEqual(m.host.callFunc("probeStage"), "")
+        end sub
+
+        @describe("a scheduled channel that starts")
+
+        @it("is on with its card for nothing on now, and not while it loads, waits seconds for a program or tries again")
+        sub _()
+            for each answer in ["nothing", "between", "unreachable", "loading", "broken"]
+                m.app()
+                m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c1" })
+                m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c1", playback_attempt_id: "v-1" })
+                m.resolved("c1", "scheduled")
+                asked = tests.scene.last("/api/v2/tv/channels/c1/tune")
+                now = tv.time.wallMs()
+                result = "ready"
+                if answer = "nothing"
+                    tests.scene.answer(asked, tests.tvData.offAir(600, now))
+                    result = "started"
+                else if answer = "between"
+                    gap = tests.tvData.offAir(5, now)
+                    gap.reason = "between"
+                    tests.scene.answer(asked, gap)
+                else if answer = "unreachable"
+                    tests.scene.refuse(asked, 503)
+                    result = "failed"
+                else
+                    tests.scene.answer(asked, tests.tvData.onAir("p1", "f1", now + 1800000, 600, now))
+                    if answer = "broken"
+                        tests.scene.refuse(tests.scene.last("/api/v2/tv/programs/p1"), 503)
+                        result = "failed"
+                    end if
+                end if
+                m.darkened()
+                m.assertEqual(m.reply().result, result, answer)
+            end for
+        end sub
+    end class
+end namespace

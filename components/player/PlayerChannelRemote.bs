@@ -1,3 +1,4 @@
+import "pkg:/source/playback/controls.bs"
 import "pkg:/source/tv/player.bs"
 import "pkg:/source/tv/tuner.bs"
 import "pkg:/source/tv/viewing.bs"
@@ -7,6 +8,9 @@ import "pkg:/source/util/values.bs"
 ' A scheduled channel as a phone that knows channels sees it
 ' (docs/silocontrol.md section 6.6), in ChannelPlayer's scope: its hooks in
 ' PlayerRemote.bs, which says what other phones get, the library title on air.
+
+' Between two times that a screen of a group goes to live by itself.
+const KEEP_LIVE_MS = 30000
 
 ' Adds the channel to snapshot, and in view what stands in place of the title's
 ' own members. The channel stays while its program loads, between programs and
@@ -28,7 +32,7 @@ sub channelRemote(snapshot as Object)
     playing = channelHasPicture()
     if playing
         limit = channelLimit()
-        if util.isNumber(limit)
+        if util.isNumber(limit) and not m.top.grouped
             if util.isNumber(snapshot.duration) and snapshot.duration > 0 and limit > snapshot.duration then limit = snapshot.duration
             channel.seekStart = 0
             channel.livePosition = limit
@@ -48,6 +52,74 @@ sub channelRemote(snapshot as Object)
     snapshot.channel = channel
     snapshot.view = view
     snapshot.refusal = c.refusal
+end sub
+
+' What the server's playback destinations hear of the channel
+' (AppSceneDevicesChannel.bs): body once it is on, which a channel with nothing
+' to play until its next program is too.
+function channelDevice() as Object
+    c = m.channel
+    sample = { channel: true, ready: false, failed: false, refusal: c.refusal, attempt: c.viewing.id }
+    if c.handoff <> invalid
+        ' The live player that takes this one's place opens it.
+        sample.attempt = c.handoff.viewing.id
+        sample.title = util.text(c.handoff.name)
+        return sample
+    end if
+    if c.station <> invalid then sample.title = util.text(c.station.name)
+    if c.leaving or not util.isObject(c.shown) or util.contains(["not_found", "disabled"], c.shown.status) then return sample
+    if not c.on then return sample
+    paused = c.paused or m.video.state = "paused"
+    sample.ready = true
+    sample.playing = not paused and (channelBetween() or (channelHasPicture() and m.video.state = "playing"))
+    sample.body = { session_id: c.viewing.id, channel_id: c.channelId, paused: paused }
+    return sample
+end function
+
+' Whether the channel shows its card for nothing on now: it is open, and nothing
+' else is coming by itself. A gap between two programs is none of that.
+function channelIdles() as Boolean
+    shown = m.channel.shown
+    return shown.status = "unavailable" and util.text(shown.reason) <> "between"
+end function
+
+' Whether the channel is on and waits for its next program, or loads it.
+function channelBetween() as Boolean
+    c = m.channel
+    if c.leaving or c.startFailed <> "" or channelHasPicture() then return false
+    return c.shown.status = "unavailable" or (not c.unseen and c.shown.status = "on_air")
+end function
+
+' Play, Pause and Go to live between two programs count for the next one, which
+' opens as the viewer left the channel. False otherwise.
+function channelRemoteIdle(name as String) as Boolean
+    c = m.channel
+    if not channelBetween() then return false
+    if name = "pause" or (name = "play_pause" and not c.paused)
+        c.paused = true
+        c.pausedKey = c.playKey
+    else if util.contains(["play", "play_pause", "go_live"], name)
+        channelUnpause()
+    else
+        return false
+    end if
+    m.top.devicePlayback = true
+    return true
+end function
+
+' In a group every screen is at its own live point: nothing is gone back to
+' (channelGoLive alone moves it).
+function channelHoldsSeek() as Boolean
+    return m.top.grouped and not util.isTrue(m.channel.goesLive)
+end function
+
+' A screen of a group that falls behind goes to live by itself.
+sub channelKeepLive(now as Double)
+    c = m.channel
+    if not m.top.grouped or c.paused or not c.picture or m.video.state <> "playing" or c.mode <> playback.controls.CHANNEL_BEHIND then return
+    if c.keptLive <> invalid and now < c.keptLive + KEEP_LIVE_MS then return
+    c.keptLive = now
+    channelGoLive()
 end sub
 
 ' Whether a picture of the program on air shows, which the commands act on.
@@ -152,6 +224,11 @@ end function
 ' on its way out.
 function remoteTune(channel as Object) as Boolean
     c = m.channel
+    if c <> invalid and c.leaving and c.handoff <> invalid
+        c.refusal = invalid
+        channelRedirect(channel, c.handoff.before)
+        return true
+    end if
     if c = invalid or c.leaving or m.leaving or (util.isObject(c.shown) and c.shown.status = "disabled") then return false
     c.refusal = invalid
     closeStationPanel()
@@ -164,7 +241,9 @@ function remoteTune(channel as Object) as Boolean
         idle = c.shown.status = "unavailable"
         ' Launched again while it still opens, it goes back where it did.
         if not channelLaunching() then c.before = invalid
-        c.viewing = { id: c.viewing.id, requestId: channel.viewing.requestId, settled: idle }
+        own = c.playViewing = c.viewing.id
+        c.viewing = tv.viewing.again(c.viewing, channel.viewing, idle)
+        if own then c.playViewing = c.viewing.id
         c.launchedAt = c.wallMs()
         channelDropStep()
         if c.startFailed <> "" or c.shown.status = "not_found" or c.shown.status = "error"
@@ -193,6 +272,19 @@ sub channelRedirect(channel as Object, before as Dynamic)
     c.handoff.before = before
     leaveWord()
 end sub
+
+' The server took command's tune back before its channel came on: as for Back.
+' False when this channel is not of that tune, or has come on.
+function remoteBack(command as String) as Boolean
+    c = m.channel
+    if c = invalid then return false
+    c.refusal = invalid
+    opening = c.viewing
+    if c.handoff <> invalid then opening = c.handoff.viewing
+    if opening.command <> command or (c.handoff = invalid and (c.leaving or not channelLaunching())) then return false
+    channelReturn()
+    return true
+end function
 
 ' Back while a phone's channel opens (ChannelPlayer.xml): the launch ends, and
 ' what it took the place of plays again. Without that the player closes.

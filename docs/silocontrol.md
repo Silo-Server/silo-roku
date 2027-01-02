@@ -832,7 +832,7 @@ itself, accepted while `plain` is the default.
 | State | `source/control/state.bs` | Builds `state` from the player's snapshot, including channel state for phones that support `live_tv_v1` |
 | Channels | `components/AppSceneControlChannel.bs` | Handles `launch_channel` and phone controls for TV channels (sections 6.6 and 7.3) |
 | Launch layer | `components/RemoteTransition.xml/.bs` | Presents the incoming title, holds focus through approval and reveals the player after its first frame |
-| Server destinations | `components/AppSceneDevices.bs` | Registers the active profile, receives commands and reports outcomes through ApiTask. See [Server playback destinations](#server-playback-destinations) |
+| Server destinations | `components/AppSceneDevices.bs` | Registers the active profile, receives commands and reports outcomes through ApiTask. See [Server playback destinations](#server-playback-destinations). `AppSceneDevicesChannel.bs` handles TV channels |
 | Borrowed identity | `source/auth/handoff.bs` (part of the coordinator) | The device-login operations and the second identity lane (section 8.3); `AppScene.apiSend` fences a borrowed player's requests by owner, and the playback worker keeps that identity's jobs live |
 | Player bridge | `components/player/PlayerRemote.bs` | `remoteState()` supplies phone controls. `deviceState()` reports the actual plan, playback attempt and presentation state for transfers. `remoteCommand()` uses the same actions as the Roku remote. `PlayerChannelRemote.bs` adds what phones see of a scheduled channel. |
 | Source channels | `components/screens/tv/SurfRemote.bs`, `components/player/source/` | `remoteState()` and `remoteCommand()` for the live player on the Live TV page, plus the standalone live player for a borrowed identity |
@@ -946,9 +946,74 @@ a follower then returns to the leader’s position. While it is in a group, the
 player skips no intro, recap or credits by itself. It offers the pill instead,
 as Android does, and follows the profile’s settings again when it leaves.
 
+TV channels have rules of their own ([below](#channels-on-server-playback-destinations)).
+
 A group survives an episode change. When this TV reaches the next episode by
 itself, it reports no idle state in between, for at most 35 seconds, and
 drops a `yield` for the episode it left. Otherwise it applies the `yield`,
 also when the video has ended and Up Next holds the player, and opens the
 episode the `restore` names. Another `restore` of the same operation replaces
 an episode that has not shown yet.
+
+### Channels on server playback destinations
+
+When the server lists `remote_channels_v1` in its playback features, Remote
+can move a TV channel to or from this Roku, or play it in a group. Without
+that feature, the Roku sends nothing described here. See "TV channels" in the
+server's `docs/playback-api.md` for the protocol.
+
+- Every sync, including a renewal during startup, lists `channels` in
+  `features`.
+- A channel is reported by its viewing ID (section 6.6), `channel_id`, and
+  `paused`, with no position, file, or tracks. It is reported from its first
+  picture until the server has answered the stop of its session. A scheduled
+  channel showing its card when nothing is airing counts as shown. Loading,
+  retries, and the seconds between two programs do not count. If the server
+  returns 404 for a channel, the Roku stops reporting it.
+- `start` and `restore` open the channel as a phone's launch on the Roku's own
+  profile does (section 7.3), under the command's `playback_attempt_id`. The
+  Roku answers `started` once the channel is on. If it cannot be played, the
+  Roku closes it and answers `failed` with `stream_limit_reached` or
+  `channel_unavailable`.
+- `yield` and `stop` can name a viewing that is still opening, or one that is
+  gone. The Roku answers `ended` once the viewing is closed and the server has
+  confirmed every stop the Roku sent for it, including the stop for an
+  unanswered start. A stop from an earlier channel does not count. A response
+  that the session is gone counts as confirmation too. Without confirmation,
+  the Roku sends no reply, and the server settles the command at its deadline
+  from the Roku's latest sync.
+- If a reply about a channel has not reached the server after a second (whether
+  it is waiting or being retried), the Roku sends a sync alongside it. If the
+  reply is lost, that sync tells the server what is playing.
+- `tune` changes the channel in place. When the new channel is refused, the
+  Roku returns to the previous channel and answers `failed` with that
+  channel's viewing ID, or without one if nothing is playing. It does the same
+  when switching between a scheduled channel and a source channel, which use
+  different players. If the viewer chooses another channel in the meantime,
+  that channel stays on screen.
+- Pressing Back while a `tune` is opening cancels only that change: the
+  previous channel returns under its viewing ID, and the Roku answers `failed`
+  with that viewing ID.
+- If the Roku sleeps between a group channel change's `stop` and its follow-up
+  `start`, the Roku answers that `start` with `failed` and opens nothing.
+  Leaving the app ends it on Roku, and a freshly launched app answers such a
+  `start` with `failed` as well.
+- The Roku reads the channel before changing what is playing. If that takes
+  longer than the command remains valid (for example, after the Roku slept),
+  nothing changes.
+- A `stop` or a newer `tune` can replace a `tune` the Roku has not answered.
+  The Roku accepts it if its `session_id` matches the viewing on screen or the
+  `session_id` carried by its latest `tune`, because the server does not know
+  how far the Roku got. The Roku cancels what is opening and does not answer
+  the older command. If the newest channel is refused, the Roku returns to the
+  previous channel.
+- When a group changes channels, the other screens get a `stop` followed by a
+  `start` without an `offer`. The Roku accepts that `start` only after that
+  `stop`, and only while nothing is playing.
+- Every sync sends the last `revision` the Roku received, including renewals
+  during startup. The revision, the reported viewing, and an in-progress
+  `tune` survive a brief connection drop.
+- In a group, rewind and skip are disabled, Play goes to live, and a channel
+  that falls behind live jumps back to live on its own, at most once every 30
+  seconds. The viewer's Pause and Play on the Roku remote reach the other
+  screens. Choosing another channel on the Roku leaves the group.

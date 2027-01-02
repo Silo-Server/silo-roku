@@ -24,7 +24,7 @@ import "pkg:/source/tv/viewing.bs"
 '                its viewing (tv.viewing), which a channel gone back to keeps
 '   home         a refused change comes back to this channel: its session was
 '                ready once, or a refusal came back to it before
-'   held         { id, channel, beatAt }: while a new channel starts, the last
+'   held         { id, channel, beatAt, on }: while a new channel starts, the last
 '                home. Its session is kept alive until the new one is ready; a
 '                launch keeps the channel itself, without one, until its picture
 '   before       the scheduled channel the player opened from, which a refused
@@ -42,7 +42,7 @@ import "pkg:/source/tv/viewing.bs"
 '   loaded       Video has this session's playlist; shown: and has shown a
 '                picture of it. tail: Video still plays what it buffered of a
 '                session that is over.
-'   seen         this channel has shown a picture
+'   seen         this channel has shown a picture. on: or had before it was held
 '   playing      a picture shows, moving or paused; darkAt: since when none
 '   behind       the picture is not at live; wentBack: the viewer paused or
 '                rewound, else Roku fell behind. nearest: the smallest distance
@@ -228,6 +228,7 @@ sub tuneStream(channel as Object)
         shown: false,
         tail: false,
         seen: false,
+        on: false,
         playing: false,
         paused: false,
         ' Where a pause stands (pauseAt), and whether the next load is to
@@ -276,7 +277,7 @@ function changeStream(channel as Object) as String
     if s.channel.id <> channel.id
         if s.home and not s.failed and (s.seen or not surfLaunching())
             endStall()
-            held = { id: s.id, channel: s.channel, beatAt: s.beatAt, stalls: s.stalls, form: s.form }
+            held = { id: s.id, channel: s.channel, beatAt: s.beatAt, stalls: s.stalls, form: s.form, on: s.on }
         else
             ' A launch given up before its picture is nothing to come back to. The
             ' next start takes the place of its session.
@@ -302,6 +303,7 @@ function changeStream(channel as Object) as String
         s.form = form
         s.form.leftOut = false
     end if
+    surfOwns()
     s.home = back
     s.returning = resume <> ""
     s.held = held
@@ -344,7 +346,7 @@ sub surfStop(onward = false as Boolean)
     releaseGone(s)
     for each start in s.out
         if start.status = ""
-            streamStopAwait(start.requestId, tv.time.wallMs())
+            streamStopAwait(start.requestId, tv.time.wallMs(), start.viewing)
             api.dropUnsent(start.requestId)
         end if
     end for
@@ -365,10 +367,23 @@ sub releaseFormer(s as Object)
     s.former = []
 end sub
 
-sub stopGrant(id as String)
+' viewing: for a session that this player never had.
+sub stopGrant(id as String, viewing = "" as String)
+    if m.grantViewings.DoesExist(id) then viewing = m.grantViewings[id]
+    m.grantViewings.Delete(id)
     request = tv.live.session(id, "stop")
     request.fence = m.liveFence
-    api.send(request, streamStopHandle(tv.time.wallMs()))
+    api.send(request, streamStopHandle(tv.time.wallMs(), viewing))
+end sub
+
+' The session and the starts of the channel on screen are its viewing's, which
+' another launch of the same channel changes.
+sub surfOwns()
+    s = m.stream
+    if s.id <> "" then m.grantViewings[s.id] = s.channel.viewing.id
+    for each start in s.out
+        if start.generation = s.generation then start.viewing = s.channel.viewing.id
+    end for
 end sub
 
 ' ---- Requests
@@ -384,7 +399,7 @@ function liveHandle(request as Object, operation as String) as Object
     handle = api.newHandle(m.top.owner)
     handle.addFields({ operation: operation, generation: s.generation })
     if operation = "start"
-        handle.addFields({ attempt: s.attempt.id, repeated: false })
+        handle.addFields({ attempt: s.attempt.id, repeated: false, viewing: s.channel.viewing.id })
         m.newestStart = handle
         count = 0
         if s.starts.DoesExist(s.generation) then count = s.starts[s.generation]
@@ -455,7 +470,7 @@ function startLost(handle as Object) as Boolean
     if handle.repeated or not handle.isSameNode(m.newestStart) then return true
     if s <> invalid and s.attempt <> invalid and s.attempt.id = handle.attempt then return true
     again = api.newHandle(m.top.owner)
-    again.addFields({ operation: "start", generation: handle.generation, attempt: handle.attempt, request: handle.request, repeated: true })
+    again.addFields({ operation: "start", generation: handle.generation, attempt: handle.attempt, request: handle.request, repeated: true, viewing: handle.viewing })
     if s <> invalid
         s.starts[handle.generation] = 1
         s.out.Push(again)
@@ -481,7 +496,7 @@ sub liveAnswered(handle as Object)
     body = result.body
     if not mine or s = invalid or s.failed
         if handle.operation <> "start" then return
-        if result.ok and util.isObject(body) and util.text(body.id) <> "" and not inUse(body.id) then stopGrant(body.id)
+        if result.ok and util.isObject(body) and util.text(body.id) <> "" and not inUse(body.id) then stopGrant(body.id, handle.viewing)
         ' It may have ended the session now playing: ask at once.
         if s <> invalid and s.loaded and s.trouble = invalid then s.due = 0#
         return
@@ -537,6 +552,7 @@ sub liveSession(body as Object, now as Double)
         s.beatAt = 0#
     end if
     s.id = body.id
+    surfOwns()
     s.attempt = invalid
     if body.state = "ended"
         s.id = ""
@@ -883,6 +899,7 @@ sub returnToHeld(why as Dynamic, now as Double)
     s.form = held.form
     s.home = true
     s.returning = true
+    s.on = util.isTrue(held.on) and held.id <> ""
     ' Its own start comes after the stops of the sessions given up.
     if held.id = "" then s.cleared = false
     s.banner = invalid
@@ -978,6 +995,7 @@ sub onLiveTimer()
     end if
     ' A step that waits for a connection.
     if s.zap <> invalid and m.walk.failed then walkAim()
+    surfKeepLive(now)
     if s.failed or s.asleep or s.final <> invalid then return
     lastChannelSave()
     readLiveListing(now)
@@ -1136,7 +1154,11 @@ sub onLiveState()
         s.paused = s.resumePaused
         s.resumePaused = false
         s.seen = true
+        s.on = true
         s.shown = true
+        for each id in s.former
+            m.grantViewings.Delete(id)
+        end for
         s.former = []
         surfArrived()
         if s.loaded then hevcPictured()
@@ -1149,6 +1171,7 @@ sub onLiveState()
         if s.loaded and surfLaunching()
             ' Roku stopped on the first picture.
             s.seen = true
+            s.on = true
             surfArrived()
             s.channel.viewing.settled = true
             surfAnnounce()
@@ -1179,6 +1202,7 @@ sub onLiveState()
         end if
     end if
     showLiveHud()
+    if state = "playing" or state = "paused" then m.top.devicePlayback = true
 end sub
 
 ' ---- A stall

@@ -1,0 +1,251 @@
+import "pkg:/source/nav/routes.bs"
+import "pkg:/source/tests/helpers/deviceChannels.bs"
+import "pkg:/source/tests/helpers/scene.bs"
+import "pkg:/source/tests/helpers/tvData.bs"
+import "pkg:/source/tv/time.bs"
+import "pkg:/source/tv/ui.bs"
+
+namespace tests
+
+    ' TV channels among the server's playback destinations (docs/silocontrol.md;
+    ' the server's docs/playback-api.md, "TV channels").
+    @suite("channels on playback destinations")
+    class DeviceChannelTests extends tests.DeviceChannelSuite
+
+        @describe("what a sync says")
+
+        @it("names channels only to a server that has them, and a playing one in no other way")
+        sub _()
+            m.app([])
+            m.assertFalse(m.sync().DoesExist("features"))
+            m.told()
+            m.chosen("c5")
+            m.pictured("c5")
+            body = m.sync()
+            m.assertFalse(body.DoesExist("features"))
+            m.assertFalse(body.DoesExist("channel_id"))
+            m.assertFalse(body.DoesExist("session_id"))
+            m.app()
+            m.assertEqual(m.sync().features, ["channels"])
+        end sub
+
+        @it("reports a viewing from its picture until the server answered its stop")
+        sub _()
+            m.app()
+            m.told()
+            m.chosen("c5")
+            m.assertFalse(m.sync().DoesExist("session_id"), "it opens")
+            m.pictured("c5")
+            body = m.sync()
+            m.assertEqual([body.channel_id, body.paused, body.features], ["c5", false, ["channels"]])
+            viewing = body.session_id
+            for each left in ["content_id", "position", "sampled_at_ms", "audio_track_id", "subtitles_off"]
+                m.assertFalse(body.DoesExist(left), left)
+            end for
+            m.host.callFunc("probeScreen", nav.route.LIVE_TV).callFunc("surfClose")
+            m.assertEqual(m.sync().session_id, viewing, "its stop is not answered")
+            m.stopped()
+            m.assertFalse(m.sync().DoesExist("session_id"))
+        end sub
+
+        @it("does not report a channel again that the server says the profile cannot see")
+        sub _()
+            m.app()
+            m.told()
+            m.chosen("c5")
+            m.pictured("c5")
+            m.assertEqual(m.sync().channel_id, "c5")
+            tests.scene.refuse(m.waiting("sync"), 404)
+            m.assertFalse(m.sync().DoesExist("channel_id"))
+        end sub
+
+        @describe("a channel from a command")
+
+        @it("opens under the command's viewing and answers once its picture shows, live")
+        sub _()
+            m.app()
+            m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c5" })
+            m.assertEqual(m.reply(), { result: "ready" })
+            m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c5", playback_attempt_id: "v-5" })
+            m.assertEqual(m.host.callFunc("probeRoutes"), [nav.route.CALENDAR])
+            m.resolved("c5")
+            m.assertEqual(m.host.callFunc("probeStage"), "starting")
+            m.assertEqual(m.reply(), { result: "ready" }, "no picture yet")
+            m.host.callFunc("probeDeviceTimer")
+            renewed = m.waiting("sync").request.body
+            m.assertEqual(renewed.features, ["channels"], "a renewal says so too")
+            m.assertFalse(renewed.DoesExist("session_id"))
+            m.pictured("c5")
+            m.assertEqual(m.reply(), { result: "started", session_id: "v-5" })
+            m.told()
+            m.assertEqual([m.sync().session_id, m.sync().channel_id], ["v-5", "c5"])
+        end sub
+
+        @it("answers failed with the reason, once what it opened has stopped")
+        sub _()
+            for each why in ["limit", "unplayable"]
+                m.app()
+                m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c5" })
+                m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c5", playback_attempt_id: "v-5" })
+                if why = "unplayable"
+                    m.resolved("c5", "live", { unplayable: "drm" })
+                    m.assertEqual(m.reply(), { result: "failed", reason: "channel_unavailable" })
+                else
+                    m.resolved("c5")
+                    tests.scene.answer(tests.scene.last("/api/v2/playback/capabilities"), { installation_id: "device" })
+                    start = tests.scene.last("/api/v2/tv/channels/c5/session")
+                    tests.scene.deliver(start.handle, { requestId: "x", ok: false, status: 409, headers: {}, body: invalid, error: { kind: "http", status: 409, problemType: "tv_stream_limit_reached", code: "account" } }, "error")
+                    m.assertEqual(m.reply(), { result: "failed", reason: "stream_limit_reached" })
+                    m.told()
+                    m.assertFalse(m.sync().DoesExist("session_id"))
+                end if
+            end for
+        end sub
+
+        @it("stops a viewing that still opens, and answers once its session is released")
+        sub _()
+            m.app()
+            m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c5" })
+            m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c5", playback_attempt_id: "v-5" })
+            m.resolved("c5")
+            tests.scene.answer(tests.scene.last("/api/v2/playback/capabilities"), { installation_id: "device" })
+            opening = m.session("c5")
+            opening.state = "starting"
+            tests.scene.answer(tests.scene.last("/api/v2/tv/channels/c5/session"), opening)
+            ' The start is withdrawn for the stop.
+            m.host.callFunc("probeDeviceTimer")
+            m.told()
+            m.told(m.command("stop"))
+            m.assertEqual(m.reply(), { result: "ready" }, "its stop is not answered")
+            m.stopped()
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-5" })
+        end sub
+
+        @it("yields a channel once the server answered its stop, and takes it back under a new viewing")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(m.command("yield"))
+            m.assertEqual(m.reply().result, "started")
+            m.stopped()
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-5" })
+            m.told({ action: "restore", id: "x9", operation_id: "op-2", channel_id: "c5", playback_attempt_id: "v-6" })
+            m.resolved("c5")
+            m.pictured("c5")
+            m.assertEqual(m.reply(), { result: "started", session_id: "v-6" })
+        end sub
+
+        @it("plays a scheduled channel, which is on also while it waits for its next program")
+        sub _()
+            m.app()
+            m.told({ action: "offer", id: "x1", operation_id: "op", channel_id: "c1" })
+            m.told({ action: "start", id: "x2", operation_id: "op", channel_id: "c1", playback_attempt_id: "v-1" })
+            m.resolved("c1", "scheduled")
+            m.assertEqual(m.reply(), { result: "ready" })
+            tests.scene.answer(tests.scene.last("/api/v2/tv/channels/c1/tune"), tests.tvData.offAir(600, tv.time.wallMs()))
+            m.assertEqual(m.reply(), { result: "started", session_id: "v-1" })
+            m.told()
+            m.assertEqual(m.sync().channel_id, "c1")
+            m.told({ action: "stop", id: "x3", operation_id: "op-3", channel_id: "c1", session_id: "v-1" })
+            m.assertEqual(m.reply(), { result: "ended", session_id: "v-1" })
+            m.assertEqual(m.host.callFunc("probeScreen", nav.route.PLAYER), invalid)
+        end sub
+
+        @describe("a group")
+
+        @it("plays from live, pauses, and refuses a seek")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            group = { group_id: "g", session_id: "v-5" }
+            m.told(m.command("pause"), group)
+            m.assertEqual(m.reply(), { result: "applied", session_id: "v-5" })
+            m.told(invalid, group)
+            m.assertTrue(m.sync().paused)
+            m.told(m.command("play"), group)
+            m.assertEqual(m.video().control, "stop", "loaded again at live")
+            tests.scene.answer(tests.scene.last("/api/v2/tv/sessions/grant-c5"), m.session("c5"))
+            m.plays(300)
+            m.assertEqual(m.reply(), { result: "applied", session_id: "v-5" })
+            m.told(m.command("seek", { position: 5 }), group)
+            m.assertEqual(m.reply(), { result: "failed" })
+        end sub
+
+        @it("resumes where it was when this screen plays alone")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(m.command("pause"))
+            m.video().state = "paused"
+            m.told()
+            m.told(m.command("play"))
+            m.assertEqual(m.video().control, "resume")
+        end sub
+
+        @it("hears of the viewer's own Pause from this screen itself, whoever leads")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(invalid, { group_id: "g", session_id: "v-5" })
+            m.host.callFunc("probeScreen", nav.route.LIVE_TV).viewerTransport = "pause"
+            sent = m.waiting("operations").request.body
+            m.assertEqual([sent.action, sent.source_id, sent.session_id], ["pause", "roku", "v-5"])
+        end sub
+
+        @it("has nothing to go back to")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            page = m.host.callFunc("probeScreen", nav.route.LIVE_TV)
+            m.assertNotInvalid(page.callFunc("remoteState").channel.seekStart)
+            m.told(invalid, { group_id: "g", session_id: "v-5" })
+            m.assertInvalid(page.callFunc("remoteState").channel.seekStart)
+            m.assertEqual(page.callFunc("remoteCommand", { name: "seek", seconds: 100 }).code, "command_failed")
+        end sub
+
+        @describe("tune")
+
+        @it("changes channel in place and answers with the new viewing")
+        sub _()
+            m.app()
+            m.started()
+            m.told()
+            m.told(m.command("tune", { channel_id: "c6", playback_attempt_id: "v-6" }))
+            m.resolved("c6")
+            m.assertEqual(m.reply().result, "started", "of the start before")
+            m.pictured("c6")
+            m.assertEqual(m.reply(), { result: "started", session_id: "v-6" })
+            m.told()
+            m.assertEqual(m.sync().channel_id, "c6")
+        end sub
+
+        @it("names the channel it plays on when the new one is refused, and none when it plays nothing")
+        sub _()
+            for each ends in ["back", "nothing"]
+                m.app()
+                m.started()
+                m.told()
+                m.told(m.command("tune", { channel_id: "c6", playback_attempt_id: "v-6" }))
+                m.resolved("c6")
+                start = tests.scene.last("/api/v2/tv/channels/c6/session")
+                tests.scene.deliver(start.handle, { requestId: "x", ok: false, status: 409, headers: {}, body: invalid, error: { kind: "http", status: 409, problemType: "tv_stream_limit_reached", code: "source" } }, "error")
+                m.assertEqual(m.host.callFunc("probeStage"), "returning", ends)
+                if ends = "back"
+                    tests.scene.answer(tests.scene.last("/api/v2/tv/sessions/grant-c5"), m.session("c5"))
+                    m.plays(300)
+                    m.assertEqual(m.reply(), { result: "failed", reason: "stream_limit_reached", session_id: "v-5" })
+                else
+                    m.host.callFunc("probeScreen", nav.route.LIVE_TV).callFunc("surfClose")
+                    m.stopped()
+                    m.host.callFunc("probeDeviceTimer")
+                    m.assertEqual(m.reply(), { result: "failed", reason: "stream_limit_reached" })
+                end if
+            end for
+        end sub
+    end class
+end namespace
