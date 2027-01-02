@@ -13,6 +13,7 @@ import "pkg:/source/catalog/requests.bs"
 import "pkg:/source/nav/client.bs"
 import "pkg:/source/platform/client.bs"
 import "pkg:/source/tv/api.bs"
+import "pkg:/source/tv/details.bs"
 import "pkg:/source/tv/events.bs"
 import "pkg:/source/tv/grid.bs"
 import "pkg:/source/tv/guide.bs"
@@ -34,8 +35,9 @@ const GUIDE_LOG = "tv"
 const ZONE_FILTER = "filter"
 const ZONE_GRID = "grid"
 const ZONE_NOW = "now"
-' How many programs' descriptions the page keeps.
+' How many programs' own reads the page keeps, and on a low-memory Roku.
 const DESCRIPTIONS_KEPT = 200
+const DESCRIPTIONS_KEPT_LOW = 50
 ' The zone or day line's width, at the right of the filter row's line.
 const ZONE_LINE_WIDTH = 460
 
@@ -106,7 +108,7 @@ sub init()
     m.holdTimer.observeField("fire", "onHeld")
     ' OK is down on the guide or the cards, and has done nothing yet.
     m.okDown = false
-    ' GET /tv/programs/{id} answers by program ID, { synopsis, itemId }; the
+    ' GET /tv/programs/{id} answers by program ID (tv.map.programDetails); the
     ' program the hero waits for one of, "" for none, and its read.
     forgetDescriptions()
     m.describing = ""
@@ -1306,29 +1308,34 @@ sub drawGrid()
     cell = focusedCell()
     following = invalid
     if util.isObject(cell) then following = tv.guide.nowAndNext(focusedCells(), cell.s).next
-    hero = tv.view.hero(channel, cell, summaryOf(cell), following, summaryOf(following), clock, m.strings, m.baseUrl)
+    sum = summaryOf(cell)
+    about = knownAbout(cell)
+    hero = tv.view.hero(channel, cell, sum, following, summaryOf(following), clock, m.strings, m.baseUrl, about)
     ' The zone the times are in, when it is not simply the Roku's.
     line = tv.view.zoneLine(m.shown, m.strings)
-    describe(channel, cell, hero)
+    describe(channel, cell, hero, sum <> invalid or about <> invalid)
     m.hero.model = hero
     m.zoneLine.text = line
 end sub
 
 ' ---- The hero's description
 
-' A guide page carries no description of a live program. The hero shows the
-' one read before, else reads it once focus has rested there; a blank line
-' keeps its place meanwhile, so what follows does not move.
-sub describe(channel as Dynamic, cell as Dynamic, hero as Object)
+' The program's own read, when the page has made it, else invalid.
+function knownAbout(cell as Dynamic) as Dynamic
+    if not util.isObject(cell) or cell.p = invalid then return invalid
+    return m.descriptions[cell.p.id]
+end function
+
+' A guide page carries no description of a live program, and on the low memory
+' tier none of a scheduled one, which only a server with program_details adds.
+' The hero shows the one read before, else reads it once focus has rested there
+' (known is false); a blank line keeps its place meanwhile, so what follows does
+' not move. Open details make that read themselves.
+sub describe(channel as Dynamic, cell as Dynamic, hero as Object, known as Boolean)
     id = ""
-    if hero.overview = "" and util.isObject(cell) and cell.p <> invalid and util.isTrue(channel.live) and not util.isTrue(cell.p.unlisted)
-        known = m.descriptions[cell.p.id]
-        if known <> invalid
-            hero.overview = known.synopsis
-        else
-            id = cell.p.id
-            hero.overview = " "
-        end if
+    if not known and util.isObject(cell) and cell.p <> invalid and (util.isTrue(channel.live) or (m.lowTier and tv.ui.programDetails(m.profileKey))) and not util.isTrue(cell.p.unlisted)
+        if m.sheetKind <> "detail" then id = cell.p.id
+        hero.overview = " "
     end if
     if id = m.describing then return
     stopDescribing()
@@ -1348,7 +1355,7 @@ sub onDescriptionDue()
     if m.describing = "" then return
     m.descriptionRead = api.newHandle(m.top.owner)
     m.descriptionRead.observeField("status", "onDescription")
-    api.send(tv.api.program(m.describing), m.descriptionRead)
+    api.send(tv.api.programDetails(m.describing, tv.ui.programDetails(m.profileKey), m.lowTier), m.descriptionRead)
 end sub
 
 ' A read that failed is tried again the next time focus comes to the program.
@@ -1360,7 +1367,7 @@ sub onDescription(event as Object)
     if tv.api.failureOf(result) = "disabled"
         turnedOff()
     else if result.ok and util.isObject(result.body)
-        keepDescription(m.describing, result.body)
+        keepAbout(m.describing, result.body)
         drawView()
     end if
 end sub
@@ -1370,12 +1377,12 @@ sub forgetDescriptions()
     m.descriptions.SetModeCaseSensitive()
 end sub
 
-function keepDescription(programId as String, body as Object) as Object
-    if m.descriptions.Count() >= DESCRIPTIONS_KEPT then forgetDescriptions()
-    about = { synopsis: util.text(body.description), itemId: util.text(body.media_item_id) }
+sub keepAbout(programId as String, about as Object)
+    most = DESCRIPTIONS_KEPT
+    if m.lowTier then most = DESCRIPTIONS_KEPT_LOW
+    if m.descriptions.Count() >= most then forgetDescriptions()
     m.descriptions[programId] = about
-    return about
-end function
+end sub
 
 ' kind is StatusView's: "empty" or "error" (spec section 5.8).
 sub showStatus(kind as String, message as String, detail as String, action as String)
@@ -2062,10 +2069,11 @@ function sheetSummary(channel as Object, cell as Dynamic) as Dynamic
     return m.onItems[at].on.sum
 end function
 
-' A program's details: what the guide knows shows at once, and the
-' catalog item's description follows (GET /tv/programs/{id} for its
-' media_item_id, then the item). Time with nothing scheduled, and a run of
-' short programs, have nothing more to read.
+' A program's details: what the guide knows shows at once, and the program's
+' own read follows with the whole description and the credits
+' (GET /tv/programs/{id}). A server that gives only the library item's ID has
+' that item read too. Time with nothing scheduled, and a run of short
+' programs, have nothing more to read.
 sub openDetail(channel as Object, cell as Object)
     m.sheetChannel = channel
     m.sheetCell = cell
@@ -2077,28 +2085,28 @@ sub openDetail(channel as Object, cell as Object)
         openSheet("detail", programSheet())
         return
     end if
-    ' A program read with its summary shows the summary's overview at
-    ' once. That text is cut to 280 characters, so the catalog item is
-    ' still read for the whole of it (its ID is known: no program read);
-    ' a read that fails leaves the summary's text.
     if util.isTrue(cell.p.unlisted)
         m.sheetItem = { synopsis: i18n.text("tv.detail.noListingsBody") }
         openSheet("detail", programSheet())
         return
     end if
-    sum = sheetSummary(channel, cell)
-    m.detailSummary = sum
-    known = m.descriptions[cell.p.id]
-    if sum <> invalid then known = { synopsis: sum.overview, itemId: sum.itemId }
-    m.sheetItem = known
+    ' The summary's text is cut to 280 characters; it stays when the read of
+    ' the whole one fails.
+    m.detailSummary = sheetSummary(channel, cell)
+    m.sheetItem = knownAbout(cell)
+    ' A server without program_details adds nothing but the item's ID, which
+    ' the summary has.
+    if m.sheetItem = invalid and m.detailSummary <> invalid and not tv.ui.programDetails(m.profileKey) then m.sheetItem = tv.details.ofItem(m.detailSummary.itemId)
     openSheet("detail", programSheet())
-    if known <> invalid
-        if known.itemId <> "" then readDetailItem(known.itemId)
+    if m.sheetItem <> invalid
+        if tv.details.needsItem(m.sheetItem) then readDetailItem(m.sheetItem.itemId)
         return
     end if
+    ' The hero's read of the same program is not needed too.
+    stopDescribing()
     m.sheetRead = api.newHandle(m.top.owner)
     m.sheetRead.observeField("status", "onProgram")
-    api.send(tv.api.program(cell.p.id), m.sheetRead)
+    api.send(tv.api.programDetails(cell.p.id, tv.ui.programDetails(m.profileKey), m.lowTier), m.sheetRead)
 end sub
 
 sub onProgram(event as Object)
@@ -2107,9 +2115,15 @@ sub onProgram(event as Object)
     m.sheetRead = invalid
     result = api.resultOf(handle)
     if result.ok and util.isObject(result.body)
-        about = keepDescription(m.sheetCell.p.id, result.body)
-        ' Without a catalog item the program's own text is all there is.
-        if about.itemId = "" then detailRead(about) else readDetailItem(about.itemId)
+        about = result.body
+        keepAbout(m.sheetCell.p.id, about)
+        if tv.details.needsItem(about)
+            ' Nothing new to draw, or to say, until the item is read.
+            m.sheetItem = about
+            readDetailItem(about.itemId)
+        else
+            detailRead(about)
+        end if
         return
     end if
     ' A program the profile may no longer play answers 404; the guide
@@ -2123,13 +2137,12 @@ sub onProgram(event as Object)
     detailRead({ failed: true })
 end sub
 
-' Reads the catalog item a details sheet is about, for its whole synopsis.
+' Reads the library item a details sheet is about, for its description and cast.
 sub readDetailItem(itemId as String)
     m.sheetRead = api.newHandle(m.top.owner)
     m.sheetRead.observeField("status", "onProgramItem")
     request = catalog.request.item(itemId, "", m.lowTier)
     request.itemId = itemId
-    m.sheetItemId = itemId
     api.send(request, m.sheetRead)
 end sub
 
@@ -2138,17 +2151,18 @@ sub onProgramItem(event as Object)
     if m.sheetRead = invalid or not m.sheetRead.isSameNode(handle) then return
     m.sheetRead = invalid
     result = api.resultOf(handle)
-    ' What the sheet already shows from the program's summary stays when
-    ' the item cannot be read, or has no synopsis of its own.
-    shown = ""
-    if util.isObject(m.sheetItem) and util.text(m.sheetItem.itemId) = m.sheetItemId then shown = util.text(m.sheetItem.synopsis)
+    about = m.sheetItem
     if result.ok and util.isObject(result.body)
-        synopsis = util.text(result.body.synopsis)
-        if synopsis = "" then synopsis = shown
-        detailRead({ synopsis: synopsis, itemId: m.sheetItemId })
-    else if shown = ""
-        detailRead({ failed: true })
+        about = tv.details.withItem(about, result.body)
+        keepAbout(m.sheetCell.p.id, about)
+    else if tv.api.failureOf(result) = "not_found"
+        ' The profile may not see the item: there is nothing to open or to say.
+        about.itemId = ""
+        if m.detailSummary <> invalid then m.detailSummary.itemId = ""
+    else
+        about = { itemId: about.itemId, failed: true }
     end if
+    detailRead(about)
 end sub
 
 sub detailRead(item as Object)
@@ -2239,8 +2253,7 @@ sub onSheetChosen()
         if kind = "menu" then closeSheet()
         toggleFavorite(channel)
     else if choice = "library"
-        itemId = ""
-        if util.isObject(m.sheetItem) then itemId = util.text(m.sheetItem.itemId)
+        itemId = tv.details.itemId(m.detailSummary, m.sheetItem)
         closeSheet()
         if itemId <> "" then nav.push(nav.route.DETAIL, { itemId: itemId })
     else if kind = "collections" and Left(choice, Len(tv.view.COLLECTION_PREFIX)) = tv.view.COLLECTION_PREFIX
