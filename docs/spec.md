@@ -3401,8 +3401,8 @@ and a page that could not be read is asked for again after two seconds.
   filter or a failed read left empty, goes to Filter.
   OK watches the channel: a card is what the channel shows now. Play opens the
   program's details, and `*` or a held OK the menu. Details show the summary's
-  overview at once; the server cuts that to 280 characters, so the catalog
-  item is read for the whole text.
+  overview at once; the server cuts that to 280 characters, so the whole text
+  is read on its own (below, under program details).
 - Not drawn: a third genre (two fit a card's line with the year).
 
 **Full Guide.** The focused program's text sits to the left of a picture. A
@@ -3413,11 +3413,15 @@ in focus. Beside a channel nobody can play the hero says "Can't be played". Time
 without a program has no badge and no times, and on a scheduled channel with
 nothing on now and nothing to follow it says that it starts by itself. The hero gives the channel, time, title, available details, an
 overview when space allows (two lines when nothing follows) and the following
-program. It uses the summaries the guide page carries (`include=summary`),
-and the schedule's own text on the low memory tier, which reads the guide
-without them. A live program without a summary has its description only in
-`GET /tv/programs/{id}`: the hero reads it after focus rests on the program
-for 0.3 s, and drops the read if focus moves on. The page keeps up to 200
+program. The details are the episode, the program's type (`kind`), up to two
+genres, the year or an episode's full air date, the content rating and the
+runtime.
+The hero uses the summaries the guide page carries (`include=summary`). The low
+memory tier reads the guide without them. There, and for a live program on
+every Roku, the description is only in `GET /tv/programs/{id}`: the hero reads
+it after focus rests on the program for 0.3 s, and drops the read if focus moves
+on. That answer's `summary` gives a scheduled program its picture on the low
+memory tier. The page keeps up to 200 answers (50 on the low memory tier)
 for the hero and program details, then starts over, and an empty line holds
 the place while one loads. The picture has rounded corners where the cards' pictures do. A
 program cell is text only on every channel, as on Apple TV, so the rows match
@@ -3474,12 +3478,20 @@ and the title has room. Pictures show in the hero, program details and On Now.
   until it loads, the channel's plate). The bar stays where it was when the
   details opened.
 - The details show the summary's overview at once, with Watch channel, the
-  favorite toggle and Open in library, then the catalog item's whole
-  description (the summary names the item). For a program read without a
-  summary they show what the guide knows, then read `GET /tv/programs/{id}`
-  for `media_item_id` and then the item. A program without an item shows the
-  description from that answer, if it has one. A failed item read leaves the
-  summary's text.
+  favorite toggle and Open in library, then what `GET /tv/programs/{id}` adds,
+  the same for live and scheduled channels: the whole description, the guide's
+  star rating, an episode's air date, whether it is a repeat, and the credits,
+  one role a line with an actor's character in parentheses after the name
+  (the other apps use a quieter color, and a Roku `Label` has only one). Directors and cast
+  come first, and the last roles give way when the panel is full. A field that
+  the server leaves out takes no space. A failed read leaves the summary's text.
+- The client shows whatever fields come. It reads `program_details` in the
+  capabilities only to choose the request: with it, the read asks for the
+  library picture at the width drawn. Without it, a server gives only
+  `media_item_id` for a scheduled program, so the details take the description,
+  directors and cast from that library item, and skip the program read when the
+  summary has already named the item. An item the profile may not see (`404`)
+  adds nothing and is not offered.
 - Favorites (`PUT`/`DELETE /tv/favorites/{id}`) show at once and are put back
   if the write fails. A collection is hidden in the
   Collections list, which reads `GET /tv/collections?include_hidden=true` and
